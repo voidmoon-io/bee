@@ -156,6 +156,9 @@ pub struct ReplConfig {
     pub model_profiles: Vec<ReplModelProfile>,
     /// The session's wakeups, which the front-end runs when they come due. `None`: it has none.
     pub wakeups: Option<Arc<crate::wakeup::Wakeups>>,
+    /// Ordered request-local context contributors resolved once per turn into cache-safe suffix
+    /// blocks (never mutating `Conversation::system` or durable `Conversation::messages`).
+    pub contributors: crate::context::ContributorRegistry,
 }
 
 /// The REPL's session-lifetime context state (025). [`ReplState::reset`] is `/clear`'s half of it.
@@ -178,6 +181,9 @@ pub struct ReplState {
     pub calls: Arc<Mutex<presentation::CallLedger>>,
     /// Active presentation verbosity (`Verbosity::to_u8`), toggled at runtime via `/verbose`.
     pub verbosity: Arc<std::sync::atomic::AtomicU8>,
+    /// UTC calendar date (`YYYY-MM-DD`) fixed when the session started, so midnight rollover can
+    /// emit a suffix notice without mutating the static Preamble.
+    pub started_date: String,
 }
 
 impl Default for ReplState {
@@ -191,6 +197,7 @@ impl Default for ReplState {
             verbosity: Arc::new(std::sync::atomic::AtomicU8::new(
                 presentation::Verbosity::Normal.to_u8(),
             )),
+            started_date: crate::context::contributors::iso_date_utc(OffsetDateTime::now_utc()),
         }
     }
 }
@@ -320,6 +327,7 @@ impl Default for ReplConfig {
             lessons_digest: None,
             model_profiles: Vec::new(),
             wakeups: None,
+            contributors: crate::context::ContributorRegistry::with_defaults(),
         }
     }
 }
@@ -1058,6 +1066,8 @@ pub async fn run_exchange_with_attachments(
         Ok(cfg) => crate::breaker::CircuitBreaker::new(cfg, user_message.to_string()),
         Err(e) => terminate!(format!("invalid [breaker]: {e}")),
     };
+    // Turn-scoped behavioral discipline for this logical user exchange (Phase 4).
+    let mut discipline = crate::discipline::DisciplineTracker::new();
     // `agent_turn_budget == 0` disables the flat call cap so healthy work runs past 25 calls,
     // governed by the progress circuit breaker and dollar backstop (MOON-334). When finite, the
     // exchange and all subagents it delegates draw from one shared atomic turn pool.
@@ -1139,6 +1149,18 @@ pub async fn run_exchange_with_attachments(
                 end!(ExchangeOutcome::Terminated(e));
             }
         }
+        // Ensure `compaction_submit` is on the Tool surface whenever cache-hot compaction is
+        // active so ordinary turns and compaction turns share the exact same tool-schema prefix.
+        let advertise_compaction_tool = {
+            let mut state = lock_state(config);
+            state
+                .context_for(&config.context, model.id())
+                .ok()
+                .is_some_and(|ctx| ctx.config().compaction && ctx.config().cache_hot_compaction)
+        };
+        if advertise_compaction_tool && !registry.contains(crate::context::COMPACTION_SUBMIT_TOOL) {
+            registry.insert(Box::new(crate::context::CompactionSubmitTool));
+        }
         let schemas = registry.schemas();
         if let Some(esc) = &config.escalation {
             let mut active = esc.active.lock().await;
@@ -1158,19 +1180,19 @@ pub async fn run_exchange_with_attachments(
             }
         }
 
-        // Harness notes for this turn (019 US8: "N new passive leads", 025 reminders) — bee's own
-        // words, recorded on the turn they precede.
+        // Harness notes and request-local context contributors for this turn:
+        // durable notes stay in `conversation`, while ephemeral reminders render as transient
+        // cache-safe suffix blocks on the outbound request only.
         let mut turn_notes: Vec<HarnessNote> = Vec::new();
-        for note in sandbox.turn_notes() {
-            output.info(&note);
-            conversation.push(Message::User {
-                text: note.clone(),
-                attachments: Vec::new(),
-            });
-            turn_notes.push(HarnessNote::new(NoteKind::Passive, note));
-        }
-        let queued = std::mem::take(&mut lock_state(config).pending);
-        for note in queued {
+        let mut raw_notes: Vec<HarnessNote> = sandbox
+            .turn_notes()
+            .into_iter()
+            .map(|note| HarnessNote::new(NoteKind::Passive, note))
+            .collect();
+        raw_notes.extend(std::mem::take(&mut lock_state(config).pending));
+        let (durable_notes, ephemeral_notes) =
+            crate::context::contributors::partition_turn_notes(conversation, raw_notes);
+        for note in durable_notes {
             output.info(&note.text);
             conversation.push(Message::User {
                 text: note.text.clone(),
@@ -1181,28 +1203,70 @@ pub async fn run_exchange_with_attachments(
 
         // The context budget (025): compact if it is on and called for, and never send a request
         // over the budget. The manager leaves the state for the await, so no lock is held across it.
-        let ctx = {
+        let (ctx, session_started_date) = {
             let mut state = lock_state(config);
-            match state.context_for(&config.context, model.id()) {
+            let started = state.started_date.clone();
+            let res = match state.context_for(&config.context, model.id()) {
                 Ok(_) => Ok(state.context.take().expect("just built")),
                 Err(e) => Err(e),
-            }
+            };
+            (res, started)
         };
-        let prepared = match ctx {
-            Err(e) => Err(format!("invalid [context]: {e}")),
+        let mut turn_delivery_diag: Option<crate::context::DeliveryDiagnostic> = None;
+        let (prepared, delivery) = match ctx {
+            Err(e) => (
+                Err(format!("invalid [context]: {e}")),
+                crate::context::ContextDelivery::default(),
+            ),
             Ok(mut ctx) => {
+                let current_date =
+                    crate::context::contributors::iso_date_utc(OffsetDateTime::now_utc());
+                let tool_names: Vec<String> = schemas.iter().map(|s| s.name.clone()).collect();
+                let req_snapshot = crate::context::RequestSnapshot::for_turn(
+                    model_turn,
+                    &session_started_date,
+                    current_date,
+                    tool_names,
+                    ephemeral_notes,
+                )
+                .with_turn_calls(discipline.snapshot());
+                let mut turn_contributors = config.contributors.clone();
+                ctx.track_plan(&registry.deps().plan);
+                ctx.track_jobs(&registry.deps().jobs);
+                #[cfg(feature = "repro")]
+                if let Some(ledger) = &registry.deps().lessons {
+                    ctx.track_lessons_ledger(ledger);
+                }
+                turn_contributors.register(ctx.checkpoint_changes_contributor());
+                let delivery = turn_contributors.resolve(&req_snapshot, ctx.ratio());
+                for c in &delivery.selected {
+                    output.info(&c.instruction);
+                }
+                turn_notes.extend(delivery.harness_notes());
+                turn_delivery_diag = delivery.non_empty_diagnostic();
+                let delivery_key = crate::context::DeliveryKey {
+                    turn: model_turn,
+                    tool_count: schemas.len(),
+                    is_compaction: false,
+                };
+                ctx.capture_delivery(delivery_key.clone(), delivery);
+
                 sandbox.set_read_budget(ctx.result_cap());
                 ctx.track_plan(&registry.deps().plan);
                 ctx.track_wakeups(registry.deps().wakeups.as_ref());
                 let r = ctx
-                    .prepare(
+                    .prepare_with_captured_delivery(
                         conversation,
                         &schemas,
+                        &delivery_key,
                         model,
                         Instant::now() + SUMMARY_TIMEOUT,
                         model_turn,
                     )
                     .await;
+                let delivery = ctx
+                    .take_prepared_delivery(&delivery_key)
+                    .unwrap_or_default();
                 compactions.extend(report_compactions(
                     &mut ctx,
                     conversation,
@@ -1211,7 +1275,7 @@ pub async fn run_exchange_with_attachments(
                     &mut turn_notes,
                 ));
                 lock_state(config).context = Some(ctx);
-                r.map_err(|e| e.detail)
+                (r.map_err(|e| e.detail), delivery)
             }
         };
         if let Ok(p) = &prepared {
@@ -1238,8 +1302,9 @@ pub async fn run_exchange_with_attachments(
             ttft_ms,
             reasoning_chars: turn_reasoning,
         } = loop {
+            let outbound = delivery.apply_to_conversation(conversation);
             let attempt =
-                match stream_with_retry(model, conversation, &schemas, config.max_retries).await {
+                match stream_with_retry(model, &outbound, &schemas, config.max_retries).await {
                     Ok(stream) => {
                         if let Some(note) = model.take_advisory() {
                             output.info(&note);
@@ -1298,7 +1363,8 @@ pub async fn run_exchange_with_attachments(
                     }
                     if compacted {
                         prepared.sent_bytes =
-                            crate::context::budget::estimate_bytes(conversation, &schemas);
+                            crate::context::budget::estimate_bytes(conversation, &schemas)
+                                .saturating_add(delivery.suffix_bytes());
                         output.info(
                             "context: compacted after the provider refused the request for its length; retrying",
                         );
@@ -1384,6 +1450,7 @@ pub async fn run_exchange_with_attachments(
             }
             turns.push(TranscriptTurn {
                 notes: std::mem::take(&mut turn_notes),
+                context_delivery: turn_delivery_diag.take(),
                 index: turns.len() as u32,
                 assistant_text,
                 calls: Vec::new(),
@@ -1628,6 +1695,7 @@ pub async fn run_exchange_with_attachments(
                         calls: recorded,
                         duration_ms: turn_start.elapsed().as_millis() as u64,
                         notes: turn_notes,
+                        context_delivery: turn_delivery_diag.take(),
                     });
                     terminate!(detail);
                 }
@@ -1719,6 +1787,7 @@ pub async fn run_exchange_with_attachments(
                 audit_all.extend(outcome.audit_trail().cloned());
                 recorded.push(outcome.to_recorded(tc));
 
+                discipline.observe(tc, &outcome);
                 if !is_parallel_batch {
                     breaker.observe_call(tc, &outcome);
                 }
@@ -1760,6 +1829,7 @@ pub async fn run_exchange_with_attachments(
                         }
                         turns.push(TranscriptTurn {
                             notes: std::mem::take(&mut turn_notes),
+                            context_delivery: turn_delivery_diag.take(),
                             index: turns.len() as u32,
                             assistant_text,
                             calls: recorded,
@@ -1773,6 +1843,7 @@ pub async fn run_exchange_with_attachments(
 
         turns.push(TranscriptTurn {
             notes: std::mem::take(&mut turn_notes),
+            context_delivery: turn_delivery_diag.take(),
             index: turns.len() as u32,
             assistant_text,
             calls: recorded,

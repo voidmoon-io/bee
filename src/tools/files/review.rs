@@ -44,6 +44,7 @@ fn parse(call: &ToolCall) -> Option<FileRequest> {
             FileRequest::Write(WriteRequest {
                 path: a.path,
                 content: a.content,
+                expected_sha256: a.expected_sha256,
                 structured_output: true,
             })
         }

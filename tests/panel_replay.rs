@@ -46,6 +46,7 @@ fn render_call(id: &str, target: RenderTarget, spec: RenderSpec) -> RecordedCall
 fn turn(index: u32, calls: Vec<RecordedCall>) -> TranscriptTurn {
     TranscriptTurn {
         notes: Vec::new(),
+        context_delivery: None,
         index,
         assistant_text: None,
         calls,

@@ -581,6 +581,7 @@ impl Driver {
                     let index = self.active().turns.len() as u32;
                     self.active_mut().turns.push(TranscriptTurn {
                         notes,
+                        context_delivery: None,
                         index,
                         assistant_text: turn.text.clone(),
                         calls: vec![],

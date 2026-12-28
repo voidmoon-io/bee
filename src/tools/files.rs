@@ -6,12 +6,15 @@
 //! only exec a scope needs for them is bee itself, which every tool scope allows
 //! ([`crate::tools::exec::tool_scope`]).
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::fileops::{
-    EditRequest, EnsureLineRequest, FileRequest, GlobRequest, ListRequest, ReadRequest,
-    WorkerOutput, WriteRequest,
+    EditBatchRequest, EditRequest, EnsureLineRequest, FileRequest, GlobRequest, ListRequest,
+    ReadRequest, WorkerOutput, WriteRequest, MAX_BATCH_FILES,
 };
 use crate::provider::ToolSchema;
 use crate::sandbox::Sandbox;
@@ -19,6 +22,52 @@ use crate::tools::exec::run_child;
 use crate::tools::runtime::EffectClass;
 use crate::tools::{Tool, ToolResult};
 use crate::transcript::DEFAULT_OUTPUT_CAP;
+
+/// Per-session cache mapping observed file paths to their last worker-reported SHA-256 hex digest.
+///
+/// Populated exclusively from [`WorkerOutput::sha256`] / [`WorkerOutput::batch_sha256`] emitted by
+/// `bee file-worker` inside the kernel scope — never touches the host filesystem directly.
+#[derive(Debug, Clone, Default)]
+pub struct FileObservationCache {
+    inner: Arc<Mutex<HashMap<String, String>>>,
+}
+
+impl FileObservationCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn key(path: &str) -> &str {
+        path.strip_prefix("./").unwrap_or(path)
+    }
+
+    pub fn record(&self, path: &str, sha256: String) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(Self::key(path).to_string(), sha256);
+    }
+
+    pub fn get(&self, path: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(Self::key(path))
+            .cloned()
+    }
+
+    pub fn clear(&self) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+#[derive(Default)]
+struct StructuredWorkerMeta {
+    entries: Option<Vec<String>>,
+    next_offset: Option<usize>,
+    sha256: Option<String>,
+    batch_sha256: Option<Vec<(String, String)>>,
+}
 
 fn string_prop(name: &str, desc: &str, required: &[&str]) -> serde_json::Value {
     json!({
@@ -123,10 +172,10 @@ async fn run_structured_file_worker_with_cap(
     req: &FileRequest,
     sandbox: &Sandbox,
     cap: usize,
-) -> (ToolResult, Option<Vec<String>>, Option<usize>) {
+) -> (ToolResult, StructuredWorkerMeta) {
     let mut result = run_file_worker_with_cap(tool, req, sandbox, cap).await;
     if result.is_error || result.truncated {
-        return (result, None, None);
+        return (result, StructuredWorkerMeta::default());
     }
     match serde_json::from_str::<WorkerOutput>(&result.content) {
         Ok(parsed) => {
@@ -137,12 +186,19 @@ async fn run_structured_file_worker_with_cap(
             if let Some(next) = parsed.next_offset {
                 result.next_cursor = Some(json!({ "offset": next }));
             }
-            (result, parsed.entries, parsed.next_offset)
+            (
+                result,
+                StructuredWorkerMeta {
+                    entries: parsed.entries,
+                    next_offset: parsed.next_offset,
+                    sha256: parsed.sha256,
+                    batch_sha256: parsed.batch_sha256,
+                },
+            )
         }
         Err(e) => (
             ToolResult::error(format!("{tool}: invalid worker output: {e}")),
-            None,
-            None,
+            StructuredWorkerMeta::default(),
         ),
     }
 }
@@ -159,11 +215,14 @@ async fn run_structured_file_worker(
     tool: &str,
     req: &FileRequest,
     sandbox: &Sandbox,
-) -> (ToolResult, Option<Vec<String>>, Option<usize>) {
+) -> (ToolResult, StructuredWorkerMeta) {
     #[cfg(feature = "tui")]
     if matches!(tool, "edit_file" | "write_file" | "ensure_line") {
         if let Some(tx) = sandbox.edit_review() {
-            return (review::reviewed(tool, req, sandbox, tx).await, None, None);
+            return (
+                review::reviewed(tool, req, sandbox, tx).await,
+                StructuredWorkerMeta::default(),
+            );
         }
     }
     run_structured_file_worker_with_cap(tool, req, sandbox, DEFAULT_OUTPUT_CAP).await
@@ -236,29 +295,63 @@ impl Tool for ReadFile {
         }
     }
     async fn call(&self, arguments: serde_json::Value, sandbox: &Sandbox) -> ToolResult {
-        let args: ReadArgs = match serde_json::from_value(arguments) {
-            Ok(a) => a,
-            Err(e) => return ToolResult::invalid_args("read_file", e),
-        };
-        let path = args.path.clone();
-        let req = FileRequest::Read(ReadRequest {
-            path: args.path,
-            offset: args.offset,
-            limit: args.limit,
-            max_bytes: Some(read_max_bytes(sandbox)),
-            structured_output: true,
-        });
-        let (mut res, _, next_offset) =
-            run_structured_file_worker_with_cap("read_file", &req, sandbox, READ_WORKER_CAP).await;
-        if !res.is_error {
-            // Carry typed metadata without duplicating the entire file text in `ToolResult.data`.
-            res.data = Some(json!({
-                "path": path,
-                "next_offset": next_offset,
-            }));
-        }
-        res
+        call_read_file(arguments, sandbox, None).await
     }
+}
+
+/// Session-aware [`ReadFile`] recording worker-reported SHA-256 digests in [`FileObservationCache`].
+pub struct ReadFileObserved(pub FileObservationCache);
+
+#[async_trait::async_trait]
+impl Tool for ReadFileObserved {
+    fn name(&self) -> &'static str {
+        ReadFile.name()
+    }
+    fn effect_class(&self) -> EffectClass {
+        ReadFile.effect_class()
+    }
+    fn durable_contract(&self) -> crate::tools::ToolContract {
+        ReadFile.durable_contract()
+    }
+    fn schema(&self) -> ToolSchema {
+        ReadFile.schema()
+    }
+    async fn call(&self, arguments: serde_json::Value, sandbox: &Sandbox) -> ToolResult {
+        call_read_file(arguments, sandbox, Some(&self.0)).await
+    }
+}
+
+async fn call_read_file(
+    arguments: serde_json::Value,
+    sandbox: &Sandbox,
+    cache: Option<&FileObservationCache>,
+) -> ToolResult {
+    let args: ReadArgs = match serde_json::from_value(arguments) {
+        Ok(a) => a,
+        Err(e) => return ToolResult::invalid_args("read_file", e),
+    };
+    let path = args.path.clone();
+    let req = FileRequest::Read(ReadRequest {
+        path: args.path,
+        offset: args.offset,
+        limit: args.limit,
+        max_bytes: Some(read_max_bytes(sandbox)),
+        structured_output: true,
+    });
+    let (mut res, meta) =
+        run_structured_file_worker_with_cap("read_file", &req, sandbox, READ_WORKER_CAP).await;
+    if !res.is_error {
+        if let (Some(c), Some(sha)) = (cache, meta.sha256.as_ref()) {
+            c.record(&path, sha.clone());
+        }
+        // Carry typed metadata without duplicating the entire file text in `ToolResult.data`.
+        res.data = Some(json!({
+            "path": path,
+            "next_offset": meta.next_offset,
+            "sha256": meta.sha256,
+        }));
+    }
+    res
 }
 
 #[derive(Deserialize)]
@@ -273,6 +366,8 @@ struct EditArgs {
     replace_all: Option<bool>,
     #[serde(default)]
     edits: Option<Vec<crate::fileops::EditItem>>,
+    #[serde(default)]
+    expected_sha256: Option<String>,
 }
 
 fn edit_request(arguments: serde_json::Value) -> Result<EditRequest, Box<ToolResult>> {
@@ -301,6 +396,7 @@ fn edit_request(arguments: serde_json::Value) -> Result<EditRequest, Box<ToolRes
                 new_string: String::new(),
                 replace_all: false,
                 edits: Some(edits),
+                expected_sha256: args.expected_sha256,
                 structured_output: true,
             }
         }
@@ -317,6 +413,7 @@ fn edit_request(arguments: serde_json::Value) -> Result<EditRequest, Box<ToolRes
                 new_string,
                 replace_all: args.replace_all.unwrap_or(false),
                 edits: None,
+                expected_sha256: args.expected_sha256,
                 structured_output: true,
             }
         }
@@ -376,6 +473,10 @@ impl Tool for EditFile {
                             "required": ["old_string", "new_string"],
                             "additionalProperties": false
                         }
+                    },
+                    "expected_sha256": {
+                        "type": "string",
+                        "description": "Optional lowercase SHA-256 hex digest guard; refuses the edit if the file on disk changed."
                     }
                 },
                 "required": ["path"],
@@ -384,18 +485,182 @@ impl Tool for EditFile {
         }
     }
     async fn call(&self, arguments: serde_json::Value, sandbox: &Sandbox) -> ToolResult {
-        let req = match edit_request(arguments) {
-            Ok(r) => r,
-            Err(e) => return *e,
+        call_edit_file(arguments, sandbox, None).await
+    }
+}
+
+/// Session-aware [`EditFile`] that automatically guards edits against the last observed SHA-256
+/// digest for `path` (when present in [`FileObservationCache`]) and refreshes it on success.
+pub struct EditFileObserved(pub FileObservationCache);
+
+#[async_trait::async_trait]
+impl Tool for EditFileObserved {
+    fn name(&self) -> &'static str {
+        EditFile.name()
+    }
+    fn effect_class(&self) -> EffectClass {
+        EditFile.effect_class()
+    }
+    fn schema(&self) -> ToolSchema {
+        EditFile.schema()
+    }
+    async fn call(&self, arguments: serde_json::Value, sandbox: &Sandbox) -> ToolResult {
+        call_edit_file(arguments, sandbox, Some(&self.0)).await
+    }
+}
+
+async fn call_edit_file(
+    arguments: serde_json::Value,
+    sandbox: &Sandbox,
+    cache: Option<&FileObservationCache>,
+) -> ToolResult {
+    let mut req = match edit_request(arguments) {
+        Ok(r) => r,
+        Err(e) => return *e,
+    };
+    if req.expected_sha256.is_none() {
+        if let Some(c) = cache {
+            req.expected_sha256 = c.get(&req.path);
+        }
+    }
+    let path = req.path.clone();
+    let (mut res, meta) =
+        run_structured_file_worker("edit_file", &FileRequest::Edit(req), sandbox).await;
+    if !res.is_error {
+        if let (Some(c), Some(sha)) = (cache, meta.sha256.as_ref()) {
+            c.record(&path, sha.clone());
+        }
+        let changed = res.changed.unwrap_or(true);
+        res.data = Some(json!({
+            "path": path,
+            "changed": changed,
+            "sha256": meta.sha256,
+        }));
+    }
+    res
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditBatchArgs {
+    edits: Vec<serde_json::Value>,
+}
+
+/// Staged multi-file atomic edit tool (`edit_batch`): validates and stages every file edit inside
+/// one `bee file-worker` child before committing, and compensates in reverse order if a mid-batch
+/// write fails.
+pub struct EditBatch {
+    cache: FileObservationCache,
+}
+
+impl EditBatch {
+    pub fn new(cache: FileObservationCache) -> Self {
+        Self { cache }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for EditBatch {
+    fn name(&self) -> &'static str {
+        "edit_batch"
+    }
+
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::ConvergentWrite
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "edit_batch".to_string(),
+            description: format!(
+                "Apply coordinated string edits across 1..={MAX_BATCH_FILES} distinct files \
+                 atomically in one staged pass: every file is read, revision-checked against its \
+                 last observed SHA-256 (or explicit `expected_sha256`), and validated in memory \
+                 before any file is written. If a mid-batch write fails, previously committed \
+                 files are rolled back in reverse order. Each entry has the same fields as \
+                 `edit_file` (`path`, plus either `old_string`/`new_string`/`replace_all?` or \
+                 `edits`, and optional `expected_sha256`)."
+            ),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "edits": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_BATCH_FILES,
+                        "description": "Distinct per-file edit entries to stage and commit together.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "old_string": { "type": "string" },
+                                "new_string": { "type": "string" },
+                                "replace_all": { "type": "boolean" },
+                                "edits": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "old_string": { "type": "string" },
+                                            "new_string": { "type": "string" },
+                                            "replace_all": { "type": "boolean" }
+                                        },
+                                        "required": ["old_string", "new_string"],
+                                        "additionalProperties": false
+                                    }
+                                },
+                                "expected_sha256": { "type": "string" }
+                            },
+                            "required": ["path"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["edits"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, arguments: serde_json::Value, sandbox: &Sandbox) -> ToolResult {
+        let args: EditBatchArgs = match serde_json::from_value(arguments) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::invalid_args("edit_batch", e),
         };
-        let path = req.path.clone();
-        let (mut res, _, _) =
-            run_structured_file_worker("edit_file", &FileRequest::Edit(req), sandbox).await;
+        if args.edits.is_empty() || args.edits.len() > MAX_BATCH_FILES {
+            return ToolResult::invalid_args(
+                "edit_batch",
+                format!("`edits` must contain 1..={MAX_BATCH_FILES} file entries"),
+            );
+        }
+        let mut parsed = Vec::with_capacity(args.edits.len());
+        for raw in args.edits {
+            let mut req = match edit_request(raw) {
+                Ok(r) => r,
+                Err(e) => return *e,
+            };
+            if req.expected_sha256.is_none() {
+                req.expected_sha256 = self.cache.get(&req.path);
+            }
+            parsed.push(req);
+        }
+        let batch_req = FileRequest::EditBatch(EditBatchRequest {
+            edits: parsed,
+            structured_output: true,
+        });
+        let (mut res, meta) = run_structured_file_worker("edit_batch", &batch_req, sandbox).await;
         if !res.is_error {
-            let changed = res.changed.unwrap_or(true);
+            let mut files_json = Vec::new();
+            if let Some(digests) = meta.batch_sha256 {
+                for (path, sha) in digests {
+                    self.cache.record(&path, sha.clone());
+                    files_json.push(json!({ "path": path, "sha256": sha }));
+                }
+            }
             res.data = Some(json!({
-                "path": path,
-                "changed": changed,
+                "changed": res.changed.unwrap_or(true),
+                "files": files_json,
             }));
         }
         res
@@ -459,6 +724,10 @@ impl Tool for EnsureLine {
                     "create": {
                         "type": "boolean",
                         "description": "Create the file if it is missing (state=present)."
+                    },
+                    "expected_sha256": {
+                        "type": "string",
+                        "description": "Optional lowercase SHA-256 hex digest guard."
                     }
                 },
                 "required": ["path"],
@@ -467,23 +736,54 @@ impl Tool for EnsureLine {
         }
     }
     async fn call(&self, arguments: serde_json::Value, sandbox: &Sandbox) -> ToolResult {
-        let mut req: EnsureLineRequest = match serde_json::from_value(arguments) {
-            Ok(r) => r,
-            Err(e) => return ToolResult::invalid_args("ensure_line", e),
-        };
-        req.structured_output = true;
-        let path = req.path.clone();
-        let (mut res, _, _) =
-            run_structured_file_worker("ensure_line", &FileRequest::EnsureLine(req), sandbox).await;
-        if !res.is_error {
-            let changed = res.changed.unwrap_or(true);
-            res.data = Some(json!({
-                "path": path,
-                "changed": changed,
-            }));
-        }
-        res
+        call_ensure_line(arguments, sandbox, None).await
     }
+}
+
+/// Session-aware [`EnsureLine`] refreshing [`FileObservationCache`] after edits.
+pub struct EnsureLineObserved(pub FileObservationCache);
+
+#[async_trait::async_trait]
+impl Tool for EnsureLineObserved {
+    fn name(&self) -> &'static str {
+        EnsureLine.name()
+    }
+    fn effect_class(&self) -> EffectClass {
+        EnsureLine.effect_class()
+    }
+    fn schema(&self) -> ToolSchema {
+        EnsureLine.schema()
+    }
+    async fn call(&self, arguments: serde_json::Value, sandbox: &Sandbox) -> ToolResult {
+        call_ensure_line(arguments, sandbox, Some(&self.0)).await
+    }
+}
+
+async fn call_ensure_line(
+    arguments: serde_json::Value,
+    sandbox: &Sandbox,
+    cache: Option<&FileObservationCache>,
+) -> ToolResult {
+    let mut req: EnsureLineRequest = match serde_json::from_value(arguments) {
+        Ok(r) => r,
+        Err(e) => return ToolResult::invalid_args("ensure_line", e),
+    };
+    req.structured_output = true;
+    let path = req.path.clone();
+    let (mut res, meta) =
+        run_structured_file_worker("ensure_line", &FileRequest::EnsureLine(req), sandbox).await;
+    if !res.is_error {
+        if let (Some(c), Some(sha)) = (cache, meta.sha256.as_ref()) {
+            c.record(&path, sha.clone());
+        }
+        let changed = res.changed.unwrap_or(true);
+        res.data = Some(json!({
+            "path": path,
+            "changed": changed,
+            "sha256": meta.sha256,
+        }));
+    }
+    res
 }
 
 #[derive(Deserialize)]
@@ -491,6 +791,8 @@ impl Tool for EnsureLine {
 struct WriteArgs {
     path: String,
     content: String,
+    #[serde(default)]
+    expected_sha256: Option<String>,
 }
 
 /// `{ "path": string, "content": string }` → `bee file-worker` with a write request on stdin.
@@ -514,7 +816,11 @@ impl Tool for WriteFile {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Destination file path." },
-                    "content": { "type": "string", "description": "Text to write." }
+                    "content": { "type": "string", "description": "Text to write." },
+                    "expected_sha256": {
+                        "type": "string",
+                        "description": "Optional lowercase SHA-256 hex digest guard for overwriting an existing file."
+                    }
                 },
                 "required": ["path", "content"],
                 "additionalProperties": false
@@ -522,27 +828,59 @@ impl Tool for WriteFile {
         }
     }
     async fn call(&self, arguments: serde_json::Value, sandbox: &Sandbox) -> ToolResult {
-        let args: WriteArgs = match serde_json::from_value(arguments) {
-            Ok(a) => a,
-            Err(e) => return ToolResult::invalid_args("write_file", e),
-        };
-        let path = args.path.clone();
-        let req = WriteRequest {
-            path: args.path,
-            content: args.content,
-            structured_output: true,
-        };
-        let (mut res, _, _) =
-            run_structured_file_worker("write_file", &FileRequest::Write(req), sandbox).await;
-        if !res.is_error {
-            let changed = res.changed.unwrap_or(true);
-            res.data = Some(json!({
-                "path": path,
-                "changed": changed,
-            }));
-        }
-        res
+        call_write_file(arguments, sandbox, None).await
     }
+}
+
+/// Session-aware [`WriteFile`] refreshing [`FileObservationCache`] after writes.
+pub struct WriteFileObserved(pub FileObservationCache);
+
+#[async_trait::async_trait]
+impl Tool for WriteFileObserved {
+    fn name(&self) -> &'static str {
+        WriteFile.name()
+    }
+    fn effect_class(&self) -> EffectClass {
+        WriteFile.effect_class()
+    }
+    fn schema(&self) -> ToolSchema {
+        WriteFile.schema()
+    }
+    async fn call(&self, arguments: serde_json::Value, sandbox: &Sandbox) -> ToolResult {
+        call_write_file(arguments, sandbox, Some(&self.0)).await
+    }
+}
+
+async fn call_write_file(
+    arguments: serde_json::Value,
+    sandbox: &Sandbox,
+    cache: Option<&FileObservationCache>,
+) -> ToolResult {
+    let args: WriteArgs = match serde_json::from_value(arguments) {
+        Ok(a) => a,
+        Err(e) => return ToolResult::invalid_args("write_file", e),
+    };
+    let path = args.path.clone();
+    let req = WriteRequest {
+        path: args.path,
+        content: args.content,
+        expected_sha256: args.expected_sha256,
+        structured_output: true,
+    };
+    let (mut res, meta) =
+        run_structured_file_worker("write_file", &FileRequest::Write(req), sandbox).await;
+    if !res.is_error {
+        if let (Some(c), Some(sha)) = (cache, meta.sha256.as_ref()) {
+            c.record(&path, sha.clone());
+        }
+        let changed = res.changed.unwrap_or(true);
+        res.data = Some(json!({
+            "path": path,
+            "changed": changed,
+            "sha256": meta.sha256,
+        }));
+    }
+    res
 }
 
 /// `{ "path": string }` → `bee file-worker` with a list request on stdin.
@@ -578,10 +916,9 @@ impl Tool for ListDirectory {
             path: args.path,
             structured_output: true,
         });
-        let (mut res, entries, _) =
-            run_structured_file_worker("list_directory", &req, sandbox).await;
+        let (mut res, meta) = run_structured_file_worker("list_directory", &req, sandbox).await;
         if !res.is_error {
-            let entries = entries.unwrap_or_default();
+            let entries = meta.entries.unwrap_or_default();
             res.data = Some(json!({
                 "path": path,
                 "entries": entries,
@@ -667,9 +1004,9 @@ impl Tool for Glob {
             include_hidden: args.include_hidden.unwrap_or(false),
             structured_output: true,
         });
-        let (mut res, entries, _) = run_structured_file_worker("glob", &req, sandbox).await;
+        let (mut res, meta) = run_structured_file_worker("glob", &req, sandbox).await;
         if !res.is_error {
-            let paths = entries.unwrap_or_default();
+            let paths = meta.entries.unwrap_or_default();
             let count = paths.len();
             res.data = Some(json!({
                 "pattern": pattern,

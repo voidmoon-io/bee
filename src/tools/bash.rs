@@ -29,6 +29,8 @@ struct Args {
     #[serde(default)]
     background: bool,
     #[serde(default)]
+    grace_secs: Option<u64>,
+    #[serde(default)]
     timeout_secs: Option<u64>,
     #[serde(default)]
     cwd: Option<String>,
@@ -50,9 +52,10 @@ fn build_pipeline_spec(args: &Args) -> Result<Option<bee_data::PipelineSpec>, St
     {
         return Ok(None);
     }
-    if args.background {
+    if args.background || args.grace_secs.is_some() {
         return Err(
-            "`parse`, `extract`, `query`, and `format` cannot be combined with `background: true`"
+            "`parse`, `extract`, `query`, and `format` cannot be combined with `background: true` \
+             or `grace_secs`"
                 .into(),
         );
     }
@@ -119,6 +122,7 @@ pub fn command_timeout(arguments: &serde_json::Value) -> Duration {
     clamped(
         arguments
             .get("timeout_secs")
+            .or_else(|| arguments.get("grace_secs"))
             .and_then(serde_json::Value::as_u64),
     )
 }
@@ -219,6 +223,12 @@ impl Tool for Bash {
                         "type": "boolean",
                         "description": "Start as a background job and return its id at once."
                     },
+                    "grace_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_TIMEOUT_SECS,
+                        "description": "Optional foreground blocking-grace window (seconds): returns output directly if the command finishes within `grace_secs`, otherwise hands it off to a background job (`job_id`) without killing it."
+                    },
                     "timeout_secs": {
                         "type": "integer",
                         "minimum": 1,
@@ -268,6 +278,12 @@ impl Tool for Bash {
             Ok(a) => a,
             Err(e) => return ToolResult::invalid_args("bash", e),
         };
+        if args.background && args.grace_secs.is_some() {
+            return ToolResult::invalid_args(
+                "bash",
+                "`background: true` and `grace_secs` are mutually exclusive",
+            );
+        }
         let cwd = match resolve_cwd(args.cwd.as_deref(), sandbox) {
             Ok(dir) => dir,
             Err(e) => return ToolResult::invalid_args("bash", e),
@@ -288,6 +304,20 @@ impl Tool for Bash {
                      blocks until it ends; job_read returns only output new since the last read; \
                      job_kill stops it. It is killed when the session ends."
                 )),
+                Err(e) => ToolResult::error(format!("bash: {e}")),
+            };
+        }
+        if let Some(grace_secs) = args.grace_secs {
+            let grace = clamped(Some(grace_secs));
+            let id = match self
+                .jobs
+                .start_in_cwd(arguments, sandbox, shell, &argv, spawn_cwd)
+            {
+                Ok(id) => id,
+                Err(e) => return ToolResult::error(format!("bash: {e}")),
+            };
+            return match self.jobs.wait_or_handoff(&id, grace).await {
+                Ok(res) => res,
                 Err(e) => ToolResult::error(format!("bash: {e}")),
             };
         }

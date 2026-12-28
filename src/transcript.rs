@@ -331,6 +331,10 @@ pub struct TranscriptTurn {
     /// leads, stuck reminders, the finish reminder.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<HarnessNote>,
+    /// Payload-free diagnostic summary of request-local context contributions delivered on this
+    /// turn (IDs, priorities, omissions, failures, char/token counts — never prompt text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_delivery: Option<crate::context::DeliveryDiagnostic>,
 }
 
 /// What a [`HarnessNote`] is for.
@@ -910,6 +914,7 @@ mod tests {
             }],
             duration_ms: 1,
             notes: Vec::new(),
+            context_delivery: None,
         });
 
         let raw = t.to_json();

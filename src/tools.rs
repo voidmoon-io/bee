@@ -35,6 +35,7 @@ pub mod git_push;
 pub mod harness_state;
 #[cfg(feature = "source")]
 pub mod hunt;
+pub mod infer;
 pub mod job;
 #[cfg(feature = "repro")]
 pub mod lesson;
@@ -103,6 +104,7 @@ pub const DEFAULT_TOOLS: &[&str] = &[
     "read_file",
     "write_file",
     "edit_file",
+    "edit_batch",
     "ensure_line",
     "list_directory",
     "glob",
@@ -170,6 +172,10 @@ pub const TASK_TOOLS: &[&str] = &["task"];
 /// Asking the operator's other models a specific question over cited evidence. **Not** in
 /// `DEFAULT_TOOLS`: a session offers it exactly when `[ask_model] models` names a profile.
 pub const ASK_TOOLS: &[&str] = &["ask_model"];
+
+/// Host-budgeted RLM sub-inference tools (`infer`, `infer_map`). **Not** in `DEFAULT_TOOLS`:
+/// offered when operator-allowlisted `infer_models` are configured on [`ToolDeps`].
+pub use infer::INFER_TOOLS;
 
 /// The tools whose presence makes every call in the session leave a citable receipt: each either
 /// cites receipts or produces evidence that is cited.
@@ -704,6 +710,9 @@ pub struct ToolDeps {
     /// The session's background jobs (harness-factory 02), shared by `bash` and the job tools. The
     /// session kills them before its scopes go; a subagent gets a table of its own.
     pub jobs: std::sync::Arc<job::JobTable>,
+    /// Per-session file revision observation cache (Phase 5), populated solely from `bee file-worker`
+    /// SHA-256 outputs so `edit_file` and `edit_batch` catch stale-read clobbers without host I/O.
+    pub file_observations: files::FileObservationCache,
     /// The session's shared milestone plan (MOON-335), shared by `plan`, `finish`, and the durable
     /// driver.
     pub plan: crate::plan::SharedPlan,
@@ -742,6 +751,11 @@ pub struct ToolDeps {
     /// The models `ask_model` may ask, by alias (`[ask_model] models`). Empty: no `ask_model`.
     #[cfg(feature = "findings")]
     pub ask_models: Vec<(String, std::sync::Arc<dyn crate::provider::Model>)>,
+    /// Operator-allowlisted models for RLM sub-inference (`infer`, `infer_map`). Empty: omitted.
+    pub infer_models: Vec<(String, std::sync::Arc<dyn crate::provider::Model>)>,
+    /// Optional shared host-enforced RLM budget subtree across all `infer` / `infer_map` calls in
+    /// the session. When `None`, each call allocates a bounded default budget.
+    pub infer_budget: Option<std::sync::Arc<crate::inference::InferenceBudget>>,
     /// A delegation's spend cap (impact-pivot 07): `ask_model` checks and charges it. `None`: no cap.
     pub spend: Option<crate::spend::SpendCap>,
     /// A delegation's pivot-test cap (hf-12): `hunt_checkpoint` counts the gap's children against
@@ -865,6 +879,18 @@ impl ToolDeps {
         {
             self.consult_grants = crate::tools::consult::grants_from_policy(Some(policy));
         }
+        self
+    }
+
+    /// Configure operator-allowlisted models and an optional shared host budget for RLM
+    /// sub-inference (`infer`, `infer_map`).
+    pub fn with_infer_models(
+        mut self,
+        models: Vec<(String, std::sync::Arc<dyn crate::provider::Model>)>,
+        budget: Option<std::sync::Arc<crate::inference::InferenceBudget>>,
+    ) -> ToolDeps {
+        self.infer_models = models;
+        self.infer_budget = budget;
         self
     }
 
@@ -1228,6 +1254,11 @@ impl ToolRegistry {
     }
 
     /// Whether a call to `name` runs as a script: `codemode` itself, or a plugin.
+    /// Effect class of a tool currently registered on this Tool surface, if present.
+    pub fn effect_class_of(&self, name: &str) -> Option<runtime::EffectClass> {
+        self.tools.get(name).map(|t| t.effect_class())
+    }
+
     pub fn is_script_tool(&self, name: &str) -> bool {
         (name == "codemode" && self.tools.contains_key("codemode"))
             || self.plugin(name).is_some_and(|p| p.is_script())
@@ -1539,6 +1570,14 @@ impl ToolRegistry {
         if let Err(error) = sandbox.check_cleanup() {
             return ToolResult::error(error);
         }
+        if call.name == "diagnose" && self.tools.contains_key("diagnose") {
+            return Box::pin(crate::diagnosis::execute_tool(
+                self,
+                call.arguments.clone(),
+                sandbox,
+            ))
+            .await;
+        }
         if self.is_script_tool(&call.name) {
             return codemode::execute_in_memory(self, &call.name, call.arguments.clone(), sandbox)
                 .await;
@@ -1631,10 +1670,11 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
         "job_wait" => Box::new(job::JobWait(deps.jobs.clone())),
         "job_read" => Box::new(job::JobRead(deps.jobs.clone(), job_evidence(deps))),
         "job_kill" => Box::new(job::JobKill(deps.jobs.clone())),
-        "read_file" => Box::new(files::ReadFile),
-        "write_file" => Box::new(files::WriteFile),
-        "edit_file" => Box::new(files::EditFile),
-        "ensure_line" => Box::new(files::EnsureLine),
+        "read_file" => Box::new(files::ReadFileObserved(deps.file_observations.clone())),
+        "write_file" => Box::new(files::WriteFileObserved(deps.file_observations.clone())),
+        "edit_file" => Box::new(files::EditFileObserved(deps.file_observations.clone())),
+        "edit_batch" => Box::new(files::EditBatch::new(deps.file_observations.clone())),
+        "ensure_line" => Box::new(files::EnsureLineObserved(deps.file_observations.clone())),
         "list_directory" => Box::new(files::ListDirectory),
         "glob" => Box::new(files::Glob),
         "submit_flag" => match &deps.ctf_flag {
@@ -1648,6 +1688,7 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
             return Ok(deps.wakeups.as_ref().and_then(|w| wake::build(name, w)))
         }
         "codemode" => Box::new(codemode::CodemodeTool),
+        "diagnose" => Box::new(crate::diagnosis::DiagnoseTool),
         #[cfg(feature = "vbash")]
         "vbash" => Box::new(vbash::VbashTool),
         "harness_state" => Box::new(harness_state::HarnessStateTool::new(
@@ -1708,6 +1749,25 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
             ask_model::AskModel::new(deps.ask_models.clone(), deps.evidence.clone())
                 .with_spend(deps.spend.clone()),
         ),
+        "infer" | "infer_map" if deps.infer_models.is_empty() => return Ok(None),
+        "infer" => Box::new(infer::InferTool::new(infer::InferDeps {
+            models: deps.infer_models.clone(),
+            budget: deps.infer_budget.clone(),
+            spend: deps.spend.clone(),
+            views: crate::inference::ViewResolver {
+                #[cfg(feature = "findings")]
+                evidence: deps.evidence.clone(),
+            },
+        })),
+        "infer_map" => Box::new(infer::InferMapTool::new(infer::InferDeps {
+            models: deps.infer_models.clone(),
+            budget: deps.infer_budget.clone(),
+            spend: deps.spend.clone(),
+            views: crate::inference::ViewResolver {
+                #[cfg(feature = "findings")]
+                evidence: deps.evidence.clone(),
+            },
+        })),
 
         // ── 016-native-tools ───────────────────────────────────────────────────────────────────
         // Each arm builds the real tool when its family is compiled in, and the arm below the match

@@ -298,6 +298,7 @@ mod tests {
         let req = FileRequest::Write(WriteRequest {
             path: path.display().to_string(),
             content: "new".into(),
+            expected_sha256: None,
             structured_output: true,
         });
         let mut buf = vec![];

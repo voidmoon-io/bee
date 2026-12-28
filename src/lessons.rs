@@ -150,6 +150,11 @@ pub struct Lesson {
     /// The commit the check last gave its decision on.
     pub last_proven_commit: String,
     pub state: State,
+    /// Optional repo-relative file/directory paths this lesson depends on (for dependency-aware
+    /// recheck skipping when commits do not touch those paths, Phase 6B). Empty means always
+    /// recheck on commit change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<String>,
 }
 
 /// A lesson's stable identity: `sha256(repository ␟ kind ␟ normalised text)`, first 8 bytes, hex.
@@ -184,6 +189,8 @@ pub enum LessonEvent {
         commit: String,
         #[serde(with = "time::serde::rfc3339")]
         at: OffsetDateTime,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        dependencies: Vec<String>,
     },
     /// A recheck gave the expected decision on `commit`.
     Proven {
@@ -368,6 +375,7 @@ fn apply(order: &mut Vec<String>, by_id: &mut HashMap<String, Lesson>, event: Le
             expected,
             commit,
             at,
+            dependencies,
         } => {
             if !by_id.contains_key(&id) {
                 order.push(id.clone());
@@ -384,6 +392,7 @@ fn apply(order: &mut Vec<String>, by_id: &mut HashMap<String, Lesson>, event: Le
                         last_proven_at: at,
                         last_proven_commit: commit,
                         state: State::Alive,
+                        dependencies,
                     },
                 );
             }
@@ -613,6 +622,7 @@ pub fn propose(
         expected: report.decision,
         commit: pin.commit,
         at: OffsetDateTime::now_utc(),
+        dependencies: Vec::new(),
     })?;
     Ok(view.get(&id).expect("just admitted").clone())
 }
@@ -783,6 +793,97 @@ impl Rechecker {
                 receipt_id: Some(receipt_id),
             }
         }
+    }
+
+    /// Dependency-aware recheck wrapper (Phase 6B): consults [`lesson_needs_recheck`] before
+    /// spawning a fresh reproduction workspace. Returns `None` when the lesson is `Alive` and none
+    /// of its recorded dependencies changed since `last_proven_commit` (within `force_after`).
+    pub async fn run_if_needed(
+        &self,
+        lesson: &Lesson,
+        pin: &SourcePin,
+        changed_paths: Option<&[String]>,
+        force_after: std::time::Duration,
+        sandbox: &Sandbox,
+    ) -> Option<Outcome> {
+        match lesson_needs_recheck(
+            lesson,
+            changed_paths,
+            force_after,
+            OffsetDateTime::now_utc(),
+        ) {
+            RecheckDecision::SkipUnchanged => None,
+            RecheckDecision::MustRecheck { .. } => Some(self.run(lesson, pin, sandbox).await),
+        }
+    }
+}
+
+/// Decision returned by [`lesson_needs_recheck`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecheckDecision {
+    /// Lesson must be rechecked now, with a short reason.
+    MustRecheck { reason: &'static str },
+    /// Lesson is alive, within its periodic backstop, and none of its dependencies changed.
+    SkipUnchanged,
+}
+
+/// Pure dependency-aware recheck filter (Phase 6B).
+///
+/// Always rechecks `Suspect` lessons, lessons with no recorded dependencies, cases where no
+/// `changed_paths` diff is supplied, or lessons older than `force_after`. Skips `Dead` lessons and
+/// `Alive` lessons whose recorded `dependencies` do not intersect `changed_paths`.
+pub fn lesson_needs_recheck(
+    lesson: &Lesson,
+    changed_paths: Option<&[String]>,
+    force_after: std::time::Duration,
+    now: OffsetDateTime,
+) -> RecheckDecision {
+    match lesson.state {
+        State::Dead { .. } => return RecheckDecision::SkipUnchanged,
+        State::Suspect { .. } => {
+            return RecheckDecision::MustRecheck {
+                reason: "lesson is marked suspect",
+            };
+        }
+        State::Alive => {}
+    }
+    if lesson.dependencies.is_empty() {
+        return RecheckDecision::MustRecheck {
+            reason: "lesson has no recorded dependency paths",
+        };
+    }
+    let elapsed_secs = (now - lesson.last_proven_at).whole_seconds().max(0) as u64;
+    if elapsed_secs >= force_after.as_secs() {
+        return RecheckDecision::MustRecheck {
+            reason: "periodic full-recheck backstop reached",
+        };
+    }
+    let Some(changed) = changed_paths else {
+        return RecheckDecision::MustRecheck {
+            reason: "no commit diff available",
+        };
+    };
+    let normalize = |p: &str| p.trim().trim_start_matches("./").to_string();
+    let intersects = lesson.dependencies.iter().any(|dep| {
+        let d = normalize(dep);
+        if d.is_empty() {
+            return false;
+        }
+        changed.iter().any(|ch| {
+            let c = normalize(ch);
+            if d.ends_with('/') {
+                c.starts_with(&d)
+            } else {
+                c == d || c.starts_with(&format!("{d}/"))
+            }
+        })
+    });
+    if intersects {
+        RecheckDecision::MustRecheck {
+            reason: "dependency path changed",
+        }
+    } else {
+        RecheckDecision::SkipUnchanged
     }
 }
 
@@ -1206,6 +1307,7 @@ mod tests {
             expected: Decision::Reproduced,
             commit: "c1".into(),
             at: OffsetDateTime::UNIX_EPOCH,
+            dependencies: Vec::new(),
         }
     }
 
@@ -1267,5 +1369,64 @@ mod tests {
         assert!(validate_text("two\nlines").is_err());
         assert!(validate_text(&"x".repeat(MAX_TEXT_CHARS + 1)).is_err());
         assert!(validate_text(&"é".repeat(MAX_TEXT_CHARS)).is_ok());
+    }
+
+    #[test]
+    fn dependency_aware_recheck_skips_unrelated_changes_and_respects_suspect_and_backstop() {
+        let mut ev = admitted("a");
+        if let LessonEvent::Admitted { dependencies, .. } = &mut ev {
+            *dependencies = vec!["src/auth/".into(), "Cargo.toml".into()];
+        }
+        let lesson = fold(vec![ev]).pop().unwrap();
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::hours(1);
+        let week = std::time::Duration::from_secs(7 * 86_400);
+
+        // Unrelated file changed -> skip!
+        assert_eq!(
+            lesson_needs_recheck(&lesson, Some(&["README.md".into()]), week, now),
+            RecheckDecision::SkipUnchanged
+        );
+
+        // File inside directory dependency changed -> recheck!
+        assert!(matches!(
+            lesson_needs_recheck(&lesson, Some(&["./src/auth/login.rs".into()]), week, now),
+            RecheckDecision::MustRecheck { .. }
+        ));
+
+        // Exact file dependency changed -> recheck!
+        assert!(matches!(
+            lesson_needs_recheck(&lesson, Some(&["Cargo.toml".into()]), week, now),
+            RecheckDecision::MustRecheck { .. }
+        ));
+
+        // Periodic backstop elapsed -> recheck even with unrelated diff!
+        let later = OffsetDateTime::UNIX_EPOCH + time::Duration::days(8);
+        assert!(matches!(
+            lesson_needs_recheck(&lesson, Some(&["README.md".into()]), week, later),
+            RecheckDecision::MustRecheck { .. }
+        ));
+
+        // Suspect lesson -> always recheck!
+        let mut suspect = lesson.clone();
+        suspect.state = State::Suspect {
+            receipt_id: "r1".into(),
+            at: now,
+        };
+        assert!(matches!(
+            lesson_needs_recheck(&suspect, Some(&["README.md".into()]), week, now),
+            RecheckDecision::MustRecheck { .. }
+        ));
+
+        // Dead lesson -> always skip!
+        let mut dead = lesson;
+        dead.state = State::Dead {
+            reason: "failed".into(),
+            receipt_id: None,
+            at: now,
+        };
+        assert_eq!(
+            lesson_needs_recheck(&dead, Some(&["Cargo.toml".into()]), week, now),
+            RecheckDecision::SkipUnchanged
+        );
     }
 }

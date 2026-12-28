@@ -69,6 +69,9 @@ pub struct LoopOptions {
     /// timeout, turn limit, or shared turn budget after executing tool calls, so partial findings
     /// are flushed instead of discarded.
     pub flush_grace: Option<std::time::Duration>,
+    /// Ordered request-local context contributors resolved once per turn into cache-safe suffix
+    /// blocks (never mutating `Conversation::system` or durable `Conversation::messages`).
+    pub contributors: crate::context::ContributorRegistry,
 }
 
 impl Default for LoopOptions {
@@ -91,6 +94,7 @@ impl Default for LoopOptions {
             breaker: crate::breaker::BreakerConfig::default(),
             judge: None,
             flush_grace: None,
+            contributors: crate::context::ContributorRegistry::with_defaults(),
         }
     }
 }
@@ -238,6 +242,22 @@ pub(crate) async fn complete_with_retry(
     .await
 }
 
+pub(crate) async fn complete_with_retry_choice(
+    model: &dyn Model,
+    convo: &Conversation,
+    schemas: &[crate::provider::ToolSchema],
+    choice: Option<&crate::provider::ToolChoice>,
+    max_retries: u32,
+    deadline: Instant,
+) -> Result<Turn, String> {
+    crate::provider::retry::request(
+        || model.complete_with_choice(convo, schemas, choice),
+        max_retries,
+        Some(deadline),
+    )
+    .await
+}
+
 /// Run the loop over a ready sandbox. The sandbox is `&mut` so audit can be drained between calls.
 pub async fn run_loop(
     model: &dyn Model,
@@ -263,6 +283,7 @@ pub async fn run_loop(
         .await;
     }
     let started_at = OffsetDateTime::now_utc();
+    let session_started_date = crate::context::contributors::iso_date_utc(started_at);
     let start = Instant::now();
     // A loop in a delegation tree never outlives the shared deadline (018 FR-023).
     let deadline = match &opts.budget {
@@ -297,6 +318,14 @@ pub async fn run_loop(
         Err(e) => return infra_error(scenario, model, format!("invalid [context]: {e}")),
     };
     ctx.track_plan(&registry.deps().plan);
+    ctx.track_jobs(&registry.deps().jobs);
+    #[cfg(feature = "repro")]
+    if let Some(ledger) = &registry.deps().lessons {
+        ctx.track_lessons_ledger(ledger);
+    }
+    let mut contributors = opts.contributors.clone();
+    contributors.register(ctx.checkpoint_changes_contributor());
+    let advertise_compaction_tool = ctx.config().compaction && ctx.config().cache_hot_compaction;
     // 025 US3: a standard run whose surface has `finish` must end through it. The surface decides,
     // so a loop driven with a hand-built registry keeps its old ending unless it registers `finish`.
     let finish_offered = scenario.mode == ScoringMode::Standard && registry.contains("finish");
@@ -314,6 +343,9 @@ pub async fn run_loop(
         Ok(cfg) => crate::stuck::StreakTracker::new(cfg).with_finish_offered(finish_offered),
         Err(e) => return infra_error(scenario, model, format!("invalid [stuck]: {e}")),
     };
+    // Turn-scoped behavioral discipline (Phase 4): job polling, shell substitution, variant-arg
+    // denied-target probes.
+    let mut discipline = crate::discipline::DisciplineTracker::new();
     // Progress circuit breaker & dollar backstop (MOON-334).
     let mut breaker = match opts.breaker.resolve() {
         Ok(cfg) => crate::breaker::CircuitBreaker::new(cfg, scenario.task.clone()),
@@ -433,6 +465,9 @@ pub async fn run_loop(
             status = EpisodeStatus::Terminated { detail };
             break;
         }
+        if advertise_compaction_tool && !registry.contains(crate::context::COMPACTION_SUBMIT_TOOL) {
+            registry.insert(Box::new(crate::context::CompactionSubmitTool));
+        }
         let schemas = registry.schemas();
         if let (Some(config), Some(active)) = (opts.escalation.as_ref(), active_policy.as_mut()) {
             let step = crate::grants::escalate::lifecycle_step(
@@ -458,18 +493,21 @@ pub async fn run_loop(
             }
         }
 
-        // Harness notes for this turn (019 US8: "N new passive leads", 025 reminders) — bee's own
-        // words, recorded on the turn they precede.
+        // Harness notes and request-local context contributors for this turn:
+        // durable notes (lessons digest, or role-alternation nudges after a tool-less assistant
+        // turn) enter `convo.messages`, while ephemeral reminders (passive leads, stuck/breaker
+        // warnings, date rollover, custom contributors) render as transient cache-safe suffix
+        // blocks on the outbound request only.
         let mut turn_notes: Vec<HarnessNote> = Vec::new();
-        for note in sandbox.turn_notes() {
-            emit(opts, format!("  {note}"));
-            convo.push(Message::User {
-                text: note.clone(),
-                attachments: Vec::new(),
-            });
-            turn_notes.push(HarnessNote::new(NoteKind::Passive, note));
-        }
-        for note in std::mem::take(&mut pending) {
+        let mut raw_notes: Vec<HarnessNote> = sandbox
+            .turn_notes()
+            .into_iter()
+            .map(|note| HarnessNote::new(NoteKind::Passive, note))
+            .collect();
+        raw_notes.extend(std::mem::take(&mut pending));
+        let (durable_notes, ephemeral_notes) =
+            crate::context::contributors::partition_turn_notes(&convo, raw_notes);
+        for note in durable_notes {
             emit(opts, format!("  {}", note.text));
             convo.push(Message::User {
                 text: note.text.clone(),
@@ -478,12 +516,45 @@ pub async fn run_loop(
             turn_notes.push(note);
         }
 
+        let current_date = crate::context::contributors::iso_date_utc(OffsetDateTime::now_utc());
+        let tool_names: Vec<String> = schemas.iter().map(|s| s.name.clone()).collect();
+        let req_snapshot = crate::context::RequestSnapshot::for_turn(
+            index,
+            &session_started_date,
+            current_date,
+            tool_names,
+            ephemeral_notes,
+        )
+        .with_turn_calls(discipline.snapshot());
+        let delivery = contributors.resolve(&req_snapshot, ctx.ratio());
+        for c in &delivery.selected {
+            emit(opts, format!("  {}", c.instruction));
+        }
+        turn_notes.extend(delivery.harness_notes());
+        let mut turn_delivery_diag = delivery.non_empty_diagnostic();
+        let delivery_key = crate::context::DeliveryKey {
+            turn: index,
+            tool_count: schemas.len(),
+            is_compaction: false,
+        };
+        ctx.capture_delivery(delivery_key.clone(), delivery);
+
         // The context budget (025): compact if it is on and called for, and never send a request
         // over the budget. A summary call's cost is the session's too (FR-013).
         sandbox.set_read_budget(ctx.result_cap());
         let prepared = ctx
-            .prepare(&mut convo, &schemas, model, deadline, index)
+            .prepare_with_captured_delivery(
+                &mut convo,
+                &schemas,
+                &delivery_key,
+                model,
+                deadline,
+                index,
+            )
             .await;
+        let delivery = ctx
+            .take_prepared_delivery(&delivery_key)
+            .unwrap_or_default();
         let mut structural_compaction = false;
         for e in ctx.take_events() {
             if matches!(
@@ -530,7 +601,9 @@ pub async fn run_loop(
         let mut overflow_retried = false;
         let turn = loop {
             let call_start = Instant::now();
-            match complete_with_retry(model, &convo, &schemas, opts.max_retries, deadline).await {
+            let outbound = delivery.apply_to_conversation(&convo);
+            match complete_with_retry(model, &outbound, &schemas, opts.max_retries, deadline).await
+            {
                 Ok(t) => {
                     // Non-streaming path, so no time-to-first-token — record the whole round-trip as latency.
                     if let Some(rec) = &opts.metrics {
@@ -601,7 +674,8 @@ pub async fn run_loop(
                         }
                         if compacted && Instant::now() < deadline {
                             prepared.sent_bytes =
-                                crate::context::budget::estimate_bytes(&convo, &schemas);
+                                crate::context::budget::estimate_bytes(&convo, &schemas)
+                                    .saturating_add(delivery.suffix_bytes());
                             emit(
                                 opts,
                                 "  context: emergency compaction after provider length error; retrying turn",
@@ -649,6 +723,7 @@ pub async fn run_loop(
         if turn.tool_calls.is_empty() {
             turns.push(TranscriptTurn {
                 notes: std::mem::take(&mut turn_notes),
+                context_delivery: turn_delivery_diag.take(),
                 index,
                 assistant_text: assistant_text.clone(),
                 calls: Vec::new(),
@@ -892,6 +967,7 @@ pub async fn run_loop(
                         calls: recorded,
                         duration_ms: ms_since(turn_start),
                         notes: turn_notes,
+                        context_delivery: turn_delivery_diag.take(),
                     });
                     status = EpisodeStatus::Terminated { detail };
                     break 'outer;
@@ -1007,6 +1083,7 @@ pub async fn run_loop(
                     }
                     turns.push(TranscriptTurn {
                         notes: std::mem::take(&mut turn_notes),
+                        context_delivery: turn_delivery_diag.take(),
                         index,
                         assistant_text,
                         calls: recorded,
@@ -1058,6 +1135,7 @@ pub async fn run_loop(
                     }
                     turns.push(TranscriptTurn {
                         notes: std::mem::take(&mut turn_notes),
+                        context_delivery: turn_delivery_diag.take(),
                         index,
                         assistant_text,
                         calls: recorded,
@@ -1066,6 +1144,7 @@ pub async fn run_loop(
                     break 'outer;
                 }
 
+                discipline.observe(tc, &outcome);
                 match stuck.observe(tc, &outcome) {
                     crate::stuck::StuckSignal::None => {}
                     crate::stuck::StuckSignal::Remind(r) => pending.push(r.into_note()),
@@ -1088,6 +1167,7 @@ pub async fn run_loop(
                         };
                         turns.push(TranscriptTurn {
                             notes: std::mem::take(&mut turn_notes),
+                            context_delivery: turn_delivery_diag.take(),
                             index,
                             assistant_text,
                             calls: recorded,
@@ -1112,6 +1192,7 @@ pub async fn run_loop(
                 }
                 turns.push(TranscriptTurn {
                     notes: std::mem::take(&mut turn_notes),
+                    context_delivery: turn_delivery_diag.take(),
                     index,
                     assistant_text,
                     calls: recorded,
@@ -1123,6 +1204,7 @@ pub async fn run_loop(
 
         turns.push(TranscriptTurn {
             notes: std::mem::take(&mut turn_notes),
+            context_delivery: turn_delivery_diag.take(),
             index,
             assistant_text,
             calls: recorded,

@@ -20,9 +20,10 @@ use std::time::Instant;
 use tokio::task::JoinHandle;
 
 use crate::metrics::Recorder;
-use crate::provider::{Conversation, Message, Model, Usage};
+use crate::provider::{Conversation, Message, Model, ToolSchema, Usage};
 use crate::spend::SpendCap;
 
+use super::checkpoint::{Checkpoint, CheckpointRef};
 use super::summary::{self, SummaryState};
 
 /// Distinct metrics stop/label tag for background precomputed compaction calls (MOON-347).
@@ -39,12 +40,28 @@ pub struct PrecomputeKey {
     pub conversation_hash: u64,
 }
 
+/// How a background precomputation request is executed.
+#[derive(Debug, Clone)]
+pub enum PrecomputeMode {
+    /// Standalone 025 summary call (separate system prompt, zero tools).
+    Standalone { system: String, request: String },
+    /// Cache-hot prefix compaction call over the live conversation prefix and tools, with
+    /// standalone fallback fields if the prefix call fails.
+    CacheHot {
+        prefix: Conversation,
+        tools: Vec<ToolSchema>,
+        catalog: Vec<CheckpointRef>,
+        words: u32,
+        fallback_system: String,
+        fallback_request: String,
+    },
+}
+
 /// Pure, self-contained specification for one background summarization call.
 #[derive(Debug, Clone)]
 pub struct PrecomputeJob {
     pub key: PrecomputeKey,
-    pub system: String,
-    pub request: String,
+    pub mode: PrecomputeMode,
     pub max_bytes: usize,
     pub deadline: Instant,
 }
@@ -54,6 +71,7 @@ pub struct PrecomputeJob {
 pub struct PrecomputeCandidate {
     pub key: PrecomputeKey,
     pub text: String,
+    pub checkpoint: Option<Checkpoint>,
     pub usage: Option<Usage>,
     pub latency_ms: u64,
     /// True when the background task already recorded this call against `SpendCap` and `Recorder`.
@@ -159,17 +177,47 @@ impl PrecomputeSlot {
         let key = job.key.clone();
         let handle = tokio::spawn(async move {
             let started = Instant::now();
-            let result = summary::summarize(
-                model.as_ref(),
-                job.system,
-                job.request,
-                job.max_bytes,
-                job.deadline,
-            )
-            .await;
+            let result: Result<(String, Option<Checkpoint>, Option<Usage>), String> = match job.mode
+            {
+                PrecomputeMode::Standalone { system, request } => {
+                    summary::summarize(model.as_ref(), system, request, job.max_bytes, job.deadline)
+                        .await
+                        .map(|(text, usage)| (text, None, usage))
+                }
+                PrecomputeMode::CacheHot {
+                    prefix,
+                    tools,
+                    catalog,
+                    words,
+                    fallback_system,
+                    fallback_request,
+                } => match summary::summarize_cache_hot(
+                    model.as_ref(),
+                    &prefix,
+                    &tools,
+                    &catalog,
+                    words,
+                    job.max_bytes,
+                    job.deadline,
+                )
+                .await
+                {
+                    Ok(out) => Ok((out.text, out.checkpoint, out.usage)),
+                    Err(_) if Instant::now() < job.deadline => summary::summarize(
+                        model.as_ref(),
+                        fallback_system,
+                        fallback_request,
+                        job.max_bytes,
+                        job.deadline,
+                    )
+                    .await
+                    .map(|(text, usage)| (text, None, usage)),
+                    Err(e) => Err(e),
+                },
+            };
             let latency_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
             match result {
-                Ok((text, usage)) => {
+                Ok((text, checkpoint, usage)) => {
                     if let (Some(cap), Some(u)) = (&spend, &usage) {
                         cap.record(model.id(), u);
                     }
@@ -186,6 +234,7 @@ impl PrecomputeSlot {
                     Ok(PrecomputeCandidate {
                         key: job.key,
                         text,
+                        checkpoint,
                         usage,
                         latency_ms,
                         billed: true,

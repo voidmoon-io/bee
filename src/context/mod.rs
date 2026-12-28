@@ -11,14 +11,16 @@
 //! from the conversation, so it never sees compaction (FR-011).
 
 pub mod budget;
+pub mod checkpoint;
 pub mod compact;
 pub mod config;
+pub mod contributors;
 pub mod packet;
 pub mod precompute;
 pub mod summary;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::metrics::Recorder;
@@ -27,13 +29,26 @@ use crate::provider::{Conversation, Message, Model, ToolSchema, Usage};
 use crate::spend::SpendCap;
 use crate::transcript::{CompactionEvent, CompactionKind};
 
+use checkpoint::{
+    build_reference_catalog, Checkpoint, CheckpointAuthorities, CheckpointChangesContributor,
+    CheckpointRef, CheckpointStalenessTracker,
+};
 use compact::{CallNote, TurnSpan};
 use packet::ArtifactTrail;
-use precompute::{PrecomputeJob, PrecomputeKey, PrecomputeSlot};
+use precompute::{PrecomputeJob, PrecomputeKey, PrecomputeMode, PrecomputeSlot};
 use summary::SummaryState;
 
 pub use budget::{ContextBudget, WindowSource};
+pub use checkpoint::{
+    compaction_submit_schema, CheckpointNote, CheckpointNoteKind, CheckpointRefKind,
+    CompactionSubmitTool, COMPACTION_SUBMIT_TOOL,
+};
 pub use config::{ConfigError, ContextConfig, ResolvedContext};
+pub use contributors::{
+    ContextContributor, ContextDelivery, Contribution, ContributionClass, ContributionDiagnostic,
+    ContributionLifetime, ContributorFailure, ContributorRegistry, DeliveryDiagnostic, DeliveryKey,
+    PreparedDeliverySlot, RequestSnapshot,
+};
 use serde::{Deserialize, Serialize};
 
 /// The share of the working size a fold's state packet may take.
@@ -118,6 +133,13 @@ pub struct ContextManager {
     last_model_turn_at: Option<Instant>,
     /// Single background precomputed compaction slot (aborted on drop/reset/error/fork).
     precompute: PrecomputeSlot,
+    /// Single-use slot sharing a resolved request-local context delivery between sizing and send.
+    prepared_delivery: PreparedDeliverySlot,
+    /// Live authorities (plan, jobs, lessons) consulted when building typed checkpoint catalogs
+    /// and checking post-checkpoint staleness.
+    authorities: Arc<Mutex<CheckpointAuthorities>>,
+    /// Active typed checkpoint + one-shot delta state shared with [`CheckpointChangesContributor`].
+    staleness: CheckpointStalenessTracker,
 }
 
 /// The turns a compaction takes out of the conversation, and what its event says about them.
@@ -211,6 +233,9 @@ impl ContextManager {
                 events: Vec::new(),
                 last_model_turn_at: None,
                 precompute: PrecomputeSlot::default(),
+                prepared_delivery: PreparedDeliverySlot::default(),
+                authorities: Arc::new(Mutex::new(CheckpointAuthorities::default())),
+                staleness: CheckpointStalenessTracker::new(),
             },
             notice,
         ))
@@ -227,6 +252,7 @@ impl ContextManager {
     ) -> Result<Option<String>, ConfigError> {
         let (fresh, notice) = Self::for_session(inputs, None, model_id)?;
         self.precompute.cancel();
+        self.prepared_delivery.clear();
         self.cfg = fresh.cfg;
         self.budget = fresh.budget;
         self.working = fresh.working;
@@ -266,6 +292,22 @@ impl ContextManager {
 
     pub fn config(&self) -> &ResolvedContext {
         &self.cfg
+    }
+
+    /// Capture a resolved request-local [`ContextDelivery`] for `key` so sizing and dispatch reuse
+    /// the exact same payload without double-invoking contributors.
+    pub fn capture_delivery(&mut self, key: DeliveryKey, delivery: ContextDelivery) {
+        self.prepared_delivery.capture(key, delivery);
+    }
+
+    /// Consume the previously captured delivery for `key` (returns `None` on mismatch or repeat).
+    pub fn take_prepared_delivery(&mut self, key: &DeliveryKey) -> Option<ContextDelivery> {
+        self.prepared_delivery.take(key)
+    }
+
+    /// Drop any unused captured delivery.
+    pub fn clear_prepared_delivery(&mut self) {
+        self.prepared_delivery.clear();
     }
 
     /// The bytes of one tool result the model may receive: the smaller of the configured byte cap and
@@ -432,9 +474,75 @@ impl ContextManager {
         }
     }
 
-    /// The session's live plan, so a fold can state it. Call before [`prepare`](Self::prepare).
+    /// The session's live plan, so a fold can state it and typed checkpoints can track milestone
+    /// drift. Call before [`prepare`](Self::prepare).
     pub fn track_plan(&mut self, plan: &SharedPlan) {
         self.plan = Some(plan.clone());
+        self.authorities
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .plan = Some(plan.clone());
+    }
+
+    /// The session's background job table, so typed checkpoints can cite and track job status.
+    pub fn track_jobs(&mut self, jobs: &Arc<crate::tools::job::JobTable>) {
+        self.authorities
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .jobs = Some(Arc::clone(jobs));
+    }
+
+    /// Supply a live lesson-state lookup `(id -> (text, state_label))` for typed checkpoints and
+    /// staleness detection.
+    pub fn track_lesson_states(&mut self, loader: checkpoint::LessonStateLoader) {
+        self.authorities
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lesson_states = Some(loader);
+    }
+
+    /// Track a durable [`crate::lessons::Ledger`] so typed checkpoints can cite active lessons and
+    /// alert the model if a cited lesson later transitions to `suspect` or `dead`.
+    #[cfg(feature = "repro")]
+    pub fn track_lessons_ledger(&mut self, ledger: &crate::lessons::Ledger) {
+        let ledger = ledger.clone();
+        self.track_lesson_states(Arc::new(move || {
+            let Ok(view) = ledger.fold() else {
+                return BTreeMap::new();
+            };
+            view.lessons
+                .into_iter()
+                .map(|l| (l.id, (l.text, l.state.label().to_string())))
+                .collect()
+        }));
+    }
+
+    /// Shared handle to this manager's active checkpoint staleness tracker.
+    pub fn staleness_tracker(&self) -> CheckpointStalenessTracker {
+        self.staleness.clone()
+    }
+
+    /// Build a [`CheckpointChangesContributor`] bound to this manager's active checkpoint and
+    /// live authorities.
+    pub fn checkpoint_changes_contributor(&self) -> Arc<CheckpointChangesContributor> {
+        Arc::new(CheckpointChangesContributor::new(
+            self.staleness.clone(),
+            Arc::clone(&self.authorities),
+        ))
+    }
+
+    /// Current typed checkpoint installed by the most recent cache-hot compaction, if any.
+    pub fn active_checkpoint(&self) -> Option<&Checkpoint> {
+        self.summary.as_ref().and_then(|s| s.checkpoint.as_ref())
+    }
+
+    fn build_catalog(&self) -> Vec<CheckpointRef> {
+        let authorities = self
+            .authorities
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        build_reference_catalog(&authorities, self.active_checkpoint(), &self.notes)
     }
 
     /// The session's wakeups, so a fold can say what is already waiting.
@@ -472,18 +580,25 @@ impl ContextManager {
         }
     }
 
-    /// Replace the head and the folded turns with the new summary `text`, which covers any earlier
-    /// summary and marker.
+    /// Replace the head and the folded turns with the new summary `text` (and optional typed
+    /// `checkpoint`), which covers any earlier summary and marker.
     fn fold_into_summary(
         &mut self,
         convo: &mut Conversation,
         tools: &[ToolSchema],
         fold: Fold,
         text: String,
+        checkpoint: Option<Checkpoint>,
         usage: Option<Usage>,
     ) {
         let (first, last) = fold.turns;
-        let state = SummaryState::next(self.summary.as_ref(), text, first, last);
+        let state = SummaryState::next_with_checkpoint(
+            self.summary.as_ref(),
+            text,
+            checkpoint.clone(),
+            first,
+            last,
+        );
         self.turns_gone += fold.count;
         self.trail
             .record(&convo.messages[fold.head_end..fold.end], &self.notes);
@@ -494,6 +609,7 @@ impl ContextManager {
             self.head_message(state.message_text(), tools),
         );
         self.summary = Some(state);
+        self.staleness.set_checkpoint(checkpoint);
         self.head_summary = true;
         self.head_marker = false;
         self.settle_request(convo, lift);
@@ -564,6 +680,29 @@ impl ContextManager {
         deadline: Instant,
         turn: u32,
     ) -> Result<Prepared, ContextExhausted> {
+        self.prepare_with_delivery(
+            convo,
+            tools,
+            &ContextDelivery::default(),
+            model,
+            deadline,
+            turn,
+        )
+        .await
+    }
+
+    /// Like [`prepare`](Self::prepare), additionally accounting for the transient request-local
+    /// suffix bytes carried by `delivery` so the outbound request never exceeds the context budget
+    /// and [`observe`](Self::observe) calibrates against the exact bytes sent.
+    pub async fn prepare_with_delivery(
+        &mut self,
+        convo: &mut Conversation,
+        tools: &[ToolSchema],
+        delivery: &ContextDelivery,
+        model: &dyn Model,
+        deadline: Instant,
+        turn: u32,
+    ) -> Result<Prepared, ContextExhausted> {
         let mut summary_usage = None;
         let mut summary_already_billed = false;
         if self.cfg.compaction {
@@ -571,7 +710,53 @@ impl ContextManager {
             summary_usage = usage;
             summary_already_billed = billed;
         }
-        let sent_bytes = budget::estimate_bytes(convo, tools);
+        let sent_bytes =
+            budget::estimate_bytes(convo, tools).saturating_add(delivery.suffix_bytes());
+        let media_tokens = budget::estimate_media_tokens(convo);
+        let estimate_tokens = self.tokens(sent_bytes).saturating_add(media_tokens);
+        self.last_media_tokens = media_tokens;
+        if estimate_tokens > self.budget.tokens() {
+            return Err(ContextExhausted {
+                detail: format!(
+                    "the next request is about {estimate_tokens} tokens; the context budget is {} \
+                     ({}-token window less {} for the reply)",
+                    self.budget.tokens(),
+                    self.budget.window,
+                    self.budget.reply_reserve
+                ),
+            });
+        }
+        Ok(Prepared {
+            estimate_tokens,
+            sent_bytes,
+            summary_usage,
+            summary_already_billed,
+        })
+    }
+
+    /// Like [`prepare_with_delivery`](Self::prepare_with_delivery), sizing against the delivery
+    /// previously captured in [`PreparedDeliverySlot`] under `key` without consuming it yet.
+    pub async fn prepare_with_captured_delivery(
+        &mut self,
+        convo: &mut Conversation,
+        tools: &[ToolSchema],
+        key: &DeliveryKey,
+        model: &dyn Model,
+        deadline: Instant,
+        turn: u32,
+    ) -> Result<Prepared, ContextExhausted> {
+        let suffix_bytes = self
+            .prepared_delivery
+            .peek(key)
+            .map_or(0, ContextDelivery::suffix_bytes);
+        let mut summary_usage = None;
+        let mut summary_already_billed = false;
+        if self.cfg.compaction {
+            let (usage, billed) = self.compact(convo, tools, model, deadline, turn).await;
+            summary_usage = usage;
+            summary_already_billed = billed;
+        }
+        let sent_bytes = budget::estimate_bytes(convo, tools).saturating_add(suffix_bytes);
         let media_tokens = budget::estimate_media_tokens(convo);
         let estimate_tokens = self.tokens(sent_bytes).saturating_add(media_tokens);
         self.last_media_tokens = media_tokens;
@@ -705,10 +890,28 @@ impl ContextManager {
             summary::render_request(prev.as_deref(), convo, &folded, first_turn, &self.notes);
         let max_bytes = self.share_bytes(self.cfg.summary_share);
 
+        let mode = if self.cfg.cache_hot_compaction {
+            PrecomputeMode::CacheHot {
+                prefix: Conversation {
+                    system: convo.system.clone(),
+                    messages: convo.messages[..fold_end].to_vec(),
+                },
+                tools: tools.to_vec(),
+                catalog: self.build_catalog(),
+                words,
+                fallback_system: summary::system_prompt(words),
+                fallback_request: request,
+            }
+        } else {
+            PrecomputeMode::Standalone {
+                system: summary::system_prompt(words),
+                request,
+            }
+        };
+
         Some(PrecomputeJob {
             key,
-            system: summary::system_prompt(words),
-            request,
+            mode,
             max_bytes,
             deadline,
         })
@@ -905,7 +1108,14 @@ impl ContextManager {
                         turns: (candidate.key.first_turn, candidate.key.last_turn),
                         before_tokens: before,
                     };
-                    self.fold_into_summary(convo, tools, fold, candidate.text, candidate.usage);
+                    self.fold_into_summary(
+                        convo,
+                        tools,
+                        fold,
+                        candidate.text,
+                        candidate.checkpoint,
+                        candidate.usage,
+                    );
                     return (candidate.usage, candidate.billed);
                 }
             }
@@ -945,14 +1155,41 @@ impl ContextManager {
         }
         let words = (b * f64::from(self.cfg.summary_share) * 0.75) as u32;
         let request = summary::render_request(prev.as_deref(), convo, &folded, first, &self.notes);
-        let outcome = summary::summarize(
-            model,
-            summary::system_prompt(words),
-            request,
-            max_bytes,
-            deadline,
-        )
-        .await;
+        let outcome: Result<(String, Option<Checkpoint>, Option<Usage>), String> =
+            if self.cfg.cache_hot_compaction {
+                let prefix = Conversation {
+                    system: convo.system.clone(),
+                    messages: convo.messages[..fold_end].to_vec(),
+                };
+                let catalog = self.build_catalog();
+                match summary::summarize_cache_hot(
+                    model, &prefix, tools, &catalog, words, max_bytes, deadline,
+                )
+                .await
+                {
+                    Ok(out) => Ok((out.text, out.checkpoint, out.usage)),
+                    Err(_) if Instant::now() < deadline => summary::summarize(
+                        model,
+                        summary::system_prompt(words),
+                        request,
+                        max_bytes,
+                        deadline,
+                    )
+                    .await
+                    .map(|(text, usage)| (text, None, usage)),
+                    Err(e) => Err(e),
+                }
+            } else {
+                summary::summarize(
+                    model,
+                    summary::system_prompt(words),
+                    request,
+                    max_bytes,
+                    deadline,
+                )
+                .await
+                .map(|(text, usage)| (text, None, usage))
+            };
         let fold = Fold {
             turn,
             preamble,
@@ -963,8 +1200,8 @@ impl ContextManager {
             before_tokens: before,
         };
         match outcome {
-            Ok((text, usage)) => {
-                self.fold_into_summary(convo, tools, fold, text, usage);
+            Ok((text, checkpoint, usage)) => {
+                self.fold_into_summary(convo, tools, fold, text, checkpoint, usage);
                 (usage, false)
             }
             Err(error) => {
@@ -1013,14 +1250,42 @@ impl ContextManager {
             });
         }
         let request = summary::render_request(prev.as_deref(), convo, &folded, first, &self.notes);
-        let (text, usage) = summary::summarize(
-            model,
-            summary::system_prompt(words),
-            request,
-            max_bytes,
-            deadline,
-        )
-        .await?;
+        let (text, checkpoint, usage) = if self.cfg.cache_hot_compaction {
+            let prefix = Conversation {
+                system: convo.system.clone(),
+                messages: convo.messages[..fold_end].to_vec(),
+            };
+            let catalog = self.build_catalog();
+            match summary::summarize_cache_hot(
+                model, &prefix, tools, &catalog, words, max_bytes, deadline,
+            )
+            .await
+            {
+                Ok(out) => (out.text, out.checkpoint, out.usage),
+                Err(_) if Instant::now() < deadline => {
+                    let (t, u) = summary::summarize(
+                        model,
+                        summary::system_prompt(words),
+                        request,
+                        max_bytes,
+                        deadline,
+                    )
+                    .await?;
+                    (t, None, u)
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            let (t, u) = summary::summarize(
+                model,
+                summary::system_prompt(words),
+                request,
+                max_bytes,
+                deadline,
+            )
+            .await?;
+            (t, None, u)
+        };
 
         let fold = Fold {
             turn,
@@ -1031,7 +1296,7 @@ impl ContextManager {
             turns: (first, last),
             before_tokens: before,
         };
-        self.fold_into_summary(convo, tools, fold, text, usage);
+        self.fold_into_summary(convo, tools, fold, text, checkpoint, usage);
         Ok(usage)
     }
 
@@ -1163,7 +1428,7 @@ impl ContextManager {
             };
             match outcome {
                 Ok((text, usage)) => {
-                    self.fold_into_summary(convo, tools, fold, text, usage);
+                    self.fold_into_summary(convo, tools, fold, text, None, usage);
                     summary_usage = usage;
                 }
                 Err(error) => self.remove_fold(convo, tools, fold, error),
@@ -1205,6 +1470,8 @@ impl ContextManager {
     /// model, not the conversation. Any in-flight background precompute task is aborted.
     pub fn reset(&mut self) {
         self.precompute.cancel();
+        self.prepared_delivery.clear();
+        self.staleness.clear();
         self.last_request_tokens = None;
         self.last_media_tokens = 0;
         self.last_model_turn_at = None;
@@ -1273,6 +1540,8 @@ impl ContextManager {
             .filter(|(id, _)| live.contains(id.as_str()))
             .collect();
         self.summary = snapshot.summary;
+        self.staleness
+            .set_checkpoint(self.summary.as_ref().and_then(|s| s.checkpoint.clone()));
         self.head_summary = snapshot.head_summary;
         self.head_marker = snapshot.head_marker;
         self.head_request = snapshot.head_request;

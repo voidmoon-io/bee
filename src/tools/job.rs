@@ -331,6 +331,143 @@ impl JobTable {
         }
     }
 
+    /// Snapshot each known job's `(id, short_status)` for checkpoint reference catalogs and live
+    /// staleness detection without mutating any output cursors.
+    pub fn status_snapshots(&self) -> Vec<(String, String)> {
+        let inner = lock(&self.inner);
+        inner
+            .jobs
+            .iter()
+            .map(|job| {
+                let status = match job.status() {
+                    Status::Running => "running".to_string(),
+                    Status::Exited(es) => match (es.code(), es.signal()) {
+                        (Some(code), _) => format!("exited({code})"),
+                        (None, Some(sig)) => format!("signal({sig})"),
+                        (None, None) => "ended".to_string(),
+                    },
+                    Status::Failed => "failed".to_string(),
+                };
+                (job.id.clone(), status)
+            })
+            .collect()
+    }
+
+    /// Wait up to `grace` for `id` to finish; if it finishes in time, return a foreground-style
+    /// [`ToolResult`] with its output and exit code, otherwise hand it off to run in the
+    /// background with any partial output printed so far (advancing its cursor so a later
+    /// `job_read` returns only new output).
+    pub async fn wait_or_handoff(&self, id: &str, grace: Duration) -> Result<ToolResult, String> {
+        let job = self.get(id)?;
+        let mut done = job.done.clone();
+        let _ = tokio::time::timeout(grace, wait_until_done_or_stopped(&job, &mut done)).await;
+
+        let ended = !job.running();
+        let mut state = lock(&job.state);
+        let (out, out_lost) = state.stdout.page(self.limits.page, ended);
+        let (err, err_lost) = state
+            .stderr
+            .page(self.limits.page.saturating_sub(out.len()), ended);
+        let remaining = state.stdout.pending() + state.stderr.pending();
+        let exit = state.exit.clone();
+        drop(state);
+
+        if ended {
+            let mut text = String::new();
+            text.push_str(&out);
+            if !err.is_empty() {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str("[stderr]\n");
+                text.push_str(&err);
+            }
+            let (is_error, exit_code) = match exit {
+                Some(Ok(es)) => {
+                    if es.success() {
+                        (false, es.code())
+                    } else {
+                        if !text.is_empty() && !text.ends_with('\n') {
+                            text.push('\n');
+                        }
+                        if let Some(code) = es.code() {
+                            text.push_str(&format!("[exit code: {code}]"));
+                            (true, Some(code))
+                        } else if let Some(sig) = es.signal() {
+                            text.push_str(&format!("[killed by signal {sig}]"));
+                            (true, None)
+                        } else {
+                            text.push_str("[exited non-zero]");
+                            (true, None)
+                        }
+                    }
+                }
+                Some(Err(e)) => {
+                    if !text.is_empty() && !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    text.push_str(&format!("[failed: {e}]"));
+                    (true, None)
+                }
+                None => (false, Some(0)),
+            };
+            let mut res = if is_error {
+                ToolResult::error(text)
+            } else {
+                ToolResult::ok(text)
+            };
+            res.exit_code = exit_code;
+            res.data = Some(serde_json::json!({
+                "handed_off": false,
+                "job_id": id,
+                "exit_code": exit_code,
+            }));
+            return Ok(res.with_provenance(Provenance::Child));
+        }
+
+        // Still running after `grace`: hand off cleanly to background job tracking.
+        let mut text = format!(
+            "[still running after {}s; handed off to background job {id}. Use `job_wait` \
+             {{\"id\": \"{id}\", \"timeout_secs\": N}}, `job_read`, or `job_kill` — do not \
+             re-run the command.]\n",
+            grace.as_secs()
+        );
+        if !out.is_empty() {
+            text.push_str(&out);
+        }
+        if !err.is_empty() {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str("[stderr]\n");
+            text.push_str(&err);
+        }
+        if out_lost + err_lost > 0 {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&format!(
+                "[{} bytes were discarded before handoff]\n",
+                out_lost + err_lost
+            ));
+        }
+        if remaining > 0 {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&format!(
+                "[{remaining} more bytes are waiting; call job_read]\n"
+            ));
+        }
+        let mut res = ToolResult::ok(text).with_provenance(Provenance::Child);
+        res.data = Some(serde_json::json!({
+            "handed_off": true,
+            "job_id": id,
+            "grace_secs": grace.as_secs(),
+        }));
+        Ok(res)
+    }
+
     /// Start `program` as a background job of `sandbox`, for the `bash` call made with `arguments`.
     /// Returns the job id.
     pub fn start(

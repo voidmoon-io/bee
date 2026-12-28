@@ -51,6 +51,7 @@ pub enum FileRequest {
     },
     Read(ReadRequest),
     Edit(EditRequest),
+    EditBatch(EditBatchRequest),
     Write(WriteRequest),
     Remove(RemoveRequest),
     List(ListRequest),
@@ -59,9 +60,9 @@ pub enum FileRequest {
 }
 
 /// Structured exit-0 payload emitted when `structured_output` is set on [`ReadRequest`],
-/// [`EditRequest`], or [`WriteRequest`]: `content` is the model-facing text (`diff` is
-/// presentation-only, never sent to the model; `attachments` carries multimodal media for
-/// `read_file`).
+/// [`EditRequest`], [`EditBatchRequest`], or [`WriteRequest`]: `content` is the model-facing text
+/// (`diff` is presentation-only, never sent to the model; `attachments` carries multimodal media
+/// for `read_file`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerOutput {
     pub content: String,
@@ -70,7 +71,7 @@ pub struct WorkerOutput {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<crate::provider::Attachment>,
     /// Typed change indicator emitted by convergent write workers (`write_file`, `edit_file`,
-    /// `ensure_line`) so callers never scrape model-facing prose.
+    /// `edit_batch`, `ensure_line`) so callers never scrape model-facing prose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed: Option<bool>,
     /// Typed 1-based continuation offset emitted by `read_file` when more lines remain.
@@ -79,6 +80,12 @@ pub struct WorkerOutput {
     /// Typed path/entry list emitted by `list_directory` and `glob`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entries: Option<Vec<String>>,
+    /// Lowercase hex SHA-256 of the file's full raw bytes observed or written by the worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Per-file `(path, sha256)` digests emitted by `edit_batch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_sha256: Option<Vec<(String, String)>>,
 }
 
 /// A `glob` request.
@@ -128,6 +135,10 @@ pub struct EnsureLineRequest {
     /// Create a missing file (`present` only). Without it a missing file is an error.
     #[serde(default)]
     pub create: bool,
+    /// Optional expected lowercase SHA-256 hex digest of the file before editing. Refused with
+    /// exit 1 (`stale revision`) if the file on disk differs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
     /// When true, exit 0 writes [`WorkerOutput`] JSON to stdout instead of plain text.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub structured_output: bool,
@@ -139,6 +150,10 @@ pub struct WriteRequest {
     pub path: String,
     #[serde(default)]
     pub content: String,
+    /// Optional expected lowercase SHA-256 hex digest of the existing file before overwriting.
+    /// Refused with exit 1 (`stale revision`) if the file is missing or its digest differs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
     /// When true, exit 0 writes [`WorkerOutput`] JSON to stdout instead of plain text.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub structured_output: bool,
@@ -210,6 +225,23 @@ pub struct EditRequest {
     /// Mutually exclusive with top-level `old_string`/`new_string`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edits: Option<Vec<EditItem>>,
+    /// Optional expected lowercase SHA-256 hex digest of the file before editing. Refused with
+    /// exit 1 (`stale revision`) if the file on disk differs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+    /// When true, exit 0 writes [`WorkerOutput`] JSON to stdout instead of plain text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structured_output: bool,
+}
+
+/// Maximum distinct files allowed in a single [`EditBatchRequest`].
+pub const MAX_BATCH_FILES: usize = 32;
+
+/// A staged multi-file atomic edit batch with reverse compensation on commit failure.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditBatchRequest {
+    pub edits: Vec<EditRequest>,
     /// When true, exit 0 writes [`WorkerOutput`] JSON to stdout instead of plain text.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub structured_output: bool,
@@ -227,6 +259,8 @@ struct RawEditRequest {
     #[serde(default)]
     edits: Option<Vec<EditItem>>,
     #[serde(default)]
+    expected_sha256: Option<String>,
+    #[serde(default)]
     structured_output: bool,
 }
 
@@ -243,6 +277,7 @@ impl TryFrom<RawEditRequest> for EditRequest {
             new_string: raw.new_string.unwrap_or_default(),
             replace_all: raw.replace_all,
             edits: raw.edits,
+            expected_sha256: raw.expected_sha256,
             structured_output: raw.structured_output,
         })
     }
@@ -438,6 +473,7 @@ pub fn run(input: &mut impl Read, out: &mut impl Write, err: &mut impl Write) ->
         },
         Ok(FileRequest::Read(req)) => run_read(&req, out, err),
         Ok(FileRequest::Edit(req)) => run_edit(&req, out, err),
+        Ok(FileRequest::EditBatch(req)) => run_edit_batch(&req, out, err),
         Ok(FileRequest::Write(req)) => run_write(&req, out, err),
         Ok(FileRequest::Remove(req)) => run_remove(&req, out, err),
         Ok(FileRequest::List(req)) => run_list(&req, out, err),
@@ -536,6 +572,7 @@ pub fn read_structured(
             byte_len: bytes.len(),
             name: Some(req.path.clone()),
         };
+        let sha = sha256_hex(&bytes);
         return Ok(WorkerOutput {
             content,
             diff: None,
@@ -543,11 +580,15 @@ pub fn read_structured(
             changed: None,
             next_offset: None,
             entries: None,
+            sha256: Some(sha),
+            batch_sha256: None,
         });
     }
 
+    let mut hashing = HashingBufReader::new(reader);
     let mut buf = Vec::new();
-    let next_offset = read_with_next_offset(reader, req, &mut buf)?;
+    let next_offset = read_with_next_offset(&mut hashing, req, &mut buf)?;
+    let sha = hashing.finish_hex();
     let content = String::from_utf8_lossy(&buf).into_owned();
     Ok(WorkerOutput {
         content,
@@ -556,7 +597,93 @@ pub fn read_structured(
         changed: None,
         next_offset,
         entries: None,
+        sha256: Some(sha),
+        batch_sha256: None,
     })
+}
+
+/// Lowercase 64-character hex SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+fn check_expected_sha256(
+    tool: &str,
+    path: &str,
+    expected: Option<&str>,
+    actual_bytes: &[u8],
+) -> Result<String, String> {
+    let actual = sha256_hex(actual_bytes);
+    if let Some(exp) = expected.map(str::trim).filter(|s| !s.is_empty()) {
+        if !actual.eq_ignore_ascii_case(exp) {
+            return Err(format!(
+                "{tool}: stale revision for {path}: expected sha256 {exp}, file on disk is now \
+                 {actual}; re-read the file before editing"
+            ));
+        }
+    }
+    Ok(actual)
+}
+
+/// Single-pass `BufRead` adapter that feeds every consumed byte into SHA-256 without an extra
+/// open or read pass over the file.
+struct HashingBufReader<R> {
+    inner: R,
+    hasher: sha2::Sha256,
+}
+
+impl<R: BufRead> HashingBufReader<R> {
+    fn new(inner: R) -> Self {
+        use sha2::Digest;
+        Self {
+            inner,
+            hasher: sha2::Sha256::new(),
+        }
+    }
+
+    fn finish_hex(self) -> String {
+        use sha2::Digest;
+        let digest = self.hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        hex
+    }
+}
+
+impl<R: BufRead> Read for HashingBufReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use sha2::Digest;
+        let n = self.inner.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+impl<R: BufRead> BufRead for HashingBufReader<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amt: usize) {
+        use sha2::Digest;
+        if amt > 0 {
+            if let Ok(buf) = self.inner.fill_buf() {
+                let take = amt.min(buf.len());
+                self.hasher.update(&buf[..take]);
+            }
+        }
+        self.inner.consume(amt);
+    }
 }
 
 /// Why a read failed: a rule (bad range, binary file) or the I/O itself.
@@ -918,6 +1045,18 @@ fn run_ensure_line(req: &EnsureLineRequest, out: &mut impl Write, err: &mut impl
             return 2;
         }
     };
+    let current_sha = match check_expected_sha256(
+        "ensure_line",
+        &req.path,
+        req.expected_sha256.as_deref(),
+        content.as_bytes(),
+    ) {
+        Ok(s) => s,
+        Err(why) => {
+            let _ = writeln!(err, "{why}");
+            return 1;
+        }
+    };
     let outcome = match ensure_line(&content, req) {
         Ok(o) => o,
         Err(why) => {
@@ -927,7 +1066,15 @@ fn run_ensure_line(req: &EnsureLineRequest, out: &mut impl Write, err: &mut impl
     };
     let Some(updated) = outcome.content else {
         let msg = format!("unchanged {}: {}\n", req.path, outcome.summary);
-        emit_worker_output(req.structured_output, msg, None, Some(false), None, out);
+        emit_worker_output_with_sha(
+            req.structured_output,
+            msg,
+            None,
+            Some(false),
+            None,
+            Some(current_sha),
+            out,
+        );
         return 0;
     };
     let written = if exists {
@@ -945,7 +1092,15 @@ fn run_ensure_line(req: &EnsureLineRequest, out: &mut impl Write, err: &mut impl
     }
     let created = if exists { "" } else { " (created the file)" };
     let msg = format!("changed {}: {}{created}\n", req.path, outcome.summary);
-    emit_worker_output(req.structured_output, msg, None, Some(true), None, out);
+    emit_worker_output_with_sha(
+        req.structured_output,
+        msg,
+        None,
+        Some(true),
+        None,
+        Some(sha256_hex(updated.as_bytes())),
+        out,
+    );
     0
 }
 
@@ -1137,6 +1292,18 @@ fn emit_worker_output(
     entries: Option<Vec<String>>,
     out: &mut impl Write,
 ) {
+    emit_worker_output_with_sha(structured, content, diff, changed, entries, None, out);
+}
+
+fn emit_worker_output_with_sha(
+    structured: bool,
+    content: String,
+    diff: Option<String>,
+    changed: Option<bool>,
+    entries: Option<Vec<String>>,
+    sha256: Option<String>,
+    out: &mut impl Write,
+) {
     if structured {
         let payload = WorkerOutput {
             content,
@@ -1145,6 +1312,8 @@ fn emit_worker_output(
             changed,
             next_offset: None,
             entries,
+            sha256,
+            batch_sha256: None,
         };
         let _ = serde_json::to_writer(&mut *out, &payload);
         let _ = writeln!(out);
@@ -1205,6 +1374,32 @@ fn created_note(dirs: &[std::path::PathBuf]) -> String {
 /// an existing text file over the same write-enabled descriptor so an overwrite diff can be
 /// returned without an extra `file_open` event.
 fn run_write(req: &WriteRequest, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    if let Some(exp) = req
+        .expected_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let existing = match std::fs::read(&req.path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let _ = writeln!(
+                    err,
+                    "write_file: stale revision for {}: expected sha256 {exp}, file does not exist",
+                    req.path
+                );
+                return 1;
+            }
+            Err(e) => {
+                let _ = writeln!(err, "write_file: {}: {e}", req.path);
+                return 2;
+            }
+        };
+        if let Err(why) = check_expected_sha256("write_file", &req.path, Some(exp), &existing) {
+            let _ = writeln!(err, "{why}");
+            return 1;
+        }
+    }
     let created = match create_parents(&req.path) {
         Ok(created) => created,
         Err((dir, e)) => {
@@ -1336,7 +1531,15 @@ fn run_write(req: &WriteRequest, out: &mut impl Write, err: &mut impl Write) -> 
         .map(|old| old != req.content.as_str())
         .unwrap_or(true);
     let content = format!("wrote {} bytes to {}{note}\n", req.content.len(), req.path);
-    emit_worker_output(true, content, diff, Some(changed), None, out);
+    emit_worker_output_with_sha(
+        true,
+        content,
+        diff,
+        Some(changed),
+        None,
+        Some(sha256_hex(req.content.as_bytes())),
+        out,
+    );
     0
 }
 
@@ -1460,6 +1663,18 @@ fn run_edit(req: &EditRequest, out: &mut impl Write, err: &mut impl Write) -> u8
             return 2;
         }
     };
+    let current_sha = match check_expected_sha256(
+        "edit_file",
+        &req.path,
+        req.expected_sha256.as_deref(),
+        content.as_bytes(),
+    ) {
+        Ok(s) => s,
+        Err(why) => {
+            let _ = writeln!(err, "{why}");
+            return 1;
+        }
+    };
     let applied = match apply(&content, req) {
         Ok(v) => v,
         Err(e) => {
@@ -1472,7 +1687,15 @@ fn run_edit(req: &EditRequest, out: &mut impl Write, err: &mut impl Write) -> u8
             "unchanged {}: already applied (old_string is gone, new_string is in place)\n",
             req.path
         );
-        emit_worker_output(req.structured_output, msg, None, Some(false), None, out);
+        emit_worker_output_with_sha(
+            req.structured_output,
+            msg,
+            None,
+            Some(false),
+            None,
+            Some(current_sha),
+            out,
+        );
         return 0;
     }
     if let Err(e) = write_in_place(&req.path, applied.content.as_bytes()) {
@@ -1498,7 +1721,202 @@ fn run_edit(req: &EditRequest, out: &mut impl Write, err: &mut impl Write) -> u8
         None
     };
     let msg = format!("edited {}: {n} {noun}\n", req.path);
-    emit_worker_output(req.structured_output, msg, diff, Some(true), None, out);
+    emit_worker_output_with_sha(
+        req.structured_output,
+        msg,
+        diff,
+        Some(true),
+        None,
+        Some(sha256_hex(applied.content.as_bytes())),
+        out,
+    );
+    0
+}
+
+/// Staged multi-file atomic edit batch inside one `bee file-worker` invocation.
+///
+/// 1. Validates and stages every file in memory (reading UTF-8, checking `expected_sha256`, and
+///    applying pure edits) before a single byte touches disk.
+/// 2. Commits modified files via [`write_in_place`] (preserving inodes, permissions, and exact
+///    per-file LSM grants without creating sibling temp/backup files).
+/// 3. If any file fails to write, compensates already-committed files in **reverse order** from
+///    their in-memory original bytes and reports exact rollback status.
+fn run_edit_batch(req: &EditBatchRequest, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    if req.edits.is_empty() {
+        let _ = writeln!(
+            err,
+            "edit_batch: `edits` must contain at least one file edit"
+        );
+        return 1;
+    }
+    if req.edits.len() > MAX_BATCH_FILES {
+        let _ = writeln!(
+            err,
+            "edit_batch: too many files ({}, max {MAX_BATCH_FILES})",
+            req.edits.len()
+        );
+        return 1;
+    }
+    let mut seen_paths = std::collections::HashSet::new();
+    for item in &req.edits {
+        if !seen_paths.insert(item.path.as_str()) {
+            let _ = writeln!(
+                err,
+                "edit_batch: duplicate path `{}` in batch; combine multiple edits to one file \
+                 into its `edits` array",
+                item.path
+            );
+            return 1;
+        }
+    }
+
+    struct StagedFile {
+        path: String,
+        original: String,
+        updated: String,
+        replaced: usize,
+        final_sha: String,
+    }
+
+    // Phase 1: stage & validate every file in memory before touching disk.
+    let mut staged: Vec<StagedFile> = Vec::with_capacity(req.edits.len());
+    for item in &req.edits {
+        let original = match std::fs::read(&item.path) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(s) => s,
+                Err(_) => {
+                    let _ = writeln!(
+                        err,
+                        "edit_batch: {} is not valid UTF-8; refusing entire batch",
+                        item.path
+                    );
+                    return 2;
+                }
+            },
+            Err(e) => {
+                let _ = writeln!(err, "edit_batch: reading {}: {e}", item.path);
+                return 2;
+            }
+        };
+        let orig_sha = match check_expected_sha256(
+            "edit_batch",
+            &item.path,
+            item.expected_sha256.as_deref(),
+            original.as_bytes(),
+        ) {
+            Ok(s) => s,
+            Err(why) => {
+                let _ = writeln!(err, "{why}");
+                return 1;
+            }
+        };
+        let applied = match apply(&original, item) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = writeln!(err, "edit_batch: {}: {e}", item.path);
+                return 1;
+            }
+        };
+        let final_sha = if applied.replaced == 0 {
+            orig_sha
+        } else {
+            sha256_hex(applied.content.as_bytes())
+        };
+        staged.push(StagedFile {
+            path: item.path.clone(),
+            original,
+            updated: applied.content,
+            replaced: applied.replaced,
+            final_sha,
+        });
+    }
+
+    // Phase 2: commit modified files in order, rolling back in reverse on any failure.
+    let mut committed_indices: Vec<usize> = Vec::new();
+    for (idx, file) in staged.iter().enumerate() {
+        if file.replaced == 0 {
+            continue;
+        }
+        if let Err(e) = write_in_place(&file.path, file.updated.as_bytes()) {
+            let mut rollback_errors: Vec<String> = Vec::new();
+            let mut rolled_back = 0usize;
+            for &prev_idx in committed_indices.iter().rev() {
+                let prev = &staged[prev_idx];
+                match write_in_place(&prev.path, prev.original.as_bytes()) {
+                    Ok(()) => rolled_back += 1,
+                    Err(re) => rollback_errors.push(format!("{}: {re}", prev.path)),
+                }
+            }
+            if rollback_errors.is_empty() {
+                let _ = writeln!(
+                    err,
+                    "edit_batch: writing {} failed ({e}); rolled back {rolled_back} previously \
+                     committed file(s)",
+                    file.path
+                );
+            } else {
+                let _ = writeln!(
+                    err,
+                    "edit_batch: writing {} failed ({e}); rolled back {rolled_back} file(s), \
+                     rollback errors: {}",
+                    file.path,
+                    rollback_errors.join("; ")
+                );
+            }
+            return 2;
+        }
+        committed_indices.push(idx);
+    }
+
+    let mut summary_lines = Vec::with_capacity(staged.len());
+    let mut diffs = Vec::new();
+    let mut batch_sha256 = Vec::with_capacity(staged.len());
+    let mut any_changed = false;
+
+    for file in &staged {
+        batch_sha256.push((file.path.clone(), file.final_sha.clone()));
+        if file.replaced == 0 {
+            summary_lines.push(format!("unchanged {}", file.path));
+        } else {
+            any_changed = true;
+            let noun = if file.replaced == 1 {
+                "replacement"
+            } else {
+                "replacements"
+            };
+            summary_lines.push(format!("edited {}: {} {noun}", file.path, file.replaced));
+            if req.structured_output {
+                if let Some((_, _, d)) = compute_unified_diff(
+                    &file.path,
+                    &file.original,
+                    &file.updated,
+                    DIFF_CONTEXT_LINES,
+                    DIFF_MAX_LINES,
+                ) {
+                    diffs.push(d);
+                }
+            }
+        }
+    }
+
+    let content = format!("{}\n", summary_lines.join("\n"));
+    let combined_diff = (!diffs.is_empty()).then(|| diffs.join("\n"));
+    if req.structured_output {
+        let payload = WorkerOutput {
+            content,
+            diff: combined_diff,
+            attachments: Vec::new(),
+            changed: Some(any_changed),
+            next_offset: None,
+            entries: None,
+            sha256: None,
+            batch_sha256: Some(batch_sha256),
+        };
+        let _ = serde_json::to_writer(&mut *out, &payload);
+        let _ = writeln!(out);
+    } else {
+        let _ = write!(out, "{content}");
+    }
     0
 }
 
@@ -1909,6 +2327,7 @@ mod tests {
             new_string: new.into(),
             replace_all: all,
             edits: None,
+            expected_sha256: None,
             structured_output: false,
         }
     }

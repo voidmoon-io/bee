@@ -382,6 +382,7 @@ fn admitted(n: usize) -> LessonEvent {
         check: format!("sha256:{n:064x}"),
         expected: Decision::Reproduced,
         commit: "c".repeat(40),
+        dependencies: Vec::new(),
         at: time::OffsetDateTime::UNIX_EPOCH,
     }
 }

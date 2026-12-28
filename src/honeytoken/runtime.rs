@@ -854,6 +854,7 @@ async fn plant_decoy_file(
         let req = FileRequest::Write(WriteRequest {
             path: path.to_string(),
             content: content.to_string(),
+            expected_sha256: None,
             structured_output: true,
         });
         let res = crate::tools::files::run_file_worker_structured("honey_deploy", &req, sb).await;

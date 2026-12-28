@@ -13,18 +13,23 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use comb_wire::{Case, Registry, Step};
+use comb_wire::{signature, Case, Hex, Outcome, Registry, Step};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-use super::crash::{CrashDetector, CrashOracle, DetectedCrash};
+use super::crash::{
+    minimize_case, verify_reliability, CaseOutcomeKind, CrashClass, CrashDetector, CrashOracle,
+    DetectedCrash,
+};
 use super::guest::{GuestClient, GuestError};
-use super::profile::{LabKind, LabProfile};
+use super::profile::{InjectionBackend, LabKind, LabProfile};
+use super::run::{CaseRun, Direction, FrameRecord};
 
 /// Default timeout for one QMP command round-trip.
 const QMP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -71,6 +76,51 @@ pub struct QemuArtifacts {
 }
 
 impl QemuArtifacts {
+    /// Read operator-configured QEMU lab artifact paths from environment variables.
+    ///
+    /// Checks profile-specific variables first (`BEE_WIRE_QEMU_<PROFILE>_KERNEL`, etc. where
+    /// `<PROFILE>` is uppercase with `-` replaced by `_`, e.g. `QEMU_KASAN`), falling back to
+    /// `BEE_WIRE_QEMU_KERNEL`, `BEE_WIRE_QEMU_ROOTFS`, `BEE_WIRE_QEMU_INITRD`,
+    /// `BEE_WIRE_QEMU_BIN` (default `/usr/bin/qemu-system-x86_64`), and
+    /// `BEE_WIRE_QEMU_KERNEL_SHA256`. Returns `None` unless both `KERNEL` and `ROOTFS` are set.
+    pub fn from_env(profile_name: &str) -> Option<Self> {
+        let prefix = format!(
+            "BEE_WIRE_QEMU_{}_",
+            profile_name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() {
+                    c.to_ascii_uppercase()
+                } else {
+                    '_'
+                })
+                .collect::<String>()
+        );
+        let lookup = |suffix: &str| -> Option<String> {
+            std::env::var(format!("{prefix}{suffix}"))
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| {
+                    std::env::var(format!("BEE_WIRE_QEMU_{suffix}"))
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                })
+        };
+        let kernel_path = PathBuf::from(lookup("KERNEL")?);
+        let rootfs_path = PathBuf::from(lookup("ROOTFS")?);
+        let initrd_path = lookup("INITRD").map(PathBuf::from);
+        let qemu_bin = PathBuf::from(
+            lookup("BIN").unwrap_or_else(|| "/usr/bin/qemu-system-x86_64".to_string()),
+        );
+        let expected_kernel_sha256 = lookup("KERNEL_SHA256");
+        Some(Self {
+            qemu_bin,
+            kernel_path,
+            initrd_path,
+            rootfs_path,
+            expected_kernel_sha256,
+        })
+    }
+
     /// Fail-closed validation: verify every required artifact exists as a regular file and check
     /// the kernel image's SHA-256 hash when pinned by `expected_kernel_sha256` or `profile`.
     pub fn verify(&self, profile: &LabProfile) -> Result<String, QemuError> {
@@ -431,6 +481,292 @@ pub struct QemuCaseOutcome {
     pub snapshot_restored: bool,
 }
 
+impl QemuCaseOutcome {
+    /// Convert this QEMU execution into a standard [`CaseRun`] so `net_send`, `net_diff`,
+    /// `net_run_get`, and PCAPNG export handle QEMU and `netns` labs uniformly.
+    pub fn to_case_run(&self, reg: &Registry, case: &Case) -> CaseRun {
+        let mut frames = Vec::new();
+        let mut anomalies: Vec<String> = Vec::new();
+        if let Ok(rendered) = case.render(reg) {
+            let send_steps: Vec<(usize, &comb_wire::Send)> = case
+                .steps
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, s)| match s {
+                    Step::Send(send) => Some((idx, send)),
+                    Step::Guest(_) => None,
+                })
+                .collect();
+            let mut at_us = 0u64;
+            for (f, (step, send)) in rendered.into_iter().zip(send_steps) {
+                at_us = at_us.saturating_add(f.delay_us);
+                let seed = &case.seeds[send.seed];
+                let pkt = reg.dissect(&seed.first, &f.bytes, &seed.opts());
+                let wire_len = u32::try_from(f.bytes.len()).unwrap_or(u32::MAX);
+                let anoms = pkt.anomaly_set();
+                anomalies.extend(anoms.iter().cloned());
+                frames.push(FrameRecord {
+                    direction: Direction::Sent,
+                    at_us,
+                    wire_len,
+                    bytes: Hex(f.bytes),
+                    summary: pkt.summary(),
+                    signature: signature(&pkt),
+                    anomalies: anoms,
+                    step: Some(step),
+                    answer: None,
+                    error: None,
+                });
+            }
+        }
+        anomalies.sort();
+        anomalies.dedup();
+
+        let id = if case.id.is_empty() {
+            case.compute_id()
+        } else {
+            case.id.clone()
+        };
+        let response = match &self.detected_crash {
+            Some(crash) => format!(
+                "{}:{}",
+                outcome_kind_label(crash.outcome),
+                crash_class_label(crash.class)
+            ),
+            None => "ok".into(),
+        };
+        CaseRun {
+            frames,
+            dropped: 0,
+            outcome: Outcome {
+                case: id,
+                response,
+                anomalies,
+            },
+        }
+    }
+}
+
+const fn outcome_kind_label(kind: CaseOutcomeKind) -> &'static str {
+    match kind {
+        CaseOutcomeKind::Ok => "ok",
+        CaseOutcomeKind::AnomalousResponse => "anomalous_response",
+        CaseOutcomeKind::Degraded => "degraded",
+        CaseOutcomeKind::Warn => "warn",
+        CaseOutcomeKind::Crash => "crash",
+        CaseOutcomeKind::Hang => "hang",
+    }
+}
+
+const fn crash_class_label(class: CrashClass) -> &'static str {
+    match class {
+        CrashClass::Kasan => "kasan",
+        CrashClass::Kmsan => "kmsan",
+        CrashClass::Kcsan => "kcsan",
+        CrashClass::Ubsan => "ubsan",
+        CrashClass::Bug => "bug",
+        CrashClass::Panic => "panic",
+        CrashClass::Gpf => "gpf",
+        CrashClass::Warning => "warning",
+        CrashClass::Lockup => "lockup",
+        CrashClass::RcuStall => "rcu_stall",
+        CrashClass::HungTask => "hung_task",
+        CrashClass::NullDeref => "null_deref",
+        CrashClass::UserCrash => "user_crash",
+    }
+}
+
+/// Async frame-injection transport attached to a live [`QemuLabHandle`] (host tap or in-guest
+/// `AF_PACKET` virtio-net-header backend, synthesis #9).
+pub trait QemuFrameSender: Send + Sync {
+    fn backend(&self) -> InjectionBackend {
+        InjectionBackend::HostTap
+    }
+
+    fn send_batch<'a>(
+        &'a self,
+        frames: Vec<comb_wire::Frame>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), QemuError>> + Send + 'a>>;
+}
+
+/// Configuration for a live [`QemuLabHandle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QemuLabConfig {
+    pub serial_wait: Duration,
+    pub suppressions: Vec<String>,
+    pub kernel_sha256: Option<String>,
+}
+
+impl Default for QemuLabConfig {
+    fn default() -> Self {
+        Self {
+            serial_wait: Duration::from_millis(250),
+            suppressions: Vec::new(),
+            kernel_sha256: None,
+        }
+    }
+}
+
+/// Result of live QEMU crash reproduction and optional minimization via [`QemuLabHandle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QemuReproResult {
+    pub detected: Option<DetectedCrash>,
+    pub minimized_case: Option<Case>,
+    pub steps_removed: usize,
+    pub ops_removed: usize,
+    pub repro_hits: u32,
+    pub repro_trials: u32,
+    pub console_log: String,
+}
+
+/// Ready-to-run QEMU lab handle combining a [`QemuSession<QmpClient>`] with a frame-injection
+/// transport (`QemuFrameSender`) so `WireRuntime` can drive `net_send`, `net_diff`, and
+/// `net_crash_triage` directly against a disposable guest VM.
+pub struct QemuLabHandle {
+    session: QemuSession<QmpClient>,
+    sender: Arc<dyn QemuFrameSender>,
+    config: QemuLabConfig,
+}
+
+impl QemuLabHandle {
+    pub fn new(
+        session: QemuSession<QmpClient>,
+        sender: Arc<dyn QemuFrameSender>,
+        config: QemuLabConfig,
+    ) -> Self {
+        Self {
+            session,
+            sender,
+            config,
+        }
+    }
+
+    pub fn profile(&self) -> &LabProfile {
+        self.session.profile()
+    }
+
+    pub fn backend(&self) -> InjectionBackend {
+        self.sender.backend()
+    }
+
+    pub fn kernel_sha256(&self) -> Option<&str> {
+        self.config.kernel_sha256.as_deref()
+    }
+
+    /// Execute one Case on the attached QEMU lab, restoring the root snapshot first.
+    pub async fn run_case(
+        &mut self,
+        reg: &Registry,
+        case: &Case,
+        window: Duration,
+    ) -> Result<QemuCaseOutcome, QemuError> {
+        let sups: Vec<&str> = self
+            .config
+            .suppressions
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let wait = window.max(self.config.serial_wait);
+        let sender = self.sender.clone();
+        self.session
+            .run_case(reg, case, &sups, wait, move |batch| {
+                let s = sender.clone();
+                async move { s.send_batch(batch).await }
+            })
+            .await
+    }
+
+    /// Reproduce a Case on this QEMU lab, optionally minimize it with [`minimize_case`], and
+    /// measure N-of-M reliability with [`verify_reliability`].
+    pub async fn reproduce_and_minimize(
+        &mut self,
+        reg: &Registry,
+        case: &Case,
+        trials: u32,
+        minimize: bool,
+        extra_suppressions: &[&str],
+    ) -> Result<QemuReproResult, QemuError> {
+        let trials = trials.clamp(1, 10);
+        let mut sups: Vec<String> = self.config.suppressions.clone();
+        for s in extra_suppressions {
+            sups.push((*s).to_string());
+        }
+        let sup_refs: Vec<&str> = sups.iter().map(String::as_str).collect();
+
+        let sender = self.sender.clone();
+        let initial = self
+            .session
+            .run_case(
+                reg,
+                case,
+                &sup_refs,
+                self.config.serial_wait,
+                move |batch| {
+                    let s = sender.clone();
+                    async move { s.send_batch(batch).await }
+                },
+            )
+            .await?;
+
+        let Some(detected) = initial.detected_crash else {
+            return Ok(QemuReproResult {
+                detected: None,
+                minimized_case: None,
+                steps_removed: 0,
+                ops_removed: 0,
+                repro_hits: 0,
+                repro_trials: trials,
+                console_log: initial.console_log,
+            });
+        };
+
+        let sender_oracle = self.sender.clone();
+        let mut oracle = QemuCrashOracle {
+            session: &mut self.session,
+            registry: reg,
+            suppressions: sups,
+            serial_wait: self.config.serial_wait,
+            send_batch: move |batch: Vec<comb_wire::Frame>| {
+                let s = sender_oracle.clone();
+                async move { s.send_batch(batch).await }
+            },
+        };
+
+        let (eval_case, minimized_case, steps_removed, ops_removed) = if minimize {
+            let min = minimize_case(&mut oracle, reg, case, &detected)
+                .await
+                .map_err(QemuError::Qmp)?;
+            (
+                min.case.clone(),
+                Some(min.case),
+                min.steps_removed,
+                min.ops_removed,
+            )
+        } else {
+            (case.clone(), None, 0, 0)
+        };
+
+        let rel = verify_reliability(&mut oracle, &eval_case, &detected, trials)
+            .await
+            .map_err(QemuError::Qmp)?;
+
+        Ok(QemuReproResult {
+            detected: Some(detected),
+            minimized_case,
+            steps_removed,
+            ops_removed,
+            repro_hits: rel.hits,
+            repro_trials: rel.trials,
+            console_log: initial.console_log,
+        })
+    }
+
+    /// Ask QEMU to quit cleanly over QMP.
+    pub async fn shutdown(mut self) {
+        let _ = self.session.snapshot.quit().await;
+    }
+}
+
 /// Orchestrates snapshot reset, typed [`Step::Guest`] actions, wire frame batches, and serial
 /// crash detection for a disposable QEMU lab (`ADR 0005 §§5–6`).
 pub struct QemuSession<S: SnapshotBackend> {
@@ -489,6 +825,9 @@ impl<S: SnapshotBackend> QemuSession<S> {
 
         // Always restore the clean root snapshot before executing a Case (synthesis #10).
         self.snapshot.reset_to_root().await?;
+        if let Some(guest) = self.guest.as_mut() {
+            let _ = guest.reset().await;
+        }
         let mark = self.serial.mark();
 
         let mut pending: Vec<comb_wire::Frame> = Vec::new();
@@ -559,7 +898,7 @@ where
 {
     async fn run(&mut self, case: &Case) -> Result<Option<DetectedCrash>, String> {
         let sups: Vec<&str> = self.suppressions.iter().map(String::as_str).collect();
-        let outcome = self
+        match self
             .session
             .run_case(
                 self.registry,
@@ -569,8 +908,14 @@ where
                 &mut self.send_batch,
             )
             .await
-            .map_err(|e| e.to_string())?;
-        Ok(outcome.detected_crash)
+        {
+            Ok(outcome) => Ok(outcome.detected_crash),
+            // During step-dropping minimization, a candidate may drop a prerequisite `Listen`
+            // step before a `SetSockOpt` step. Treat action-level refusals as non-reproducing
+            // candidates rather than aborting minimization, while real QMP/I/O errors still fail.
+            Err(QemuError::Guest(GuestError::Action(_))) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
     }
 }
 

@@ -146,17 +146,25 @@ impl Tool for NetScope {
         };
         let p = wire.policy();
         let active_labs = wire.active_labs().await;
+        let lab_capabilities = wire.lab_capabilities().await;
         let reg = wire.registry();
         let layers: Vec<String> = reg.layers().map(|l| l.name.clone()).collect();
         drop(reg);
         #[cfg(target_os = "linux")]
         let builtin_profiles = comb::wire::profile::LabProfile::builtin_names();
         #[cfg(not(target_os = "linux"))]
-        let builtin_profiles: &[&str] = &["netns-basic", "netns-strict", "qemu-kasan"];
+        let builtin_profiles: &[&str] = &[
+            "netns-basic",
+            "netns-strict",
+            "qemu-kasan",
+            "qemu-kmsan",
+            "qemu-kcsan",
+        ];
         let out = json!({
             "enforcement": wire.enforcement_label(),
             "labs": p.labs,
             "builtin_profiles": builtin_profiles,
+            "lab_capabilities": lab_capabilities,
             "active_labs": active_labs,
             "crashes": wire.crash_ids(),
             "custom_layers": wire.custom_layers(),
@@ -528,10 +536,11 @@ impl Tool for NetSend {
         {
             match wire.send_case(&args.lab, &case, window).await {
                 Ok((run_id, run)) => {
+                    let crash_id = wire.crash_for_case(&args.lab, &run.outcome.case);
                     let total_frames = run.frames.len();
                     let truncated = total_frames > INLINE_FRAME_LIMIT;
                     let frames: Vec<_> = run.frames.into_iter().take(INLINE_FRAME_LIMIT).collect();
-                    let out = json!({
+                    let mut out = json!({
                         "enforcement": wire.enforcement_label(),
                         "lab": args.lab,
                         "run_id": run_id,
@@ -542,6 +551,9 @@ impl Tool for NetSend {
                         "frames_truncated": truncated,
                         "frames": frames,
                     });
+                    if let Some(cid) = crash_id {
+                        out["crash_id"] = json!(cid);
+                    }
                     json_ok(
                         out,
                         Some(Provenance::Remote {
@@ -1118,27 +1130,42 @@ impl Tool for NetCrashTriage {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "net_crash_triage".into(),
-            description: "Parse a guest/kernel console log (KASAN, KMSAN, KCSAN, UBSAN, BUG, \
-                          GPF, WARNING, lockup, RCU stall, hung task, panic), extract a \
-                          normalized title and guilty stack frame, deduplicate against stored \
-                          `crash:…` handles, and record a Crash report (QEMU lab) or lab_failure \
-                          (netns lab, ADR 0005 §5)."
-                .into(),
+            description:
+                "Parse a guest/kernel console log (KASAN, KMSAN, KCSAN, UBSAN, BUG, \
+                          GPF, WARNING, lockup, RCU stall, hung task, panic) or reproduce and \
+                          minimize a stored `case:…` against an attached disposable QEMU lab \
+                          (`reproduce: true`), deduplicate against stored `crash:…` handles, and \
+                          record a Crash report (QEMU lab) or lab_failure (netns lab, ADR 0005 §5)."
+                    .into(),
             parameters: json!({
                 "type": "object",
-                "required": ["lab", "console_log"],
+                "required": ["lab"],
                 "properties": {
                     "lab": {
                         "type": "string",
-                        "description": "Lab profile that produced the console log (must be in [policy.wire].labs)."
+                        "description": "Lab profile that produced the console log or target QEMU lab for reproduction (must be in [policy.wire].labs)."
                     },
                     "console_log": {
                         "type": "string",
-                        "description": "Raw serial/netconsole/pstore console output (max 256 KiB)."
+                        "description": "Raw serial/netconsole/pstore console output (max 256 KiB). Required unless `reproduce: true`."
                     },
                     "case_id": {
                         "type": "string",
-                        "description": "Optional stored `case:…` handle that triggered this log."
+                        "description": "Stored `case:…` handle that triggered this log (required when `reproduce: true`)."
+                    },
+                    "reproduce": {
+                        "type": "boolean",
+                        "description": "If true, replay `case_id` against the attached disposable QEMU lab via QMP snapshot resets, measure N-of-M reliability, and optionally minimize."
+                    },
+                    "minimize": {
+                        "type": "boolean",
+                        "description": "When `reproduce: true`, shrink the reproducing Case to minimal steps and ops (default: true)."
+                    },
+                    "repro_trials": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10,
+                        "description": "When `reproduce: true`, number of N-of-M reliability trials (default: 3)."
                     },
                     "suppressions": {
                         "type": "array",
@@ -1152,13 +1179,26 @@ impl Tool for NetCrashTriage {
     }
 
     async fn call(&self, arguments: Value, _sandbox: &Sandbox) -> ToolResult {
+        fn default_true() -> bool {
+            true
+        }
+        fn default_trials() -> u32 {
+            3
+        }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Args {
             lab: String,
-            console_log: String,
+            #[serde(default)]
+            console_log: Option<String>,
             #[serde(default)]
             case_id: Option<String>,
+            #[serde(default)]
+            reproduce: bool,
+            #[serde(default = "default_true")]
+            minimize: bool,
+            #[serde(default = "default_trials")]
+            repro_trials: u32,
             #[serde(default)]
             suppressions: Vec<String>,
         }
@@ -1170,7 +1210,78 @@ impl Tool for NetCrashTriage {
             Ok(w) => w,
             Err(r) => return r,
         };
-        if args.console_log.len() > MAX_CONSOLE_LOG_BYTES {
+        if args.reproduce {
+            let Some(case_id) = args.case_id.as_deref() else {
+                return ToolResult::invalid_args(
+                    "net_crash_triage",
+                    "`reproduce: true` requires `case_id`",
+                );
+            };
+            #[cfg(target_os = "linux")]
+            {
+                let sup_refs: Vec<&str> = args.suppressions.iter().map(String::as_str).collect();
+                match wire
+                    .reproduce_crash_in_qemu(
+                        &args.lab,
+                        case_id,
+                        args.repro_trials,
+                        args.minimize,
+                        &sup_refs,
+                    )
+                    .await
+                {
+                    Ok(Some((report, minimized_case_id, deduplicated))) => {
+                        let out = json!({
+                            "lab": args.lab,
+                            "reproduced": true,
+                            "detected": true,
+                            "deduplicated": deduplicated,
+                            "crash_id": report.id,
+                            "minimized_case_id": minimized_case_id,
+                            "record_kind": report.record_kind,
+                            "report": report,
+                        });
+                        return json_ok(
+                            out,
+                            Some(Provenance::Remote {
+                                source: format!("wire:{}", args.lab),
+                            }),
+                        );
+                    }
+                    Ok(None) => {
+                        let out = json!({
+                            "lab": args.lab,
+                            "reproduced": false,
+                            "detected": false,
+                        });
+                        return json_ok(
+                            out,
+                            Some(Provenance::Remote {
+                                source: format!("wire:{}", args.lab),
+                            }),
+                        );
+                    }
+                    Err(e) => return wire_err("net_crash_triage", e),
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                if let Err(e) = wire.check_lab_allowed(&args.lab) {
+                    return wire_err("net_crash_triage", e);
+                }
+                return wire_err(
+                    "net_crash_triage",
+                    WireError::Unavailable("Wire QEMU reproduction requires Linux".into()),
+                );
+            }
+        }
+        let Some(console_log) = args.console_log.as_deref() else {
+            return ToolResult::invalid_args(
+                "net_crash_triage",
+                "supply `console_log` or set `reproduce: true` with `case_id`",
+            );
+        };
+        if console_log.len() > MAX_CONSOLE_LOG_BYTES {
             return ToolResult::invalid_args(
                 "net_crash_triage",
                 format!("console_log exceeds {MAX_CONSOLE_LOG_BYTES} bytes"),
@@ -1181,7 +1292,7 @@ impl Tool for NetCrashTriage {
             let sup_refs: Vec<&str> = args.suppressions.iter().map(String::as_str).collect();
             match wire.triage_console_log(
                 &args.lab,
-                &args.console_log,
+                console_log,
                 args.case_id.as_deref(),
                 &sup_refs,
             ) {

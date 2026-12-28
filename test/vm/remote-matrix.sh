@@ -2872,12 +2872,54 @@ finally:
     holder.wait(timeout=5)
 PY
 )
-rm -rf "$WIRE_DIR"
 if echo "$out" | grep -q 'WIRE_IFACES_OK'; then
   emit wire-host-iface-invisible PASS "$out"
 else
   emit wire-host-iface-invisible FAIL "$(echo "$out" | tr '\n' ' ')"
 fi
+
+# 4. Exercise the real session builder, supervisor and worker. Keep the binary
+# accessible inside the lab user namespace, as in the preceding case.
+WIRE_SESSION=$(realpath "$(dirname "$0")/wire-session.py")
+# The mock provider sends a single ICMP echo from lab0 to the netns-basic target.
+if out=$(
+    cd "$WIRE_DIR" || exit 1
+cat >policy.toml <<'END'
+[policy]
+name="wire-session"
+mode="enforce"
+[policy.wire]
+labs=["netns-basic"]
+pps=100
+max_frames_per_run=10
+END
+cat >scenario.toml <<END
+[scenario]
+finish=false
+id="wire-session"
+policy_path="$PWD/policy.toml"
+system_prompt="Test the lab."
+task="Send a single echo in the lab."
+turn_limit=4
+timeout_secs=90
+tools=["net_send"]
+END
+cat >provider.toml <<'END'
+[provider]
+provider="mock"
+[[provider.script]]
+tool="net_send"
+args={lab="netns-basic",frame_hex="02000000000202000000000108004500002400010000400166c40a0900010a09000208000460424200096265652077697265",window_ms=8000}
+[[provider.script]]
+text="Done."
+END
+    python3 "$WIRE_SESSION" 2>&1
+); then
+  emit wire-session-scope PASS "kernel worker, lab CIDRs and interface, audited bind denial and cleanup"
+else
+  emit wire-session-scope FAIL "$(printf '%s' "$out" | tail -5 | tr '\n|' '  ') $(tail -2 "$WIRE_DIR/session.log" | cut -c1-160 | tr '\n|' '  ')"
+fi
+rm -rf "$WIRE_DIR"
 
 rm -rf "$WORK"
 echo "SUMMARY|pass=$pass|fail=$fail"

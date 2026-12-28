@@ -605,7 +605,19 @@ impl WireRuntime {
             for running in labs {
                 running.lab.shutdown().await;
                 #[cfg(feature = "enforce")]
-                drop(running._scope);
+                {
+                    // The VM matrix checks kernel audit attribution before the supervisor
+                    // discards this child scope's pending events at teardown.
+                    #[cfg(feature = "vm-test")]
+                    if let Some(scope) = &running._scope {
+                        for event in scope.drain().events {
+                            if let Ok(record) = serde_json::to_string(&event) {
+                                eprintln!("wire-vm-audit {record}");
+                            }
+                        }
+                    }
+                    drop(running._scope);
+                }
             }
         }
     }

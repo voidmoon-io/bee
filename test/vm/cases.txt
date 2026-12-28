@@ -90,3 +90,4 @@ wire-child-af-packet
 wire-nonlab-ifindex
 wire-raw-ip-scope
 wire-host-iface-invisible
+wire-session-scope

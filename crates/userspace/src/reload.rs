@@ -52,6 +52,7 @@ pub trait ScopeMaps {
     /// Every `WIRE_IFACE` key currently installed for `cgroup_id`.
     fn wire_iface_keys(&self, cgroup_id: u64) -> Result<Vec<WireIfaceKey>, String>;
     fn remove_wire_iface(&mut self, key: &WireIfaceKey) -> Result<(), String>;
+    fn remove_wire_net(&mut self, cgroup_id: u64) -> Result<(), String>;
 }
 
 /// Why a reload did not take effect.
@@ -229,6 +230,8 @@ pub fn cleanup<M: ScopeMaps>(maps: &mut M, cgroup_id: u64) -> Result<(), String>
         Err(e) => record(Err(e)),
     }
 
+    record(maps.remove_wire_net(cgroup_id));
+
     match maps.fs(cgroup_id) {
         Ok(Some(_)) => record(maps.remove_fs(cgroup_id)),
         Ok(None) => {}
@@ -307,6 +310,7 @@ mod tests {
             has_exfil_rules: false,
             net_rules: ports.iter().map(|p| net(0, *p)).collect(),
             wire_ifaces: Vec::new(),
+            wire_nets: bee_common::layout::WireNetList::EMPTY,
             limits: bee_core::ResourceLimits::default(),
         }
     }
@@ -322,6 +326,7 @@ mod tests {
         exfil_taint: BTreeSet<u64>,
         net: BTreeSet<(u64, u16)>,
         wire_ifaces: BTreeSet<(u64, u32)>,
+        wire_nets: BTreeSet<u64>,
         #[allow(clippy::struct_field_names)]
         writes: usize,
         fail_at: Option<usize>,
@@ -347,6 +352,7 @@ mod tests {
                 exfil_taint: self.exfil_taint.clone(),
                 net: self.net.clone(),
                 wire_ifaces: self.wire_ifaces.clone(),
+                wire_nets: self.wire_nets.clone(),
                 ..Fake::default()
             }
         }
@@ -444,6 +450,11 @@ mod tests {
                 .remove(&(k.cgroup_id, k.ifindex))
                 .then_some(())
                 .ok_or_else(absent)
+        }
+        fn remove_wire_net(&mut self, c: u64) -> Result<(), String> {
+            self.tick()?;
+            self.wire_nets.remove(&c);
+            Ok(())
         }
     }
 
@@ -698,16 +709,20 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_clears_wire_ifaces_without_touching_other_scopes() {
+    fn cleanup_clears_wire_ifaces_and_nets_without_touching_other_scopes() {
         let mut f = live();
         f.wire_ifaces.insert((CG, 2));
         f.wire_ifaces.insert((CG, 5));
         f.wire_ifaces.insert((OTHER, 2));
+        f.wire_nets.insert(CG);
+        f.wire_nets.insert(OTHER);
 
         cleanup(&mut f, CG).unwrap();
 
         assert!(!f.wire_ifaces.contains(&(CG, 2)));
         assert!(!f.wire_ifaces.contains(&(CG, 5)));
         assert!(f.wire_ifaces.contains(&(OTHER, 2)));
+        assert!(!f.wire_nets.contains(&CG));
+        assert!(f.wire_nets.contains(&OTHER));
     }
 }

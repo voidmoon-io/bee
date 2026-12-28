@@ -50,6 +50,7 @@ fn op_str(op: u8) -> &'static str {
         x if x == Op::PathLink as u8 => "path_link",
         x if x == Op::SocketCreate as u8 => "socket_create",
         x if x == Op::SocketBind as u8 => "socket_bind",
+        x if x == Op::SocketSetsockopt as u8 => "socket_setsockopt",
         _ => "unknown",
     }
 }
@@ -77,6 +78,33 @@ pub const CONNECT_TARGET_LEN: usize = 20;
 
 /// Size of the binary payload a `socket_create` record carries: `family: i32 LE`, `type: i32 LE`.
 pub const SOCKET_CREATE_TARGET_LEN: usize = 8;
+
+/// Size of the binary payload a `socket_setsockopt` record carries: `level: i32 LE`, `optname: i32 LE`.
+pub const SOCKET_SETSOCKOPT_TARGET_LEN: usize = 8;
+
+fn format_socket_setsockopt_target(t: &[u8]) -> String {
+    if t.is_empty() {
+        return String::new();
+    }
+    if t.len() != SOCKET_SETSOCKOPT_TARGET_LEN {
+        return "<malformed>".into();
+    }
+    let level = i32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+    let optname = i32::from_le_bytes([t[4], t[5], t[6], t[7]]);
+    let lvl = match level {
+        1 => "sol_socket".to_string(),
+        0 => "ipproto_ip".to_string(),
+        41 => "ipproto_ipv6".to_string(),
+        263 => "sol_packet".to_string(),
+        n => format!("level_{n}"),
+    };
+    let opt = match (level, optname) {
+        (1, 25) => "so_bindtodevice".to_string(),
+        (1, 62) => "so_bindtoifindex".to_string(),
+        _ => format!("opt_{optname}"),
+    };
+    format!("{lvl}:{opt}")
+}
 
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;
@@ -158,6 +186,8 @@ impl AuditEvent {
             format_connect_target(&rec.target[..len])
         } else if rec.op == Op::SocketCreate as u8 {
             format_socket_create_target(&rec.target[..len])
+        } else if rec.op == Op::SocketSetsockopt as u8 {
+            format_socket_setsockopt_target(&rec.target[..len])
         } else {
             String::from_utf8_lossy(&rec.target[..len]).into_owned()
         };
@@ -354,6 +384,23 @@ mod tests {
         let mut bad_bind = connect_rec(AF_PACKET, 0, bad_addr, 20);
         bad_bind.op = Op::SocketBind as u8;
         assert_eq!(target_of(&bad_bind), "<malformed>");
+
+        // socket_setsockopt carries (level: i32 LE, optname: i32 LE).
+        let mut opt = rec();
+        opt.op = Op::SocketSetsockopt as u8;
+        opt.target = [0u8; bee_common::TARGET_MAX];
+        opt.target[0..4].copy_from_slice(&1i32.to_le_bytes()); // SOL_SOCKET
+        opt.target[4..8].copy_from_slice(&25i32.to_le_bytes()); // SO_BINDTODEVICE
+        opt.target_len = SOCKET_SETSOCKOPT_TARGET_LEN as u16;
+        let ev = AuditEvent::from_record(&opt, None, OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(ev.op, "socket_setsockopt");
+        assert_eq!(ev.target, "sol_socket:so_bindtodevice");
+
+        opt.target[4..8].copy_from_slice(&62i32.to_le_bytes()); // SO_BINDTOIFINDEX
+        assert_eq!(target_of(&opt), "sol_socket:so_bindtoifindex");
+
+        opt.target_len = 4;
+        assert_eq!(target_of(&opt), "<malformed>");
     }
 
     #[test]

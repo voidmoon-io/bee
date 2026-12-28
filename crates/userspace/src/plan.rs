@@ -4,7 +4,11 @@
 //! “structurally installable.” Planning performs no kernel I/O and must complete before a cgroup or
 //! BPF map is touched.
 
-use bee_common::layout::{DenyList, NetKey, ScopeMeta};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use bee_common::layout::{
+    DenyList, NetKey, ScopeMeta, WireNetList, WireNetRule, WIRE_NET_MAX_RULES,
+};
 use bee_common::{
     AccessMode, ScopeMode, DENY_MAX_RULES, DENY_PREFIX_MAX, FLAG_EXFIL_ENFORCED,
     FLAG_FS_WRITE_DEFAULT_DENY, FLAG_NET_ENFORCED, FLAG_WIRE_SCOPE, FS_KIND_BOUNDED_STAR,
@@ -32,6 +36,8 @@ pub struct EnforcementPlan {
     pub(crate) net_rules: Vec<NetKey>,
     /// Allowed `AF_PACKET` interface indexes for a Wire scope (`FLAG_WIRE_SCOPE`).
     pub(crate) wire_ifaces: Vec<u32>,
+    /// Allowed raw-IP destination CIDRs for a Wire scope (`WIRE_NET`, ADR 0005 Decision 3).
+    pub(crate) wire_nets: WireNetList,
     /// Cgroup v2 resource limits applied to the scope cgroup.
     pub(crate) limits: bee_core::ResourceLimits,
 }
@@ -89,16 +95,31 @@ impl EnforcementPlan {
             has_exfil_rules,
             net_rules,
             wire_ifaces: Vec::new(),
+            wire_nets: WireNetList::EMPTY,
             limits: compiled.limits,
         })
     }
 
     /// Prepare a Wire worker scope (`FLAG_WIRE_SCOPE`, ADR 0005 Decision 3) granting `AF_PACKET`
-    /// bind/sendmsg strictly on `ifaces` (every entry must be non-zero).
+    /// bind/sendmsg strictly on `ifaces` (every entry must be non-zero). Raw IP sockets have no
+    /// permitted destination CIDRs unless installed with [`Self::wire_scope_with_nets`].
     pub fn wire_scope(
         compiled: &CompiledPolicy,
         effective_mode: ScopeMode,
         ifaces: &[u32],
+    ) -> Result<Self, PlanError> {
+        Self::wire_scope_with_nets(compiled, effective_mode, ifaces, &[])
+    }
+
+    /// Prepare a Wire worker scope (`FLAG_WIRE_SCOPE`, ADR 0005 Decision 3) granting `AF_PACKET`
+    /// bind/sendmsg strictly on `ifaces` and raw `AF_INET`/`AF_INET6` bind/connect/sendmsg
+    /// strictly to lab CIDRs in `nets` (never `NET_ALLOW`, and `connect`/`sendmsg` also require
+    /// `skc_bound_dev_if` ∈ `ifaces`).
+    pub fn wire_scope_with_nets(
+        compiled: &CompiledPolicy,
+        effective_mode: ScopeMode,
+        ifaces: &[u32],
+        nets: &[WireNetRule],
     ) -> Result<Self, PlanError> {
         if ifaces.is_empty() {
             return Err(PlanError::InvalidWireIfaces(
@@ -123,15 +144,43 @@ impl EnforcementPlan {
                 max: WIRE_IFACE_MAX_ENTRIES,
             });
         }
+
+        let mut deduped_nets: Vec<WireNetRule> = Vec::with_capacity(nets.len());
+        for &rule in nets {
+            let norm = normalize_wire_net_rule(rule)?;
+            if !deduped_nets.contains(&norm) {
+                deduped_nets.push(norm);
+            }
+        }
+        if deduped_nets.len() > WIRE_NET_MAX_RULES {
+            return Err(PlanError::TooManyRules {
+                capability: "wire_net",
+                actual: deduped_nets.len(),
+                max: WIRE_NET_MAX_RULES,
+            });
+        }
+        let mut wire_nets = WireNetList::EMPTY;
+        for (i, rule) in deduped_nets.iter().enumerate() {
+            wire_nets.rules[i] = *rule;
+        }
+        wire_nets.count = deduped_nets.len() as u32;
+
         let mut plan = Self::prepare(compiled, effective_mode)?;
         plan.meta.flags |= FLAG_WIRE_SCOPE;
         plan.wire_ifaces = deduped;
+        plan.wire_nets = wire_nets;
         Ok(plan)
     }
 
     /// Allowed `AF_PACKET` interface indexes for a Wire scope (empty for ordinary scopes).
     pub fn wire_ifaces(&self) -> &[u32] {
         &self.wire_ifaces
+    }
+
+    /// Allowed raw-IP lab CIDRs (`WIRE_NET`) for a Wire scope (empty for ordinary scopes).
+    pub fn wire_nets(&self) -> &[WireNetRule] {
+        let count = (self.wire_nets.count as usize).min(WIRE_NET_MAX_RULES);
+        &self.wire_nets.rules[..count]
     }
 
     /// True if this plan configures a Wire worker scope (`FLAG_WIRE_SCOPE`).
@@ -212,6 +261,92 @@ pub enum PlanError {
     },
     #[error("invalid wire interface list: {0}")]
     InvalidWireIfaces(String),
+    #[error("invalid wire CIDR rule: {0}")]
+    InvalidWireNet(String),
+}
+
+/// Parse an IPv4 or IPv6 CIDR string (e.g. `"10.9.0.0/24"` or `"fd00:9::/64"`) into a
+/// host-bit-masked [`WireNetRule`] for `WIRE_NET` (ADR 0005 Decision 3).
+pub fn parse_wire_cidr(cidr: &str) -> Result<WireNetRule, PlanError> {
+    let Some((ip_str, prefix_str)) = cidr.split_once('/') else {
+        return Err(PlanError::InvalidWireNet(format!(
+            "expected '<ip>/<prefix>', got '{cidr}'"
+        )));
+    };
+    let ip: IpAddr = ip_str
+        .parse()
+        .map_err(|e| PlanError::InvalidWireNet(format!("invalid IP in '{cidr}': {e}")))?;
+    let prefix_len: u8 = prefix_str.parse().map_err(|e| {
+        PlanError::InvalidWireNet(format!("invalid prefix length in '{cidr}': {e}"))
+    })?;
+    match ip {
+        IpAddr::V4(v4) => wire_net_rule_v4(v4, prefix_len),
+        IpAddr::V6(v6) => wire_net_rule_v6(v6, prefix_len),
+    }
+}
+
+/// Construct a host-bit-masked IPv4 [`WireNetRule`].
+pub fn wire_net_rule_v4(ip: Ipv4Addr, prefix_len: u8) -> Result<WireNetRule, PlanError> {
+    if prefix_len == 0 || prefix_len > 32 {
+        return Err(PlanError::InvalidWireNet(format!(
+            "IPv4 prefix length must be in 1..=32, got {prefix_len}"
+        )));
+    }
+    let mut addr = [0u8; 16];
+    addr[..4].copy_from_slice(&ip.octets());
+    normalize_wire_net_rule(WireNetRule {
+        family: 2,
+        prefix_len,
+        _pad: 0,
+        addr,
+    })
+}
+
+/// Construct a host-bit-masked IPv6 [`WireNetRule`].
+pub fn wire_net_rule_v6(ip: Ipv6Addr, prefix_len: u8) -> Result<WireNetRule, PlanError> {
+    if prefix_len == 0 || prefix_len > 128 {
+        return Err(PlanError::InvalidWireNet(format!(
+            "IPv6 prefix length must be in 1..=128, got {prefix_len}"
+        )));
+    }
+    normalize_wire_net_rule(WireNetRule {
+        family: 10,
+        prefix_len,
+        _pad: 0,
+        addr: ip.octets(),
+    })
+}
+
+fn normalize_wire_net_rule(mut rule: WireNetRule) -> Result<WireNetRule, PlanError> {
+    let max_bits: u8 = match rule.family {
+        2 => 32,
+        10 => 128,
+        other => {
+            return Err(PlanError::InvalidWireNet(format!(
+                "unsupported address family {other} (expected AF_INET=2 or AF_INET6=10)"
+            )));
+        }
+    };
+    if rule.prefix_len == 0 || rule.prefix_len > max_bits {
+        return Err(PlanError::InvalidWireNet(format!(
+            "prefix length {} out of range 1..={max_bits}",
+            rule.prefix_len
+        )));
+    }
+    rule._pad = 0;
+    let plen = rule.prefix_len as usize;
+    for (i, byte) in rule.addr.iter_mut().enumerate() {
+        let bit_start = i * 8;
+        if bit_start >= plen {
+            *byte = 0;
+        } else {
+            let rem = plen - bit_start;
+            if rem < 8 {
+                *byte &= !(0xffu8 >> rem);
+            }
+        }
+    }
+    Ok(rule)
 }
 
 fn display_bytes(bytes: &[u8]) -> String {
@@ -996,5 +1131,59 @@ mod tests {
         let ordinary = EnforcementPlan::prepare(&compiled, ScopeMode::Enforce).unwrap();
         assert!(!ordinary.is_wire_scope());
         assert!(ordinary.wire_ifaces().is_empty());
+        assert!(ordinary.wire_nets().is_empty());
+    }
+
+    #[test]
+    fn wire_scope_nets_parse_mask_dedup_and_enforce_bounds() {
+        let compiled = CompiledPolicy::default();
+        let v4 = parse_wire_cidr("10.9.0.42/24").unwrap();
+        assert_eq!(v4.family, 2);
+        assert_eq!(v4.prefix_len, 24);
+        assert_eq!(&v4.addr[..4], &[10, 9, 0, 0]);
+        assert_eq!(&v4.addr[4..], &[0u8; 12]);
+
+        let v6 = parse_wire_cidr("fd00:9::2/64").unwrap();
+        assert_eq!(v6.family, 10);
+        assert_eq!(v6.prefix_len, 64);
+        assert_eq!(v6.addr, Ipv6Addr::new(0xfd00, 9, 0, 0, 0, 0, 0, 0).octets());
+
+        // /0 (wildcard all-internet) and out-of-range prefixes are refused fail-closed.
+        for bad in [
+            "10.9.0.0/0",
+            "10.9.0.0/33",
+            "fd00:9::/0",
+            "fd00:9::/129",
+            "10.9.0.1",
+            "not-an-ip/24",
+        ] {
+            assert!(
+                matches!(parse_wire_cidr(bad), Err(PlanError::InvalidWireNet(_))),
+                "expected InvalidWireNet for {bad}"
+            );
+        }
+
+        // Deduplication merges identical masked CIDRs (e.g. .1/24 and .42/24).
+        let v4_same = parse_wire_cidr("10.9.0.1/24").unwrap();
+        let plan = EnforcementPlan::wire_scope_with_nets(
+            &compiled,
+            ScopeMode::Enforce,
+            &[3],
+            &[v4, v4_same, v6],
+        )
+        .unwrap();
+        assert_eq!(plan.wire_nets(), &[v4, v6]);
+
+        // Exceeding WIRE_NET_MAX_RULES fails closed.
+        let too_many: Vec<WireNetRule> = (0..=WIRE_NET_MAX_RULES)
+            .map(|i| parse_wire_cidr(&format!("10.9.{i}.0/24")).unwrap())
+            .collect();
+        assert!(matches!(
+            EnforcementPlan::wire_scope_with_nets(&compiled, ScopeMode::Enforce, &[3], &too_many),
+            Err(PlanError::TooManyRules {
+                capability: "wire_net",
+                ..
+            })
+        ));
     }
 }

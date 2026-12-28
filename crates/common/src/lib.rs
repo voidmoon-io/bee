@@ -66,6 +66,16 @@ pub mod offsets {
     /// `offsetof(struct qstr, name)` — `const unsigned char *` (NUL-terminated component name).
     pub const QSTR_NAME: usize = 8;
 
+    /// `offsetof(struct socket, sk)` — `struct sock *` backing a kernel `struct socket`.
+    pub const SOCKET_SK: usize = 24;
+    /// `offsetof(struct sock, __sk_common)` — embedded `struct sock_common` (always 0).
+    pub const SOCK_SK_COMMON: usize = 0;
+    /// `offsetof(struct sock_common, skc_family)` — `unsigned short` address family.
+    pub const SOCK_COMMON_FAMILY: usize = 16;
+    /// `offsetof(struct sock_common, skc_bound_dev_if)` — `int` interface index set by
+    /// `SO_BINDTODEVICE` / `SO_BINDTOIFINDEX` (0 when unbound).
+    pub const SOCK_COMMON_BOUND_DEV_IF: usize = 20;
+
     /// `(struct, member, compiled_offset)` triples the loader validates against the running kernel's
     /// BTF at startup. If any disagrees, bee refuses to enforce (fail-closed).
     pub const VALIDATED: &[(&str, &str, usize)] = &[
@@ -83,6 +93,10 @@ pub mod offsets {
         ("dentry", "d_parent", DENTRY_D_PARENT),
         ("dentry", "d_name", DENTRY_D_NAME),
         ("qstr", "name", QSTR_NAME),
+        ("socket", "sk", SOCKET_SK),
+        ("sock", "__sk_common", SOCK_SK_COMMON),
+        ("sock_common", "skc_family", SOCK_COMMON_FAMILY),
+        ("sock_common", "skc_bound_dev_if", SOCK_COMMON_BOUND_DEV_IF),
     ];
 }
 
@@ -161,6 +175,7 @@ pub enum Op {
     PathLink = 15,
     SocketCreate = 16,
     SocketBind = 17,
+    SocketSetsockopt = 18,
 }
 
 /// Outcome recorded in an audit event.

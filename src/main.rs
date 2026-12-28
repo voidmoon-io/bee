@@ -186,6 +186,11 @@ enum Cmd {
         #[cfg(feature = "vm-test")]
         #[arg(long = "wire-ifindex", hide = true)]
         wire_ifindex: Vec<u32>,
+        /// Test-only (ADR 0005): permitted raw-IP destination CIDRs (`WIRE_NET`) for a Wire
+        /// BPF-LSM scope (e.g. `10.9.0.0/24`, `fd00:9::/64`). Never in shipping builds.
+        #[cfg(feature = "vm-test")]
+        #[arg(long = "wire-net", hide = true)]
+        wire_net: Vec<String>,
         /// Command and args after `--`.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -390,10 +395,14 @@ fn main() -> ExitCode {
             parent_cgroup,
             #[cfg(feature = "vm-test")]
             wire_ifindex,
+            #[cfg(feature = "vm-test")]
+            wire_net,
             command,
         } => {
             #[cfg(not(feature = "vm-test"))]
             let wire_ifindex: Vec<u32> = Vec::new();
+            #[cfg(not(feature = "vm-test"))]
+            let wire_net: Vec<String> = Vec::new();
             cmd_exec(
                 policy.as_deref(),
                 parent.as_deref(),
@@ -401,6 +410,7 @@ fn main() -> ExitCode {
                 sandbox,
                 parent_cgroup.as_deref(),
                 &wire_ifindex,
+                &wire_net,
                 &command,
             )
         }
@@ -676,6 +686,7 @@ fn cmd_validate(policy: &Path, parent: Option<&Path>) -> ExitCode {
 /// `bee exec` — compile, plan, and run one host command in a scope. Diagnostic: no agent, no
 /// session, no provider. The enforcement path it exercises is the same one the sessions use, which
 /// is what makes it worth keeping as a harness-free way to prove a policy enforces.
+#[allow(clippy::too_many_arguments)]
 fn cmd_exec(
     policy: Option<&Path>,
     parent: Option<&Path>,
@@ -683,6 +694,7 @@ fn cmd_exec(
     sandbox: SandboxBackend,
     parent_cgroup: Option<&str>,
     wire_ifindex: &[u32],
+    wire_net: &[String],
     command: &[String],
 ) -> ExitCode {
     if sandbox == SandboxBackend::Host {
@@ -791,10 +803,26 @@ fn cmd_exec(
             } else {
                 bee_userspace::ScopeMode::Enforce
             };
-            let plan = if wire_ifindex.is_empty() {
+            let plan = if wire_ifindex.is_empty() && wire_net.is_empty() {
                 EnforcementPlan::prepare(&compiled, scope_mode)
             } else {
-                EnforcementPlan::wire_scope(&compiled, scope_mode, wire_ifindex)
+                let parsed_nets = match wire_net
+                    .iter()
+                    .map(|cidr| bee_userspace::parse_wire_cidr(cidr))
+                    .collect::<Result<Vec<_>, _>>()
+                {
+                    Ok(nets) => nets,
+                    Err(e) => {
+                        eprintln!("enforcement plan error: {e}");
+                        return ExitCode::from(EX_POLICY);
+                    }
+                };
+                EnforcementPlan::wire_scope_with_nets(
+                    &compiled,
+                    scope_mode,
+                    wire_ifindex,
+                    &parsed_nets,
+                )
             };
             let plan = match plan {
                 Ok(plan) => plan,

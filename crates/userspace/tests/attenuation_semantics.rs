@@ -67,6 +67,9 @@ impl ScopeMaps for Maps {
     fn remove_wire_iface(&mut self, _: &WireIfaceKey) -> Result<(), String> {
         Ok(())
     }
+    fn remove_wire_net(&mut self, _: u64) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 fn allows_write(policy: &Policy, path: &[u8]) -> bool {

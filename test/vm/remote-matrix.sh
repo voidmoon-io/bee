@@ -2723,6 +2723,86 @@ else
   emit wire-nonlab-ifindex FAIL "out=$(echo "$out" | tr '\n' ' ') audit=$(grep -o '"op":"socket_[^}]*' "$WORK/err" | head -4 | tr '\n' ' ')"
 fi
 
+# 2b. A Wire scope mediates raw AF_INET/AF_INET6 sockets strictly against WIRE_NET (never
+#     NET_ALLOW) AND requires skc_bound_dev_if ∈ WIRE_IFACE on connect/sendmsg (ADR 0005
+#     Decision 3); ordinary network-enforced scopes deny SO_BINDTODEVICE in socket_setsockopt.
+sudo ip link del wirelab0 2>/dev/null || true
+sudo ip link add wirelab0 type dummy
+sudo ip addr add 10.9.0.1/24 dev wirelab0
+sudo ip -6 addr add fd00:9::1/64 dev wirelab0 nodad
+sudo ip link set wirelab0 up
+LAB_IF=$(cat /sys/class/net/wirelab0/ifindex)
+out=$(sudo "$BEE" exec --policy "$WORK/fs.toml" --wire-ifindex "$LAB_IF" \
+    --wire-net 10.9.0.0/24 --wire-net fd00:9::/64 -- python3 -c "
+import errno, socket
+
+def denied(action, *args):
+    try:
+        action(*args)
+    except OSError as e:
+        if e.errno == errno.EPERM:
+            return
+        raise
+    raise AssertionError((action, args, 'unexpectedly allowed'))
+
+for family, proto, local, peer, outside, echo in [
+    (socket.AF_INET, socket.IPPROTO_ICMP, '10.9.0.1', '10.9.0.2', '192.0.2.1', b'\x08\x00\xf7\xff' + bytes(4)),
+    (socket.AF_INET6, socket.IPPROTO_ICMPV6, 'fd00:9::1', 'fd00:9::2', '2001:db8::1', b'\x80' + bytes(7)),
+]:
+    dest = (peer, 0)
+    other = (outside, 0)
+    with socket.socket(family, socket.SOCK_RAW, proto) as s:
+        denied(s.bind, other)
+        s.bind((local, 0))
+        denied(s.connect, dest)
+        denied(s.sendto, echo, dest)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b'lo\x00')
+        denied(s.connect, dest)
+        denied(s.sendto, echo, dest)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b'wirelab0\x00')
+        denied(s.connect, other)
+        denied(s.sendto, echo, other)
+        assert s.sendto(echo, dest) == len(echo)
+        s.connect(dest)
+        assert s.send(echo) == len(echo)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b'')
+        denied(s.send, echo)
+print('RAW_IP_OK')
+" 2>"$WORK/wire_raw_err")
+sudo ip link del wirelab0 2>/dev/null || true
+
+out_opt=$(run_bee "$WORK/net.toml" -- python3 -c "
+import errno, socket
+SO_BINDTOIFINDEX = 62
+with socket.socket() as s:
+    for option, value in [(socket.SO_BINDTODEVICE, b'lo\x00'), (SO_BINDTOIFINDEX, 1)]:
+        try:
+            s.setsockopt(socket.SOL_SOCKET, option, value)
+        except OSError as e:
+            if e.errno == errno.EPERM:
+                continue
+            raise
+        raise AssertionError((option, 'unexpectedly allowed'))
+print('SETSOCKOPT_DENIED')
+" 2>&1)
+wire_raw_audits() {
+  local op target
+  for op in socket_bind connect sendmsg; do
+    for target in '192.0.2.1:0' '[2001:db8::1]:0'; do
+      grep -Fq "\"op\":\"$op\",\"decision\":\"denied\",\"errno\":-1,\"target\":\"$target\"" "$WORK/wire_raw_err" || return 1
+    done
+  done
+}
+if echo "$out" | grep -q 'RAW_IP_OK' \
+   && wire_raw_audits \
+   && echo "$out_opt" | grep -q 'SETSOCKOPT_DENIED' \
+   && grep -q '"op":"socket_setsockopt","decision":"denied","errno":-1,"target":"sol_socket:so_bindtodevice"' "$WORK/err" \
+   && grep -q '"op":"socket_setsockopt","decision":"denied","errno":-1,"target":"sol_socket:so_bindtoifindex"' "$WORK/err"; then
+  emit wire-raw-ip-scope PASS "IPv4/IPv6 bind, connect and send enforce lab CIDRs and egress interfaces; non-Wire SO_BINDTODEVICE denied"
+else
+  emit wire-raw-ip-scope FAIL "out=$(echo "$out" | tr '\n' ' ') opt=$(echo "$out_opt" | tr '\n' ' ') python=$(grep -v '^{' "$WORK/wire_raw_err" | tail -4 | tr '\n' ' ') raw_err=$(grep -o '"op":"[^"]*"[^}]*' "$WORK/wire_raw_err" | head -4 | tr '\n' ' ') opt_err=$(grep -o '"op":"[^"]*"[^}]*' "$WORK/err" | head -2 | tr '\n' ' ')"
+fi
+
 # 3. `bee lab-holder` + `bee wire-worker` isolate the worker inside a private user+netns so it
 #    cannot see any host interface (only `lo` and `lab0`). Copy `$BEE` into a world-traversable
 #    root-owned temp dir so uid-0 inside the userns can exec it without crossing `0750 /home/ubuntu`.

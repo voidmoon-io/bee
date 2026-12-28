@@ -54,9 +54,9 @@ A network namespace isolates network resources: interfaces, routes, sockets, and
 Where bee runs under enforcement, the wire scope also gets LSM rules:
 
 - **`socket_create`** (new hook): the wire scope may create only the families and types in Decision 1. Every other scope keeps the current behaviour.
-- **`socket_bind` / `socket_sendmsg`**: the rule depends on the address family.
+- **`socket_bind` / `socket_connect` / `socket_sendmsg`**: the rule depends on the address family.
   - **`AF_PACKET`:** decode `sockaddr_ll` and allow only interface indexes in a new per-scope `WIRE_IFACE` map, the lab interfaces from Decision 2.
-  - **Raw `AF_INET` / `AF_INET6`:** these carry IP addresses, not interfaces. For the wire scope they are checked against the lab's address ranges in a per-scope `WIRE_NET` map, not against the session's `NET_ALLOW` egress allowlist. The worker also binds each raw IP socket to a lab interface with `SO_BINDTODEVICE`, and `socket_setsockopt` refuses any other device.
+  - **Raw `AF_INET` / `AF_INET6`:** these carry IP addresses, not interfaces. For the wire scope they are checked against the lab's address ranges in a per-scope `WIRE_NET` map, not against the session's `NET_ALLOW` egress allowlist. A bind checks the local address. Connect and every send also check the socket’s current bound interface against `WIRE_IFACE`, including after a change of device. The `socket_setsockopt` LSM hook receives the option name but lacks the device value, so Wire checks the resulting binding at use time. Ordinary network-enforced scopes refuse both `SO_BINDTODEVICE` and `SO_BINDTOIFINDEX`.
   - **Addressless sends** on a connected or bound socket: `socket_sendmsg` without an address is allowed only if the socket's earlier bind or connect passed the checks above. Unknown families still fail closed.
 - Denials feed the session's audit ring like every other denial.
 

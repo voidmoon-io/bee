@@ -1249,3 +1249,320 @@ bias = 0
 
     rt.shutdown().await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn live_qemu_session_send_and_crash_triage_repro() {
+    use std::future::Future;
+    use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use comb::wire::guest::{serve_stream, GuestAgent, GuestClient};
+    use comb::wire::profile::{InjectionBackend, LabProfile};
+    use comb::wire::qemu::{
+        QemuArtifacts, QemuError, QemuFrameSender, QemuLabConfig, QemuLabHandle, QemuSession,
+        QmpClient, SerialCollector,
+    };
+    use comb_wire::{Case, GuestAction, GuestProto, GuestSockOpt, Op, OpEntry, Seed, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{UnixListener, UnixStream};
+
+    struct VirtioTriggerSender {
+        serial_tx: Arc<tokio::sync::Mutex<UnixStream>>,
+        oops: &'static [u8],
+    }
+
+    impl QemuFrameSender for VirtioTriggerSender {
+        fn backend(&self) -> InjectionBackend {
+            InjectionBackend::GuestAfPacketVirtio
+        }
+
+        fn send_batch<'a>(
+            &'a self,
+            frames: Vec<comb_wire::Frame>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), QemuError>> + Send + 'a>> {
+            Box::pin(async move {
+                if frames
+                    .iter()
+                    .any(|f| f.bytes.len() > 14 && (f.bytes[14] & 0x0f) == 2)
+                {
+                    self.serial_tx.lock().await.write_all(self.oops).await?;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let qmp_sock = tmp.path().join("qmp.sock");
+    let qmp_listener = UnixListener::bind(&qmp_sock).unwrap();
+    let loadvm_count = Arc::new(AtomicUsize::new(0));
+    let loadvm_counter = loadvm_count.clone();
+
+    let qmp_server = tokio::spawn(async move {
+        let (stream, _) = qmp_listener.accept().await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut lines = BufReader::new(r).lines();
+        w.write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":9}},\"capabilities\":[]}}\n")
+            .await
+            .unwrap();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.contains("loadvm root-ready") {
+                loadvm_counter.fetch_add(1, Ordering::SeqCst);
+                w.write_all(b"{\"return\":\"\"}\n").await.unwrap();
+            } else {
+                w.write_all(b"{\"return\":{}}\n").await.unwrap();
+            }
+        }
+    });
+
+    let (guest_srv, guest_cli) = UnixStream::pair().unwrap();
+    let mut agent = GuestAgent::new("lo").with_bind_addrs(Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST);
+    let guest_task = tokio::spawn(async move {
+        let _ = serve_stream(guest_srv, &mut agent).await;
+    });
+    let guest_client = GuestClient::from_stream(guest_cli);
+
+    let (serial_rx, serial_tx) = UnixStream::pair().unwrap();
+    let serial = SerialCollector::spawn(serial_rx);
+    let kasan_oops: &'static [u8] = b"\
+[   14.221] BUG: KASAN: slab-out-of-bounds in ip_rcv_core+0x1a4/0x410\n\
+[   14.222] Read of size 4 at addr ffff888012345678 by task ksoftirqd/0/14\n\
+[   14.223] Call Trace:\n\
+[   14.224]  dump_stack_lvl+0x48/0x70\n\
+[   14.225]  kasan_report+0xda/0x110\n\
+[   14.226]  ip_rcv_core+0x1a4/0x410\n\
+[   14.227]  ip_rcv+0x52/0x1e0\n\
+[   14.228] ==================================================================\n";
+
+    let qmp = QmpClient::connect(&qmp_sock, "root-ready").await.unwrap();
+    let session =
+        QemuSession::new(LabProfile::qemu_kasan(), qmp, serial, Some(guest_client)).unwrap();
+    let handle = QemuLabHandle::new(
+        session,
+        Arc::new(VirtioTriggerSender {
+            serial_tx: Arc::new(tokio::sync::Mutex::new(serial_tx)),
+            oops: kasan_oops,
+        }),
+        QemuLabConfig {
+            serial_wait: Duration::from_millis(40),
+            suppressions: Vec::new(),
+            kernel_sha256: Some("deadbeef".into()),
+        },
+    );
+
+    let policy = WirePolicy {
+        labs: vec![
+            "netns-basic".into(),
+            "qemu-kasan".into(),
+            "qemu-kmsan".into(),
+        ],
+        pps: 500,
+        max_frames_per_run: 50,
+        dos_probes: false,
+        host_kernel_strategies: false,
+    };
+    let rt = wire_runtime(policy);
+
+    // Artifact SHA-256 verification fails closed on mismatch, succeeds on valid files.
+    let qemu_bin = tmp.path().join("qemu");
+    let kernel = tmp.path().join("vmlinuz");
+    let rootfs = tmp.path().join("rootfs.qcow2");
+    std::fs::write(&qemu_bin, b"qemu").unwrap();
+    std::fs::write(&kernel, b"kmsan-kernel").unwrap();
+    std::fs::write(&rootfs, b"rootfs").unwrap();
+    let bad_arts = QemuArtifacts {
+        qemu_bin: qemu_bin.clone(),
+        kernel_path: kernel.clone(),
+        initrd_path: None,
+        rootfs_path: rootfs.clone(),
+        expected_kernel_sha256: Some("0".repeat(64)),
+    };
+    assert!(rt.configure_qemu_artifacts("qemu-kmsan", bad_arts).is_err());
+    let good_arts = QemuArtifacts {
+        qemu_bin,
+        kernel_path: kernel,
+        initrd_path: None,
+        rootfs_path: rootfs,
+        expected_kernel_sha256: None,
+    };
+    let sha = rt
+        .configure_qemu_artifacts("qemu-kmsan", good_arts)
+        .unwrap();
+    assert_eq!(sha.len(), 64);
+
+    rt.attach_qemu_lab("qemu-kasan", handle).await.unwrap();
+
+    let reg = registry_with(Some(rt.clone()));
+    let sb = Sandbox::host(vec![]);
+
+    // 1. net_scope reports attached QEMU backend, reached paths, offloads, and sanitizer profiles.
+    let scope = reg.execute(&call("q0", "net_scope", json!({})), &sb).await;
+    assert!(!scope.is_error, "{}", scope.content);
+    let sd = scope.data.as_ref().unwrap();
+    let profiles: Vec<&str> = sd["builtin_profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(profiles.contains(&"qemu-kmsan"));
+    assert!(profiles.contains(&"qemu-kcsan"));
+    let caps = sd["lab_capabilities"].as_array().unwrap();
+    let kasan_cap = caps.iter().find(|c| c["name"] == "qemu-kasan").unwrap();
+    assert_eq!(kasan_cap["status"], "attached");
+    assert_eq!(kasan_cap["injection_backend"], "guest_af_packet_virtio");
+    assert_eq!(kasan_cap["kernel_oracle"], true);
+    assert_eq!(kasan_cap["supports_guest_actions"], true);
+    assert!(kasan_cap["reached_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p == "gro_gso_rx"));
+    let kmsan_cap = caps.iter().find(|c| c["name"] == "qemu-kmsan").unwrap();
+    assert_eq!(kmsan_cap["status"], "artifacts_configured");
+
+    // 2. Build a double-sided Case with Guest Listen/SetSockOpt + noise + trigger (ipv4.ihl = 2).
+    let free_port = {
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let mut raw = vec![2, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 1, 0x08, 0x00];
+    raw.extend_from_slice(&[
+        0x45, 0, 0, 28, 0, 1, 0, 0, 64, 1, 0, 0, 10, 9, 1, 1, 10, 9, 1, 2, 8, 0, 0, 0, 0, 1, 0, 1,
+    ]);
+    let noise_op = OpEntry {
+        op: Op::Set {
+            path: "ipv4.ttl".into(),
+            value: Value::Uint(33),
+        },
+        reason: Some("noise".into()),
+        from: None,
+    };
+    let trigger_op = OpEntry {
+        op: Op::Pin {
+            path: "ipv4.ihl".into(),
+            value: Some(2),
+            delta: None,
+        },
+        reason: Some("short ihl trigger".into()),
+        from: None,
+    };
+    let mut case = Case::new(vec![Seed::new("ethernet", &raw)])
+        .send(0, vec![noise_op.clone()], 0)
+        .guest(GuestAction::Listen {
+            proto: GuestProto::Tcp,
+            port: free_port,
+            ipv6: false,
+        })
+        .guest(GuestAction::SetSockOpt {
+            proto: GuestProto::Tcp,
+            port: free_port,
+            option: GuestSockOpt::TcpNoDelay,
+            value: 1,
+        })
+        .send(0, vec![noise_op.clone(), trigger_op, noise_op], 0);
+    let case_id = rt.store_case(case.clone()).unwrap();
+    case.id = case_id.clone();
+
+    // 3. net_send executes on attached qemu-kasan, triggers KASAN, and auto-records CrashReport.
+    let sent = reg
+        .execute(
+            &call(
+                "q1",
+                "net_send",
+                json!({ "lab": "qemu-kasan", "case_id": case_id, "window_ms": 40 }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(!sent.is_error, "{}", sent.content);
+    assert_eq!(
+        sent.provenance,
+        Provenance::Remote {
+            source: "wire:qemu-kasan".into()
+        }
+    );
+    let sent_data = sent.data.as_ref().unwrap();
+    assert_eq!(sent_data["outcome"]["response"], "crash:kasan");
+    let crash_id = sent_data["crash_id"]
+        .as_str()
+        .expect("crash_id auto-recorded")
+        .to_string();
+
+    // 4. net_crash_triage with reproduce: true minimizes the Case and verifies 3/3 reliability.
+    let repro = reg
+        .execute(
+            &call(
+                "q2",
+                "net_crash_triage",
+                json!({
+                    "lab": "qemu-kasan",
+                    "case_id": case_id,
+                    "reproduce": true,
+                    "minimize": true,
+                    "repro_trials": 3
+                }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(!repro.is_error, "{}", repro.content);
+    assert_eq!(
+        repro.provenance,
+        Provenance::Remote {
+            source: "wire:qemu-kasan".into()
+        }
+    );
+    let rd = repro.data.as_ref().unwrap();
+    assert_eq!(rd["reproduced"], true);
+    assert_eq!(rd["crash_id"], crash_id);
+    assert_eq!(rd["record_kind"], "crash_report");
+    assert_eq!(rd["report"]["kernel_oracle"], true);
+    assert_eq!(rd["report"]["repro_hits"], 3);
+    assert_eq!(rd["report"]["repro_trials"], 3);
+    let min_case_id = rd["minimized_case_id"]
+        .as_str()
+        .expect("minimized_case_id stored")
+        .to_string();
+    let fetched_min = reg
+        .execute(
+            &call("q3", "net_run_get", json!({ "case_id": min_case_id })),
+            &sb,
+        )
+        .await;
+    assert!(!fetched_min.is_error, "{}", fetched_min.content);
+    assert_eq!(
+        fetched_min.data.as_ref().unwrap()["case"]["steps"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(loadvm_count.load(Ordering::SeqCst) >= 5);
+
+    // 5. net_crash_triage reproduce: true on netns-basic fails closed (ADR 0005 §5).
+    let netns_repro = reg
+        .execute(
+            &call(
+                "q4",
+                "net_crash_triage",
+                json!({
+                    "lab": "netns-basic",
+                    "case_id": case_id,
+                    "reproduce": true
+                }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(netns_repro.is_error);
+    assert!(netns_repro.content.contains("disposable QEMU"));
+
+    rt.shutdown().await;
+    qmp_server.abort();
+    guest_task.abort();
+}

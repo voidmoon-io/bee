@@ -184,6 +184,10 @@ struct WireInner {
     next_run_id: AtomicU64,
     #[cfg(target_os = "linux")]
     labs: tokio::sync::Mutex<BTreeMap<String, RunningLab>>,
+    #[cfg(target_os = "linux")]
+    qemu_labs: tokio::sync::Mutex<BTreeMap<String, comb::wire::qemu::QemuLabHandle>>,
+    #[cfg(target_os = "linux")]
+    qemu_artifacts: Mutex<BTreeMap<String, comb::wire::qemu::QemuArtifacts>>,
 }
 
 /// Thread-safe handle to a session's Wire runtime (policy, labs, and stored Cases/Runs).
@@ -262,6 +266,10 @@ impl WireRuntime {
                 next_run_id: AtomicU64::new(1),
                 #[cfg(target_os = "linux")]
                 labs: tokio::sync::Mutex::new(BTreeMap::new()),
+                #[cfg(target_os = "linux")]
+                qemu_labs: tokio::sync::Mutex::new(BTreeMap::new()),
+                #[cfg(target_os = "linux")]
+                qemu_artifacts: Mutex::new(BTreeMap::new()),
             }),
         }
     }
@@ -352,11 +360,117 @@ impl WireRuntime {
         Ok((report, out_schema))
     }
 
-    /// Names of labs currently running in this session.
+    /// Names of labs currently running in this session (both netns and attached QEMU labs).
     pub async fn active_labs(&self) -> Vec<String> {
         #[cfg(target_os = "linux")]
         {
-            self.inner.labs.lock().await.keys().cloned().collect()
+            let mut names: Vec<String> = self.inner.labs.lock().await.keys().cloned().collect();
+            for q in self.inner.qemu_labs.lock().await.keys() {
+                if !names.contains(q) {
+                    names.push(q.clone());
+                }
+            }
+            names.sort();
+            names
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Configure and SHA-256-verify on-disk QEMU artifacts for a policy-allowed QEMU lab profile
+    /// (ADR 0005 §5, fail-closed on missing files or kernel hash mismatch).
+    #[cfg(target_os = "linux")]
+    pub fn configure_qemu_artifacts(
+        &self,
+        lab_name: &str,
+        artifacts: comb::wire::qemu::QemuArtifacts,
+    ) -> Result<String, WireError> {
+        self.check_lab_allowed(lab_name)?;
+        let profile = comb::wire::profile::LabProfile::named(lab_name)
+            .ok_or_else(|| WireError::Invalid(format!("unknown lab profile `{lab_name}`")))?;
+        let digest = artifacts
+            .verify(&profile)
+            .map_err(|e| WireError::Unavailable(e.to_string()))?;
+        self.inner
+            .qemu_artifacts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(lab_name.to_string(), artifacts);
+        Ok(digest)
+    }
+
+    /// Attach a live [`comb::wire::qemu::QemuLabHandle`] to a policy-allowed QEMU lab profile.
+    #[cfg(target_os = "linux")]
+    pub async fn attach_qemu_lab(
+        &self,
+        lab_name: &str,
+        handle: comb::wire::qemu::QemuLabHandle,
+    ) -> Result<(), WireError> {
+        self.check_lab_allowed(lab_name)?;
+        if handle.profile().kind != comb::wire::profile::LabKind::Qemu
+            || handle.profile().name != lab_name
+        {
+            return Err(WireError::Invalid(format!(
+                "QEMU handle profile `{}` does not match lab `{lab_name}`",
+                handle.profile().name
+            )));
+        }
+        self.inner
+            .qemu_labs
+            .lock()
+            .await
+            .insert(lab_name.to_string(), handle);
+        Ok(())
+    }
+
+    /// Describe each policy-allowed lab profile's injection backend, reached kernel paths,
+    /// offload matrix, and QEMU readiness for `net_scope` (synthesis #8/#9).
+    pub async fn lab_capabilities(&self) -> Vec<serde_json::Value> {
+        #[cfg(target_os = "linux")]
+        {
+            let qemu_guard = self.inner.qemu_labs.lock().await;
+            let arts_guard = self
+                .inner
+                .qemu_artifacts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for lab_name in &self.inner.policy.labs {
+                let Some(profile) = comb::wire::profile::LabProfile::named(lab_name) else {
+                    continue;
+                };
+                let (caps, qemu_status) = if let Some(handle) = qemu_guard.get(lab_name) {
+                    (
+                        profile.capabilities_with_backend(handle.backend()),
+                        "attached",
+                    )
+                } else if profile.kind == comb::wire::profile::LabKind::Qemu {
+                    let status = if arts_guard.contains_key(lab_name)
+                        || comb::wire::qemu::QemuArtifacts::from_env(lab_name).is_some()
+                    {
+                        "artifacts_configured"
+                    } else {
+                        "unconfigured"
+                    };
+                    (profile.capabilities(), status)
+                } else {
+                    (profile.capabilities(), "netns")
+                };
+                out.push(serde_json::json!({
+                    "name": caps.name,
+                    "kind": caps.kind,
+                    "injection_backend": caps.injection_backend,
+                    "reached_paths": caps.reached_paths,
+                    "offloads_supported": caps.offloads_supported,
+                    "supports_guest_actions": caps.supports_guest_actions,
+                    "kernel_oracle": caps.kernel_oracle,
+                    "sanitizer": caps.sanitizer,
+                    "status": qemu_status,
+                }));
+            }
+            out
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -435,30 +549,35 @@ impl WireRuntime {
             .get(id)
     }
 
-    /// Parse a guest/kernel console log with [`comb::wire::crash::CrashDetector`], deduplicate
-    /// against existing session crash records (exact signature or fuzzy frame match), and store
-    /// the resulting [`comb::wire::crash::CrashReport`] under a stable `crash:…` handle.
-    ///
-    /// Enforces ADR 0005 §5: labs that share the host kernel (`netns`) are always recorded with
-    /// `kernel_oracle = false` and `record_kind = LabFailure`, never as a kernel `CrashReport`.
+    /// Look up the most recent crash handle recorded for `(lab_name, case_id)`, if any.
     #[cfg(target_os = "linux")]
-    pub fn triage_console_log(
+    pub fn crash_for_case(&self, lab_name: &str, case_id: &str) -> Option<String> {
+        let store = self.inner.crashes.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .items
+            .values()
+            .find(|r| {
+                r.lab == lab_name
+                    && r.original_case_id
+                        .as_deref()
+                        .is_some_and(|id| id == case_id)
+            })
+            .map(|r| r.id.clone())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn record_detected_crash(
         &self,
         lab_name: &str,
-        console_log: &str,
+        detected: &comb::wire::crash::DetectedCrash,
+        kernel_oracle: bool,
         case_id: Option<&str>,
-        suppressions: &[&str],
-    ) -> Result<Option<(comb::wire::crash::CrashReport, bool)>, WireError> {
-        use comb::wire::crash::{CrashDetector, CrashReport};
-        self.check_lab_allowed(lab_name)?;
-        let Some(detected) = CrashDetector::parse(console_log, suppressions) else {
-            return Ok(None);
-        };
-        let kernel_oracle = comb::wire::profile::LabProfile::named(lab_name)
-            .map(|p| !p.shares_host_kernel())
-            .unwrap_or_else(|| !lab_name.starts_with("netns"));
-        let linked_case = case_id.and_then(|id| self.get_case(id));
-
+        minimized_case: Option<Case>,
+        repro_hits: u32,
+        repro_trials: u32,
+    ) -> (comb::wire::crash::CrashReport, bool) {
+        use comb::wire::crash::CrashReport;
         let mut store = self.inner.crashes.lock().unwrap_or_else(|e| e.into_inner());
         for existing in store.values_mut() {
             let exact = existing.signature == detected.signature;
@@ -476,26 +595,158 @@ impl WireRuntime {
                         >= 2);
             if exact || fuzzy {
                 existing.occurrences = existing.occurrences.saturating_add(1);
-                existing.repro_hits = existing.repro_hits.saturating_add(1);
-                existing.repro_trials = existing.repro_trials.saturating_add(1);
-                if existing.minimized_case.is_none() && linked_case.is_some() {
-                    existing.minimized_case = linked_case;
+                existing.repro_hits = existing.repro_hits.max(repro_hits);
+                existing.repro_trials = existing.repro_trials.max(repro_trials);
+                if kernel_oracle && !existing.kernel_oracle {
+                    existing.kernel_oracle = true;
+                    existing.record_kind = comb::wire::crash::CrashRecordKind::CrashReport;
+                    existing.lab = lab_name.to_string();
                 }
-                return Ok(Some((existing.clone(), true)));
+                if minimized_case.is_some() {
+                    existing.minimized_case = minimized_case;
+                }
+                return (existing.clone(), true);
             }
         }
 
         let report = CrashReport::from_detected(
-            &detected,
+            detected,
             lab_name,
             kernel_oracle,
             case_id.map(str::to_string),
+            minimized_case,
+            repro_hits,
+            repro_trials,
+        );
+        store.insert(report.id.clone(), report.clone());
+        (report, false)
+    }
+
+    /// Parse a guest/kernel console log with [`comb::wire::crash::CrashDetector`], deduplicate
+    /// against existing session crash records (exact signature or fuzzy frame match), and store
+    /// the resulting [`comb::wire::crash::CrashReport`] under a stable `crash:…` handle.
+    ///
+    /// Enforces ADR 0005 §5: labs that share the host kernel (`netns`) are always recorded with
+    /// `kernel_oracle = false` and `record_kind = LabFailure`, never as a kernel `CrashReport`.
+    #[cfg(target_os = "linux")]
+    pub fn triage_console_log(
+        &self,
+        lab_name: &str,
+        console_log: &str,
+        case_id: Option<&str>,
+        suppressions: &[&str],
+    ) -> Result<Option<(comb::wire::crash::CrashReport, bool)>, WireError> {
+        use comb::wire::crash::CrashDetector;
+        self.check_lab_allowed(lab_name)?;
+        let Some(detected) = CrashDetector::parse(console_log, suppressions) else {
+            return Ok(None);
+        };
+        let kernel_oracle = comb::wire::profile::LabProfile::named(lab_name)
+            .map(|p| !p.shares_host_kernel())
+            .unwrap_or_else(|| !lab_name.starts_with("netns"));
+        let linked_case = case_id.and_then(|id| self.get_case(id));
+        Ok(Some(self.record_detected_crash(
+            lab_name,
+            &detected,
+            kernel_oracle,
+            case_id,
             linked_case,
             1,
             1,
+        )))
+    }
+
+    /// Reproduce a stored `Case` against an attached disposable QEMU lab (`LabKind::Qemu`),
+    /// optionally minimize it with `minimize_case`, verify N-of-M reliability, and record/promote
+    /// the resulting `CrashReport` (ADR 0005 §5).
+    ///
+    /// Refuses `netns` labs fail-closed: only disposable QEMU labs qualify as kernel crash oracles.
+    #[cfg(target_os = "linux")]
+    pub async fn reproduce_crash_in_qemu(
+        &self,
+        lab_name: &str,
+        case_id: &str,
+        trials: u32,
+        minimize: bool,
+        suppressions: &[&str],
+    ) -> Result<Option<(comb::wire::crash::CrashReport, Option<String>, bool)>, WireError> {
+        self.check_lab_allowed(lab_name)?;
+        let Some(profile) = comb::wire::profile::LabProfile::named(lab_name) else {
+            return Err(WireError::Invalid(format!(
+                "unknown lab profile `{lab_name}`"
+            )));
+        };
+        if profile.shares_host_kernel() {
+            return Err(WireError::Invalid(format!(
+                "live crash reproduction requires a disposable QEMU kernel-oracle lab, not netns \
+                 lab `{lab_name}` (ADR 0005 §5)"
+            )));
+        }
+        let Some(case) = self.get_case(case_id) else {
+            return Err(WireError::Invalid(format!(
+                "unknown case handle `{case_id}`"
+            )));
+        };
+        let reg_snapshot = self.registry().clone();
+        let mut guard = self.inner.qemu_labs.lock().await;
+        let Some(handle) = guard.get_mut(lab_name) else {
+            return Err(self.qemu_unattached_error(lab_name, &profile));
+        };
+        let repro = handle
+            .reproduce_and_minimize(&reg_snapshot, &case, trials, minimize, suppressions)
+            .await
+            .map_err(|e| WireError::Failed(e.to_string()))?;
+        drop(guard);
+
+        let Some(detected) = repro.detected else {
+            return Ok(None);
+        };
+        let minimized_case_id = match &repro.minimized_case {
+            Some(min_case) => self.store_case(min_case.clone()).ok(),
+            None => None,
+        };
+        let (report, deduplicated) = self.record_detected_crash(
+            lab_name,
+            &detected,
+            true,
+            Some(case_id),
+            repro.minimized_case.or(Some(case)),
+            repro.repro_hits,
+            repro.repro_trials,
         );
-        store.insert(report.id.clone(), report.clone());
-        Ok(Some((report, false)))
+        Ok(Some((report, minimized_case_id, deduplicated)))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn qemu_unattached_error(
+        &self,
+        lab_name: &str,
+        profile: &comb::wire::profile::LabProfile,
+    ) -> WireError {
+        let configured = self
+            .inner
+            .qemu_artifacts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(lab_name)
+            .cloned()
+            .or_else(|| comb::wire::qemu::QemuArtifacts::from_env(lab_name));
+        match configured {
+            Some(arts) => match arts.verify(profile) {
+                Ok(sha) => WireError::Unavailable(format!(
+                    "QEMU lab `{lab_name}` artifacts verified (kernel sha256={sha}), but no live \
+                     QEMU session is attached to this runtime yet"
+                )),
+                Err(e) => WireError::Unavailable(format!(
+                    "QEMU lab `{lab_name}` artifact verification failed: {e}"
+                )),
+            },
+            None => WireError::Unavailable(format!(
+                "lab profile `{lab_name}` is a QEMU kernel-oracle lab and requires configured \
+                 QEMU kernel/rootfs artifacts (set BEE_WIRE_QEMU_KERNEL and BEE_WIRE_QEMU_ROOTFS \
+                 or attach a QemuLabHandle)"
+            )),
+        }
     }
 
     /// Export a stored `run:…` (or one Case inside a strategy batch) as PCAPNG bytes with
@@ -607,6 +858,13 @@ impl WireRuntime {
                 #[cfg(feature = "enforce")]
                 drop(running._scope);
             }
+            let qemu_labs: Vec<comb::wire::qemu::QemuLabHandle> = {
+                let mut guard = self.inner.qemu_labs.lock().await;
+                std::mem::take(&mut *guard).into_values().collect()
+            };
+            for handle in qemu_labs {
+                handle.shutdown().await;
+            }
         }
     }
 
@@ -616,6 +874,9 @@ impl WireRuntime {
         #[cfg(target_os = "linux")]
         {
             if let Ok(mut guard) = self.inner.labs.try_lock() {
+                guard.clear();
+            }
+            if let Ok(mut guard) = self.inner.qemu_labs.try_lock() {
                 guard.clear();
             }
         }
@@ -639,6 +900,43 @@ impl WireRuntime {
                     case.steps.len()
                 ),
             });
+        }
+
+        // Disposable QEMU kernel-oracle labs run through their attached `QemuLabHandle`
+        // (never falling back to netns, ADR 0005 §5).
+        if let Some(profile) = comb::wire::profile::LabProfile::named(lab_name) {
+            if profile.kind == comb::wire::profile::LabKind::Qemu {
+                let reg_snapshot = self.registry().clone();
+                let mut qguard = self.inner.qemu_labs.lock().await;
+                let Some(handle) = qguard.get_mut(lab_name) else {
+                    return Err(self.qemu_unattached_error(lab_name, &profile));
+                };
+                let outcome = handle
+                    .run_case(&reg_snapshot, case, window)
+                    .await
+                    .map_err(|e| WireError::Failed(e.to_string()))?;
+                drop(qguard);
+
+                let run = outcome.to_case_run(&reg_snapshot, case);
+                let case_id = run.outcome.case.clone();
+                if let Some(detected) = &outcome.detected_crash {
+                    self.record_detected_crash(
+                        lab_name,
+                        detected,
+                        true,
+                        Some(&case_id),
+                        Some(case.clone()),
+                        1,
+                        1,
+                    );
+                }
+                let run_id = self.store_run(StoredRun::Case {
+                    lab: lab_name.into(),
+                    case_id,
+                    run: run.clone(),
+                });
+                return Ok((run_id, run));
+            }
         }
         let mut guard = self.inner.labs.lock().await;
         self.ensure_lab(&mut guard, lab_name).await?;

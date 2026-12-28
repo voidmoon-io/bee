@@ -107,7 +107,7 @@ pub enum Step {
 }
 
 /// Transport protocol for typed guest socket / conntrack actions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GuestProto {
     Tcp,
@@ -115,7 +115,7 @@ pub enum GuestProto {
 }
 
 /// Fixed allowlist of `setsockopt` knobs a guest agent may configure on a lab socket.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GuestSockOpt {
     ReuseAddr,
@@ -129,7 +129,7 @@ pub enum GuestSockOpt {
 }
 
 /// Fixed allowlist of netfilter conntrack helpers a guest agent may bind to a port.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConntrackHelperKind {
     Ftp,
@@ -141,7 +141,7 @@ pub enum ConntrackHelperKind {
 }
 
 /// Fixed allowlist of NIC offload toggles on the lab target interface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OffloadFeature {
     Gro,

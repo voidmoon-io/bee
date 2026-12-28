@@ -246,6 +246,30 @@ struct EthtoolValue {
 pub(super) fn offloads_off(iface: &str) -> io::Result<()> {
     // The set commands of `linux/ethtool.h`: rx and tx checksums, scatter-gather, TSO, GSO, GRO.
     const SET: [u32; 6] = [0x15, 0x17, 0x19, 0x1f, 0x24, 0x2c];
+    for cmd in SET {
+        set_ethtool_flag(iface, cmd, false)?;
+    }
+    Ok(())
+}
+
+/// Toggle one named NIC offload feature via `SIOCETHTOOL` (ADR 0005 Decision 6).
+pub(super) fn set_offload(
+    iface: &str,
+    feature: comb_wire::OffloadFeature,
+    enabled: bool,
+) -> io::Result<()> {
+    use comb_wire::OffloadFeature;
+    let cmd = match feature {
+        OffloadFeature::RxChecksum => 0x15,
+        OffloadFeature::TxChecksum => 0x17,
+        OffloadFeature::Tso => 0x1f,
+        OffloadFeature::Gso => 0x24,
+        OffloadFeature::Gro => 0x2c,
+    };
+    set_ethtool_flag(iface, cmd, enabled)
+}
+
+fn set_ethtool_flag(iface: &str, cmd: u32, enabled: bool) -> io::Result<()> {
     if iface.len() >= libc::IFNAMSIZ {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
@@ -254,23 +278,24 @@ pub(super) fn offloads_off(iface: &str) -> io::Result<()> {
     check(fd)?;
     // SAFETY: `fd` was just returned by `socket` and nothing else owns it.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    for cmd in SET {
-        let mut value = EthtoolValue { cmd, data: 0 };
-        // SAFETY: `ifreq` is a C structure of integers, byte arrays and a pointer, for which all
-        // zeroes is a valid value.
-        let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
-        for (dst, src) in req.ifr_name.iter_mut().zip(iface.bytes()) {
-            *dst = src as libc::c_char;
-        }
-        req.ifr_ifru.ifru_data = (&mut value as *mut EthtoolValue).cast();
-        // SAFETY: `req` names an interface and points at `value`, an `ethtool_value` the kernel
-        // reads. Both outlive the call.
-        let rc = unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCETHTOOL as _, &mut req) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EOPNOTSUPP) {
-                return Err(err);
-            }
+    let mut value = EthtoolValue {
+        cmd,
+        data: u32::from(enabled),
+    };
+    // SAFETY: `ifreq` is a C structure of integers, byte arrays and a pointer, for which all
+    // zeroes is a valid value.
+    let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (dst, src) in req.ifr_name.iter_mut().zip(iface.bytes()) {
+        *dst = src as libc::c_char;
+    }
+    req.ifr_ifru.ifru_data = (&mut value as *mut EthtoolValue).cast();
+    // SAFETY: `req` names an interface and points at `value`, an `ethtool_value` the kernel
+    // reads. Both outlive the call.
+    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCETHTOOL as _, &mut req) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EOPNOTSUPP) {
+            return Err(err);
         }
     }
     Ok(())

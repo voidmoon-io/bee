@@ -21,6 +21,7 @@
 pub mod control;
 pub mod crash;
 pub mod diff;
+pub mod guest;
 pub mod lab;
 mod netlink;
 mod packet;

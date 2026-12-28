@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use bee_core::WirePolicy;
 use comb_wire::{
-    Case, CaseError, LayerDesc, LayerSample, LayerValidationReport, Plan, Registry, Seed,
-    StrategyError, MAX_CUSTOM_LAYERS,
+    Case, CaseError, DosProbeBudget, DosProbeError, DosProbeKind, DosProbePlan, LayerDesc,
+    LayerSample, LayerValidationReport, Plan, Registry, Seed, StrategyError, MAX_CUSTOM_LAYERS,
 };
 use serde::Serialize;
 
@@ -831,6 +831,68 @@ impl WireRuntime {
         Ok(comb_wire::plan(&reg, strategy, seed)?)
     }
 
+    /// Enforce `[policy.wire].dos_probes = true` and policy/request budgets, then build and store
+    /// a sealed DoS-class probe `Case` (ADR 0005 Decision 4, synthesis §23).
+    pub fn prepare_dos_probe(
+        &self,
+        kind: DosProbeKind,
+        count: usize,
+        seed: Option<&Seed>,
+        requested_max_frames: Option<usize>,
+        requested_max_bytes: Option<usize>,
+        requested_pps: Option<u32>,
+    ) -> Result<(DosProbePlan, String, Case), WireError> {
+        if !self.inner.policy.dos_probes {
+            return Err(WireError::OutOfScope {
+                limit: "dos_probes".into(),
+                detail: "DoS-class probes are disabled ([policy.wire] dos_probes = false)".into(),
+            });
+        }
+        let policy_max_frames = self.inner.policy.max_frames_per_run as usize;
+        let default_budget = DosProbeBudget::default();
+        let max_frames = match requested_max_frames {
+            Some(0) => {
+                return Err(WireError::Invalid(
+                    "max_frames must be greater than zero".into(),
+                ));
+            }
+            Some(n) if n > policy_max_frames => {
+                return Err(WireError::OutOfScope {
+                    limit: "max_frames_per_run".into(),
+                    detail: format!(
+                        "requested max_frames ({n}) exceeds [policy.wire] max_frames_per_run ({policy_max_frames})"
+                    ),
+                });
+            }
+            Some(n) => n,
+            None => default_budget.max_frames.min(policy_max_frames),
+        };
+        let policy_pps = self.inner.policy.pps;
+        let pps = match requested_pps {
+            Some(0) => return Err(WireError::Invalid("pps must be greater than zero".into())),
+            Some(p) if p > policy_pps => {
+                return Err(WireError::OutOfScope {
+                    limit: "pps".into(),
+                    detail: format!("requested pps ({p}) exceeds [policy.wire] pps ({policy_pps})"),
+                });
+            }
+            Some(p) => p,
+            None => default_budget.pps.min(policy_pps),
+        };
+        let max_bytes = requested_max_bytes.unwrap_or(default_budget.max_bytes);
+        let budget = DosProbeBudget {
+            max_frames,
+            max_bytes,
+            pps,
+        };
+        let reg = self.registry();
+        let (plan, case) = comb_wire::build_dos_probe_case(&reg, kind, count, seed, budget)
+            .map_err(map_dos_probe_error)?;
+        drop(reg);
+        let case_id = self.store_case(case.clone())?;
+        Ok((plan, case_id, case))
+    }
+
     /// Check that `lab_name` is permitted by `[policy.wire].labs`.
     pub fn check_lab_allowed(&self, lab_name: &str) -> Result<(), WireError> {
         if !self.inner.policy.labs.iter().any(|l| l == lab_name) {
@@ -1311,6 +1373,17 @@ impl WireRuntime {
         Err(WireError::Unavailable(
             "Wire labs require Linux unprivileged user and network namespaces".into(),
         ))
+    }
+}
+
+fn map_dos_probe_error(e: DosProbeError) -> WireError {
+    match e {
+        DosProbeError::Unknown(msg) | DosProbeError::InvalidBudget(msg) => WireError::Invalid(msg),
+        DosProbeError::BudgetExceeded { detail, .. } => WireError::OutOfScope {
+            limit: "dos_probe_budget".into(),
+            detail,
+        },
+        DosProbeError::Case(ce) => WireError::Invalid(ce.to_string()),
     }
 }
 

@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use comb_wire::{
-    Case, DissectOptions, Fixup, Hex, LayerDesc, LayerSample, OpEntry, Seed, SliceBy, STRATEGIES,
+    conformance_seeds, Case, CryptoProfile, DissectOptions, DosProbeKind, Fixup, Hex, LayerDesc,
+    LayerSample, OpEntry, Seed, SliceBy, StateModel, StateRunner, BUILTIN_STATE_MODELS, DOS_PROBES,
+    STRATEGIES,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -45,6 +47,8 @@ pub(crate) fn tool(name: &str, wire: Option<WireRuntime>) -> Option<Box<dyn Tool
         "net_run_get" => Some(Box::new(NetRunGet { wire })),
         "net_crash_triage" => Some(Box::new(NetCrashTriage { wire })),
         "net_layer_load" => Some(Box::new(NetLayerLoad { wire })),
+        "net_state" => Some(Box::new(NetState { wire })),
+        "net_dos_probe" => Some(Box::new(NetDosProbe { wire })),
         _ => None,
     }
 }
@@ -171,9 +175,12 @@ impl Tool for NetScope {
             "pps": p.pps,
             "max_frames_per_run": p.max_frames_per_run,
             "dos_probes": p.dos_probes,
+            "dos_probe_kinds": DOS_PROBES,
             "host_kernel_strategies": p.host_kernel_strategies,
             "layers": layers,
             "strategies": STRATEGIES,
+            "state_models": BUILTIN_STATE_MODELS,
+            "conformance_seed_count": conformance_seeds().len(),
         });
         json_ok(out, None)
     }
@@ -1675,6 +1682,472 @@ impl Tool for NetLayerLoad {
                 json_ok(out, None)
             }
             Err(e) => wire_err("net_layer_load", e),
+        }
+    }
+}
+
+// ── net_state ──────────────────────────────────────────────────────────────────────────────────
+
+struct NetState {
+    wire: Option<WireRuntime>,
+}
+
+#[async_trait::async_trait]
+impl Tool for NetState {
+    fn name(&self) -> &'static str {
+        "net_state"
+    }
+
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::PureRead
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "net_state".into(),
+            description: "Inspect or validate an explicit layered protocol StateModel \
+                          (tcp-handshake, ssh-transport, tls13-handshake, or custom JSON), \
+                          generate deterministic sequence-bug mutant plans (skipped states, \
+                          replays, Terrapin-class prefix truncation), simulate transitions with \
+                          plaintext variable bindings and LearnLib-style inferred evidence, or \
+                          list conformance seed corpora (h2spec, h3spec, autobahn)."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["inspect", "validate", "plan_mutants", "simulate"]
+                    },
+                    "model_name": {
+                        "type": "string",
+                        "description": "Built-in state model name ('tcp-handshake', 'ssh-transport', 'tls13-handshake')."
+                    },
+                    "model": {
+                        "type": "object",
+                        "description": "Explicit custom StateModel JSON object."
+                    },
+                    "crypto": {
+                        "type": "object",
+                        "description": "Optional CryptoProfile override ({mode: 'real'|'null'} or {mode: 'deterministic', seed: u64})."
+                    },
+                    "include_seeds": {
+                        "type": "boolean",
+                        "description": "For `inspect`, include built-in conformance seeds (h2spec, h3spec, autobahn, rfc-tcp-ip)."
+                    },
+                    "initial_vars": {
+                        "type": "object",
+                        "additionalProperties": { "type": "integer", "minimum": 0 },
+                        "description": "For `simulate`, initial unsigned session variables (e.g. { client_seq: 1000 })."
+                    },
+                    "steps": {
+                        "type": "array",
+                        "description": "For `simulate`, ordered transitions to execute with optional observed response signatures or hex packets.",
+                        "items": {
+                            "type": "object",
+                            "required": ["transition"],
+                            "properties": {
+                                "transition": { "type": "string" },
+                                "observed_response": { "type": "string" },
+                                "frame_hex": { "type": "string" },
+                                "first": { "type": "string" }
+                            },
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, arguments: Value, _sandbox: &Sandbox) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct SimStep {
+            transition: String,
+            #[serde(default)]
+            observed_response: Option<String>,
+            #[serde(default)]
+            frame_hex: Option<String>,
+            #[serde(default)]
+            first: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            action: String,
+            #[serde(default)]
+            model_name: Option<String>,
+            #[serde(default)]
+            model: Option<StateModel>,
+            #[serde(default)]
+            crypto: Option<CryptoProfile>,
+            #[serde(default)]
+            include_seeds: bool,
+            #[serde(default)]
+            initial_vars: BTreeMap<String, u64>,
+            #[serde(default)]
+            steps: Vec<SimStep>,
+        }
+        let args: Args = match serde_json::from_value(arguments) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::invalid_args("net_state", e),
+        };
+        let wire = match require_wire(&self.wire) {
+            Ok(w) => w,
+            Err(r) => return r,
+        };
+
+        let resolve_model = |name: Option<&str>,
+                             custom: Option<StateModel>,
+                             crypto: Option<CryptoProfile>|
+         -> Result<StateModel, String> {
+            let mut m = match (name, custom) {
+                (Some(n), None) => StateModel::builtin(n).ok_or_else(|| {
+                    format!(
+                        "unknown built-in state model `{n}` (available: {BUILTIN_STATE_MODELS:?})"
+                    )
+                })?,
+                (None, Some(m)) => m,
+                _ => {
+                    return Err("supply exactly one of `model_name` or `model`".into());
+                }
+            };
+            if let Some(c) = crypto {
+                m.crypto = c;
+            }
+            Ok(m)
+        };
+
+        match args.action.as_str() {
+            "inspect" => {
+                let mut out = json!({
+                    "builtin_models": BUILTIN_STATE_MODELS,
+                });
+                if let Some(name) = args.model_name.as_deref() {
+                    let m = match resolve_model(Some(name), None, args.crypto) {
+                        Ok(m) => m,
+                        Err(e) => return ToolResult::invalid_args("net_state", e),
+                    };
+                    out["model"] = json!(m);
+                }
+                if args.include_seeds {
+                    out["conformance_seeds"] = json!(conformance_seeds());
+                }
+                json_ok(out, None)
+            }
+            "validate" => {
+                let m = match resolve_model(args.model_name.as_deref(), args.model, args.crypto) {
+                    Ok(m) => m,
+                    Err(e) => return ToolResult::invalid_args("net_state", e),
+                };
+                match m.validate() {
+                    Ok(()) => {
+                        let mutants = m.generate_sequence_mutants();
+                        json_ok(
+                            json!({
+                                "valid": true,
+                                "name": m.name,
+                                "protocol": m.protocol,
+                                "crypto": m.crypto.label(),
+                                "state_count": m.states.len(),
+                                "transition_count": m.transitions.len(),
+                                "sequence_mutants": mutants,
+                            }),
+                            None,
+                        )
+                    }
+                    Err(e) => json_ok(
+                        json!({
+                            "valid": false,
+                            "error": e.to_string(),
+                        }),
+                        None,
+                    ),
+                }
+            }
+            "plan_mutants" => {
+                let m = match resolve_model(args.model_name.as_deref(), args.model, args.crypto) {
+                    Ok(m) => m,
+                    Err(e) => return ToolResult::invalid_args("net_state", e),
+                };
+                if let Err(e) = m.validate() {
+                    return ToolResult::invalid_args("net_state", e);
+                }
+                let mutants = m.generate_sequence_mutants();
+                json_ok(
+                    json!({
+                        "model": m.name,
+                        "protocol": m.protocol,
+                        "crypto": m.crypto.label(),
+                        "mutant_count": mutants.len(),
+                        "mutants": mutants,
+                    }),
+                    None,
+                )
+            }
+            "simulate" => {
+                let m = match resolve_model(args.model_name.as_deref(), args.model, args.crypto) {
+                    Ok(m) => m,
+                    Err(e) => return ToolResult::invalid_args("net_state", e),
+                };
+                let mut runner = match StateRunner::new(m) {
+                    Ok(r) => r,
+                    Err(e) => return ToolResult::invalid_args("net_state", e),
+                };
+                for (k, v) in args.initial_vars {
+                    if let Err(e) = runner.set_var(k, v) {
+                        return ToolResult::invalid_args("net_state", e);
+                    }
+                }
+                let reg = wire.registry();
+                let mut trace = Vec::with_capacity(args.steps.len());
+                for (idx, step) in args.steps.iter().enumerate() {
+                    let bound_ops = match runner.compile_bound_ops(&step.transition) {
+                        Ok(ops) => ops,
+                        Err(e) => {
+                            return ToolResult::invalid_args(
+                                "net_state",
+                                format!("step[{idx}] compile_bound_ops: {e}"),
+                            )
+                        }
+                    };
+                    let pkt = if let Some(hex) = step.frame_hex.as_deref() {
+                        let bytes = match decode_hex(hex) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                return ToolResult::invalid_args(
+                                    "net_state",
+                                    format!("step[{idx}].frame_hex: {e}"),
+                                )
+                            }
+                        };
+                        let first = step.first.as_deref().unwrap_or("ethernet");
+                        Some(reg.dissect(first, &bytes, &DissectOptions::default()))
+                    } else {
+                        None
+                    };
+                    let verdict = match runner.step(
+                        &step.transition,
+                        step.observed_response.as_deref(),
+                        pkt.as_ref(),
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return ToolResult::invalid_args(
+                                "net_state",
+                                format!("step[{idx}]: {e}"),
+                            )
+                        }
+                    };
+                    trace.push(json!({
+                        "bound_ops": bound_ops,
+                        "verdict": verdict,
+                    }));
+                }
+                drop(reg);
+                json_ok(
+                    json!({
+                        "model": runner.model().name,
+                        "crypto": runner.model().crypto.label(),
+                        "current_state": runner.current_state(),
+                        "vars": runner.vars(),
+                        "steps": trace,
+                        "evidence": runner.evidence(),
+                    }),
+                    None,
+                )
+            }
+            other => ToolResult::invalid_args("net_state", format!("unknown action `{other}`")),
+        }
+    }
+}
+
+// ── net_dos_probe ──────────────────────────────────────────────────────────────────────────────
+
+struct NetDosProbe {
+    wire: Option<WireRuntime>,
+}
+
+#[async_trait::async_trait]
+impl Tool for NetDosProbe {
+    fn name(&self) -> &'static str {
+        "net_dos_probe"
+    }
+
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::ExternalEffect
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "net_dos_probe".into(),
+            description: "Plan or execute a strictly budgeted DoS-class probe \
+                          (rapid_reset, continuation_flood, hpack_bomb, syn_option_flood). \
+                          Refused fail-closed unless `[policy.wire] dos_probes = true` and \
+                          planned frames/bytes fit within the explicit budget."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["lab", "probe", "count"],
+                "properties": {
+                    "lab": {
+                        "type": "string",
+                        "description": "Target lab profile permitted by [policy.wire].labs."
+                    },
+                    "probe": {
+                        "type": "string",
+                        "enum": ["rapid_reset", "continuation_flood", "hpack_bomb", "syn_option_flood"]
+                    },
+                    "count": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 256,
+                        "description": "Number of probe units (e.g. stream pairs or SYN packets) within budget."
+                    },
+                    "frame_hex": {
+                        "type": "string",
+                        "description": "Optional base seed frame in hex (used by syn_option_flood)."
+                    },
+                    "first": {
+                        "type": "string",
+                        "description": "Outermost layer for `frame_hex` (default: 'ethernet')."
+                    },
+                    "max_frames": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Frame budget cap (must be <= [policy.wire].max_frames_per_run)."
+                    },
+                    "max_bytes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Total byte budget cap (default: 32768, max: 524288)."
+                    },
+                    "pps": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Packet pacing cap in frames/sec (must be <= [policy.wire].pps)."
+                    },
+                    "window_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10000,
+                        "description": "Capture window in milliseconds after the last sent frame (default: 200)."
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "If true, validate budget and seal/store the Case without sending frames."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, arguments: Value, _sandbox: &Sandbox) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            lab: String,
+            probe: String,
+            count: usize,
+            #[serde(default)]
+            frame_hex: Option<String>,
+            #[serde(default)]
+            first: Option<String>,
+            #[serde(default)]
+            max_frames: Option<usize>,
+            #[serde(default)]
+            max_bytes: Option<usize>,
+            #[serde(default)]
+            pps: Option<u32>,
+            #[serde(default)]
+            window_ms: Option<u64>,
+            #[serde(default)]
+            dry_run: bool,
+        }
+        let args: Args = match serde_json::from_value(arguments) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::invalid_args("net_dos_probe", e),
+        };
+        let wire = match require_wire(&self.wire) {
+            Ok(w) => w,
+            Err(r) => return r,
+        };
+        if let Err(e) = wire.check_lab_allowed(&args.lab) {
+            return wire_err("net_dos_probe", e);
+        }
+        let Some(kind) = DosProbeKind::parse(&args.probe) else {
+            return ToolResult::invalid_args(
+                "net_dos_probe",
+                format!("unknown DoS probe `{}`", args.probe),
+            );
+        };
+        let seed = if let Some(hex) = args.frame_hex.as_deref() {
+            let bytes = match decode_hex(hex) {
+                Ok(b) => b,
+                Err(e) => return ToolResult::invalid_args("net_dos_probe", e),
+            };
+            let first = args.first.as_deref().unwrap_or("ethernet");
+            Some(Seed::new(first, &bytes))
+        } else {
+            None
+        };
+        let (plan, case_id, case) = match wire.prepare_dos_probe(
+            kind,
+            args.count,
+            seed.as_ref(),
+            args.max_frames,
+            args.max_bytes,
+            args.pps,
+        ) {
+            Ok(res) => res,
+            Err(e) => return wire_err("net_dos_probe", e),
+        };
+        if args.dry_run {
+            return json_ok(
+                json!({
+                    "dry_run": true,
+                    "lab": args.lab,
+                    "probe": args.probe,
+                    "case_id": case_id,
+                    "plan": plan,
+                }),
+                None,
+            );
+        }
+        let window = Duration::from_millis(args.window_ms.unwrap_or(DEFAULT_WINDOW_MS));
+        #[cfg(target_os = "linux")]
+        {
+            match wire.send_case(&args.lab, &case, window).await {
+                Ok((run_id, run)) => json_ok(
+                    json!({
+                        "enforcement": wire.enforcement_label(),
+                        "lab": args.lab,
+                        "probe": args.probe,
+                        "run_id": run_id,
+                        "case_id": case_id,
+                        "plan": plan,
+                        "outcome": run.outcome,
+                        "dropped": run.dropped,
+                        "total_frames": run.frames.len(),
+                    }),
+                    Some(Provenance::Remote {
+                        source: format!("wire:{}", args.lab),
+                    }),
+                ),
+                Err(e) => wire_err("net_dos_probe", e),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (case, window);
+            wire_err(
+                "net_dos_probe",
+                WireError::Unavailable("Wire DoS probes require Linux".into()),
+            )
         }
     }
 }

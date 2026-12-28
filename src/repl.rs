@@ -1158,9 +1158,7 @@ pub async fn run_exchange_with_attachments(
                 .ok()
                 .is_some_and(|ctx| ctx.config().compaction && ctx.config().cache_hot_compaction)
         };
-        if advertise_compaction_tool
-            && !registry.contains(crate::context::COMPACTION_SUBMIT_TOOL)
-        {
+        if advertise_compaction_tool && !registry.contains(crate::context::COMPACTION_SUBMIT_TOOL) {
             registry.insert(Box::new(crate::context::CompactionSubmitTool));
         }
         let schemas = registry.schemas();
@@ -1216,7 +1214,10 @@ pub async fn run_exchange_with_attachments(
         };
         let mut turn_delivery_diag: Option<crate::context::DeliveryDiagnostic> = None;
         let (prepared, delivery) = match ctx {
-            Err(e) => (Err(format!("invalid [context]: {e}")), crate::context::ContextDelivery::default()),
+            Err(e) => (
+                Err(format!("invalid [context]: {e}")),
+                crate::context::ContextDelivery::default(),
+            ),
             Ok(mut ctx) => {
                 let current_date =
                     crate::context::contributors::iso_date_utc(OffsetDateTime::now_utc());

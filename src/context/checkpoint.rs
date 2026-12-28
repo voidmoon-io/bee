@@ -234,16 +234,13 @@ impl CheckpointAuthorities {
                     .milestones
                     .iter()
                     .find(|m| m.id == reference.target_id)?;
-                Some(format!(
-                    "{}, {}",
-                    m.status.label(),
-                    m.verification.badge()
-                ))
+                Some(format!("{}, {}", m.status.label(), m.verification.badge()))
             }
             CheckpointRefKind::Lesson => {
                 let loader = self.lesson_states.as_ref()?;
                 let map = loader();
-                map.get(&reference.target_id).map(|(_, state)| state.clone())
+                map.get(&reference.target_id)
+                    .map(|(_, state)| state.clone())
             }
             CheckpointRefKind::Job => {
                 let jobs = self.jobs.as_ref()?;
@@ -334,10 +331,8 @@ pub fn build_reference_catalog(
     }
 
     // Deterministic ordering of receipts by call_id so the catalog prompt is reproducible.
-    let mut receipt_notes: Vec<(&String, &CallNote)> = notes
-        .iter()
-        .filter(|(_, n)| n.receipt.is_some())
-        .collect();
+    let mut receipt_notes: Vec<(&String, &CallNote)> =
+        notes.iter().filter(|(_, n)| n.receipt.is_some()).collect();
     receipt_notes.sort_by_key(|(a, _)| *a);
     for (_, note) in receipt_notes {
         let Some(rcpt) = &note.receipt else {
@@ -679,7 +674,10 @@ impl ContextContributor for CheckpointChangesContributor {
             .with_priority(PRIORITY_CHECKPOINT_CHANGES)
             .with_class(ContributionClass::Mandatory)
             .with_lifetime(ContributionLifetime::NextRequest)
-            .with_dedup_key(format!("checkpoint-changes:{}", request.turn))])
+            .with_dedup_key(format!(
+                "checkpoint-changes:{}",
+                request.turn
+            ))])
     }
 }
 
@@ -845,7 +843,10 @@ mod tests {
 
         let first = tracker.check_changes(&authorities);
         assert_eq!(first.len(), 2, "{first:?}");
-        assert!(first[0].contains("ms:m1") && first[0].contains("was in progress, unverified, now completed, verified"));
+        assert!(
+            first[0].contains("ms:m1")
+                && first[0].contains("was in progress, unverified, now completed, verified")
+        );
         assert!(first[1].contains("lesson:L1") && first[1].contains("was alive, now dead"));
 
         // Second check without further mutations is silent.

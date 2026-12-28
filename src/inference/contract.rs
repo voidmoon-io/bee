@@ -15,7 +15,9 @@ pub fn validate_contract_schema(schema: &Value) -> Result<(), String> {
 
 fn validate_schema_node(schema: &Value, path: &str, depth: usize) -> Result<(), String> {
     if depth > MAX_SCHEMA_DEPTH {
-        return Err(format!("{path}: contract schema exceeds max nesting depth ({MAX_SCHEMA_DEPTH})"));
+        return Err(format!(
+            "{path}: contract schema exceeds max nesting depth ({MAX_SCHEMA_DEPTH})"
+        ));
     }
     let Some(obj) = schema.as_object() else {
         return Err(format!("{path}: contract schema must be a JSON object"));
@@ -29,7 +31,8 @@ fn validate_schema_node(schema: &Value, path: &str, depth: usize) -> Result<(), 
         };
         match ty {
             Value::String(s) if valid_ty(s) => {}
-            Value::Array(arr) if !arr.is_empty() && arr.iter().all(|v| v.as_str().is_some_and(valid_ty)) => {}
+            Value::Array(arr)
+                if !arr.is_empty() && arr.iter().all(|v| v.as_str().is_some_and(valid_ty)) => {}
             _ => return Err(format!("{path}.type: unsupported JSON Schema type {ty}")),
         }
     }
@@ -80,7 +83,10 @@ fn check_node(schema: &Value, value: &Value, path: &str, depth: usize) -> Result
             _ => false,
         };
         if !ok {
-            return Err(format!("{path}: expected type {ty}, got {}", value_kind(value)));
+            return Err(format!(
+                "{path}: expected type {ty}, got {}",
+                value_kind(value)
+            ));
         }
     }
 
@@ -142,12 +148,18 @@ fn check_node(schema: &Value, value: &Value, path: &str, depth: usize) -> Result
         Value::Array(arr) => {
             if let Some(min) = obj.get("minItems").and_then(Value::as_u64) {
                 if (arr.len() as u64) < min {
-                    return Err(format!("{path}: array length {} < minItems {min}", arr.len()));
+                    return Err(format!(
+                        "{path}: array length {} < minItems {min}",
+                        arr.len()
+                    ));
                 }
             }
             if let Some(max) = obj.get("maxItems").and_then(Value::as_u64) {
                 if (arr.len() as u64) > max {
-                    return Err(format!("{path}: array length {} > maxItems {max}", arr.len()));
+                    return Err(format!(
+                        "{path}: array length {} > maxItems {max}",
+                        arr.len()
+                    ));
                 }
             }
             if let Some(item_schema) = obj.get("items") {

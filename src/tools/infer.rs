@@ -60,11 +60,7 @@ impl InferDeps {
         }
     }
 
-    fn effective_budget(
-        &self,
-        max_calls: Option<u32>,
-        max_tokens: Option<u64>,
-    ) -> InferenceBudget {
+    fn effective_budget(&self, max_calls: Option<u32>, max_tokens: Option<u64>) -> InferenceBudget {
         if let Some(shared) = &self.budget {
             // Inherit the host/session shared budget subtree so fan-out can never outspend it.
             return (**shared).clone();
@@ -209,10 +205,11 @@ impl Tool for InferTool {
             Err(e) => return ToolResult::invalid_args(self.name(), e),
         };
 
-        let (views, _strongest_view_prov) = match self.deps.views.materialize_all(&args.views, sandbox).await {
-            Ok(v) => v,
-            Err(e) => return ToolResult::error(format!("infer: {e}")),
-        };
+        let (views, _strongest_view_prov) =
+            match self.deps.views.materialize_all(&args.views, sandbox).await {
+                Ok(v) => v,
+                Err(e) => return ToolResult::error(format!("infer: {e}")),
+            };
 
         let budget = self.deps.effective_budget(args.max_calls, args.max_tokens);
         let req = FrameRequest {
@@ -224,7 +221,13 @@ impl Tool for InferTool {
         };
 
         #[cfg(feature = "findings")]
-        let res = run_frame(model.as_ref(), req, &budget, self.deps.views.evidence.as_ref()).await;
+        let res = run_frame(
+            model.as_ref(),
+            req,
+            &budget,
+            self.deps.views.evidence.as_ref(),
+        )
+        .await;
         #[cfg(not(feature = "findings"))]
         let res = run_frame(model.as_ref(), req, &budget).await;
 
@@ -380,7 +383,12 @@ impl Tool for InferMapTool {
         let mut map_items = Vec::with_capacity(args.tasks.len());
         for (idx, item) in args.tasks.into_iter().enumerate() {
             let (task, item_views, item_contract, item_model) = match item {
-                MapTaskInput::Simple(t) => (t, Vec::new(), args.contract.clone(), Arc::clone(&default_model)),
+                MapTaskInput::Simple(t) => (
+                    t,
+                    Vec::new(),
+                    args.contract.clone(),
+                    Arc::clone(&default_model),
+                ),
                 MapTaskInput::Detailed {
                     task,
                     views,
@@ -409,9 +417,16 @@ impl Tool for InferMapTool {
                     };
                     let (mat, _) = match self.deps.views.materialize_all(&views, sandbox).await {
                         Ok(v) => v,
-                        Err(e) => return ToolResult::error(format!("infer_map: tasks[{idx}]: {e}")),
+                        Err(e) => {
+                            return ToolResult::error(format!("infer_map: tasks[{idx}]: {e}"))
+                        }
                     };
-                    (task, mat, contract.or_else(|| args.contract.clone()), resolved_model)
+                    (
+                        task,
+                        mat,
+                        contract.or_else(|| args.contract.clone()),
+                        resolved_model,
+                    )
                 }
             };
             let task = task.trim().to_string();

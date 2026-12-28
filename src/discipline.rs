@@ -435,10 +435,8 @@ fn strip_env_assignments(words: &[String]) -> Option<(&str, &[String])> {
     while idx < words.len() {
         let w = &words[idx];
         let is_assign = w.split_once('=').is_some_and(|(k, _)| {
-            !k.is_empty()
-                && k.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
-                && !k.chars().next().unwrap().is_ascii_digit()
+            k.chars().next().is_some_and(|c| !c.is_ascii_digit())
+                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         });
         if is_assign {
             idx += 1;
@@ -450,8 +448,9 @@ fn strip_env_assignments(words: &[String]) -> Option<(&str, &[String])> {
 }
 
 fn is_in_place_sed(args: &[String]) -> bool {
-    args.iter()
-        .any(|a| a == "-i" || a.starts_with("-i") || a == "--in-place" || a.starts_with("--in-place="))
+    args.iter().any(|a| {
+        a == "-i" || a.starts_with("-i") || a == "--in-place" || a.starts_with("--in-place=")
+    })
 }
 
 #[cfg(test)]
@@ -531,8 +530,18 @@ mod tests {
         // Simple cat + rg + sed -i trigger.
         let simple = vec![
             call("bash", json!({"command": "cat src/lib.rs"}), t0, vec![]),
-            call("bash", json!({"command": "FOO=1 rg 'foo' src/"}), t0, vec![]),
-            call("bash", json!({"command": "sed -i 's/a/b/' file.txt"}), t0, vec![]),
+            call(
+                "bash",
+                json!({"command": "FOO=1 rg 'foo' src/"}),
+                t0,
+                vec![],
+            ),
+            call(
+                "bash",
+                json!({"command": "sed -i 's/a/b/' file.txt"}),
+                t0,
+                vec![],
+            ),
         ];
         let rep = inspect_turn(&simple, &tools, &cfg);
         assert_eq!(rep.len(), 1);
@@ -544,9 +553,19 @@ mod tests {
         // Pipelines, redirections, subshells, and malformed quotes are ignored cleanly.
         let legit = vec![
             call("bash", json!({"command": "cat a.txt | wc -l"}), t0, vec![]),
-            call("bash", json!({"command": "rg foo src/ > out.txt"}), t0, vec![]),
+            call(
+                "bash",
+                json!({"command": "rg foo src/ > out.txt"}),
+                t0,
+                vec![],
+            ),
             call("bash", json!({"command": "cat 'unclosed"}), t0, vec![]),
-            call("bash", json!({"command": "sed 's/a/b/' file.txt"}), t0, vec![]),
+            call(
+                "bash",
+                json!({"command": "sed 's/a/b/' file.txt"}),
+                t0,
+                vec![],
+            ),
         ];
         assert!(inspect_turn(&legit, &tools, &cfg).is_empty());
 
@@ -561,15 +580,35 @@ mod tests {
 
         // Identical repeated call -> owned by StreakTracker, not discipline.
         let identical = vec![
-            call("read_file", json!({"path": "/etc/shadow"}), t0, vec!["/etc/shadow"]),
-            call("read_file", json!({"path": "/etc/shadow"}), t0, vec!["/etc/shadow"]),
+            call(
+                "read_file",
+                json!({"path": "/etc/shadow"}),
+                t0,
+                vec!["/etc/shadow"],
+            ),
+            call(
+                "read_file",
+                json!({"path": "/etc/shadow"}),
+                t0,
+                vec!["/etc/shadow"],
+            ),
         ];
         assert!(inspect_turn(&identical, &[], &cfg).is_empty());
 
         // Distinct shapes hitting the same denied target -> triggers!
         let variant = vec![
-            call("read_file", json!({"path": "/etc/shadow"}), t0, vec!["/etc/shadow"]),
-            call("bash", json!({"command": "head -n 5 /etc/shadow"}), t0, vec!["/etc/shadow"]),
+            call(
+                "read_file",
+                json!({"path": "/etc/shadow"}),
+                t0,
+                vec!["/etc/shadow"],
+            ),
+            call(
+                "bash",
+                json!({"command": "head -n 5 /etc/shadow"}),
+                t0,
+                vec!["/etc/shadow"],
+            ),
         ];
         let rep = inspect_turn(&variant, &[], &cfg);
         assert_eq!(rep.len(), 1);
@@ -581,11 +620,18 @@ mod tests {
     fn contributor_is_suppressed_during_compaction() {
         let t0 = Instant::now();
         let c = DisciplineContributor::default();
-        let mut req = RequestSnapshot::default();
-        req.turn_calls = vec![
-            call("job_read", json!({"id": "j1"}), t0, vec![]),
-            call("job_read", json!({"id": "j1"}), t0 + Duration::from_secs(1), vec![]),
-        ];
+        let mut req = RequestSnapshot {
+            turn_calls: vec![
+                call("job_read", json!({"id": "j1"}), t0, vec![]),
+                call(
+                    "job_read",
+                    json!({"id": "j1"}),
+                    t0 + Duration::from_secs(1),
+                    vec![],
+                ),
+            ],
+            ..RequestSnapshot::default()
+        };
         assert_eq!(c.contribute(&req).unwrap().len(), 1);
 
         req.is_compaction = true;

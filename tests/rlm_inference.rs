@@ -136,8 +136,14 @@ async fn infer_validates_contract_and_performs_one_shot_repair() {
         )
         .await;
 
-    assert!(!res.is_error, "expected repaired completion: {}", res.content);
-    assert!(matches!(res.provenance, Provenance::Remote { ref source } if source.starts_with("infer:")));
+    assert!(
+        !res.is_error,
+        "expected repaired completion: {}",
+        res.content
+    );
+    assert!(
+        matches!(res.provenance, Provenance::Remote { ref source } if source.starts_with("infer:"))
+    );
 
     let data = res.data.expect("structured data payload");
     assert_eq!(data["status"], "completed");
@@ -334,7 +340,10 @@ return { total, chunks: replies.length };
     assert_eq!(calls.len(), 3);
     for call in calls.iter() {
         let len = serde_json::to_string(&call.convo.messages).unwrap().len();
-        assert!(len < 15_000, "each RLM frame must stay bounded, saw {len} bytes");
+        assert!(
+            len < 15_000,
+            "each RLM frame must stay bounded, saw {len} bytes"
+        );
     }
 }
 
@@ -344,13 +353,9 @@ async fn file_view_uses_sandbox_worker_and_rejects_unallowlisted_model() {
     let file_path = dir.path().join("sample.txt");
     std::fs::write(&file_path, "secret-token-42\nline-two\n").unwrap();
 
-    let (model, seen) = ClosureModel::new("mock/file", |_convo, _idx| {
-        Ok(Turn::text("saw sample"))
-    });
-    let deps = ToolDeps::default().with_infer_models(
-        vec![("fast".into(), model as Arc<dyn Model>)],
-        None,
-    );
+    let (model, seen) = ClosureModel::new("mock/file", |_convo, _idx| Ok(Turn::text("saw sample")));
+    let deps =
+        ToolDeps::default().with_infer_models(vec![("fast".into(), model as Arc<dyn Model>)], None);
     let reg = registry_with(&["infer"], deps);
     let sandbox = Sandbox::host(Vec::new());
 

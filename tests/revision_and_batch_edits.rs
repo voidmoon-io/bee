@@ -186,7 +186,10 @@ async fn edit_batch_stages_all_or_nothing_and_refreshes_observations() {
 
     for p in [&a, &b, &c] {
         let r = reg
-            .execute(&call("read_file", json!({ "path": p.to_str().unwrap() })), &sandbox)
+            .execute(
+                &call("read_file", json!({ "path": p.to_str().unwrap() })),
+                &sandbox,
+            )
             .await;
         assert!(!r.is_error);
     }
@@ -298,7 +301,8 @@ async fn edit_batch_rolls_back_in_reverse_order_on_mid_batch_write_failure() {
     if unsafe { libc::geteuid() } != 0 {
         assert!(res.is_error, "expected EACCES failure on read-only b.txt");
         assert!(
-            res.content.contains("rolled back 1 previously committed file(s)"),
+            res.content
+                .contains("rolled back 1 previously committed file(s)"),
             "expected rollback confirmation, got: {}",
             res.content
         );

@@ -806,7 +806,12 @@ impl Rechecker {
         force_after: std::time::Duration,
         sandbox: &Sandbox,
     ) -> Option<Outcome> {
-        match lesson_needs_recheck(lesson, changed_paths, force_after, OffsetDateTime::now_utc()) {
+        match lesson_needs_recheck(
+            lesson,
+            changed_paths,
+            force_after,
+            OffsetDateTime::now_utc(),
+        ) {
             RecheckDecision::SkipUnchanged => None,
             RecheckDecision::MustRecheck { .. } => Some(self.run(lesson, pin, sandbox).await),
         }

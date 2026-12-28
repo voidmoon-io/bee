@@ -325,8 +325,7 @@ pub async fn run_loop(
     }
     let mut contributors = opts.contributors.clone();
     contributors.register(ctx.checkpoint_changes_contributor());
-    let advertise_compaction_tool =
-        ctx.config().compaction && ctx.config().cache_hot_compaction;
+    let advertise_compaction_tool = ctx.config().compaction && ctx.config().cache_hot_compaction;
     // 025 US3: a standard run whose surface has `finish` must end through it. The surface decides,
     // so a loop driven with a hand-built registry keeps its old ending unless it registers `finish`.
     let finish_offered = scenario.mode == ScoringMode::Standard && registry.contains("finish");
@@ -466,9 +465,7 @@ pub async fn run_loop(
             status = EpisodeStatus::Terminated { detail };
             break;
         }
-        if advertise_compaction_tool
-            && !registry.contains(crate::context::COMPACTION_SUBMIT_TOOL)
-        {
+        if advertise_compaction_tool && !registry.contains(crate::context::COMPACTION_SUBMIT_TOOL) {
             registry.insert(Box::new(crate::context::CompactionSubmitTool));
         }
         let schemas = registry.schemas();

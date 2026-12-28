@@ -1743,7 +1743,10 @@ fn run_edit(req: &EditRequest, out: &mut impl Write, err: &mut impl Write) -> u8
 ///    their in-memory original bytes and reports exact rollback status.
 fn run_edit_batch(req: &EditBatchRequest, out: &mut impl Write, err: &mut impl Write) -> u8 {
     if req.edits.is_empty() {
-        let _ = writeln!(err, "edit_batch: `edits` must contain at least one file edit");
+        let _ = writeln!(
+            err,
+            "edit_batch: `edits` must contain at least one file edit"
+        );
         return 1;
     }
     if req.edits.len() > MAX_BATCH_FILES {

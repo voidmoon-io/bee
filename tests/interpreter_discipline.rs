@@ -223,10 +223,10 @@ async fn repl_scopes_discipline_to_current_user_exchange_and_keeps_history_clean
         None,
     )
     .await;
-    assert!(ex1.turns[1]
-        .context_delivery
-        .as_ref()
-        .is_some_and(|d| d.selected.iter().any(|c| c.id == "discipline-shell-substitution")));
+    assert!(ex1.turns[1].context_delivery.as_ref().is_some_and(|d| d
+        .selected
+        .iter()
+        .any(|c| c.id == "discipline-shell-substitution")));
 
     let ex2 = run_exchange(
         "thanks, summarize",

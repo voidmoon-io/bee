@@ -5,7 +5,7 @@
 //!   by default, or caller-annotated `Remote`).
 //! - `file`: read strictly inside the session's [`Sandbox`] via `bee file-worker` so kernel
 //!   enforcement (BPF-LSM / Landlock / Seatbelt) mediates every open (`Provenance::Child`).
-//! - `receipt`: read from the session's [`crate::evidence::EvidenceStore`] under `#[cfg(feature = "findings")]`,
+//! - `receipt`: read from the session's `EvidenceStore` under `#[cfg(feature = "findings")]`,
 //!   preserving the receipt's original [`Provenance`].
 
 use serde::{Deserialize, Serialize};
@@ -29,10 +29,7 @@ pub const MAX_VIEWS_PER_FRAME: usize = 16;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ViewSpec {
     /// Inline labeled text (e.g. a slice produced inside a `codemode` RLM script).
-    Literal {
-        label: String,
-        content: String,
-    },
+    Literal { label: String, content: String },
     /// Workspace/target file read through `bee file-worker` inside the session's `Sandbox`.
     File {
         path: String,
@@ -42,9 +39,7 @@ pub enum ViewSpec {
         limit: Option<usize>,
     },
     /// Harness-issued evidence receipt ID (`sha256:…`), resolved through `EvidenceStore`.
-    Receipt {
-        id: String,
-    },
+    Receipt { id: String },
 }
 
 /// One materialized, read-only view ready for framing into an inference prompt.
@@ -134,7 +129,11 @@ impl ViewResolver {
                         content.len()
                     ));
                 }
-                Ok(make_view(label.to_string(), content.clone(), Provenance::Child))
+                Ok(make_view(
+                    label.to_string(),
+                    content.clone(),
+                    Provenance::Child,
+                ))
             }
             ViewSpec::File {
                 path,
@@ -145,7 +144,8 @@ impl ViewResolver {
                 if path.is_empty() {
                     return Err("file view requires a non-empty `path`".into());
                 }
-                let content = read_file_in_sandbox(path, *offset, *limit, max_bytes, sandbox).await?;
+                let content =
+                    read_file_in_sandbox(path, *offset, *limit, max_bytes, sandbox).await?;
                 Ok(make_view(
                     format!("file:{path}"),
                     content,
@@ -232,10 +232,16 @@ async fn read_file_in_sandbox(
         max_bytes: Some(max_bytes),
         structured_output: true,
     });
-    let body =
-        serde_json::to_vec(&req).map_err(|e| format!("file view: encoding request: {e}"))?;
+    let body = serde_json::to_vec(&req).map_err(|e| format!("file view: encoding request: {e}"))?;
     let worker_cap = max_bytes.saturating_add(64 * 1024);
-    let result = run_child(sandbox, &exe, &["file-worker".to_string()], Some(body), worker_cap).await;
+    let result = run_child(
+        sandbox,
+        &exe,
+        &["file-worker".to_string()],
+        Some(body),
+        worker_cap,
+    )
+    .await;
     if result.is_error {
         return Err(format!("file view `{path}`: {}", result.content.trim()));
     }

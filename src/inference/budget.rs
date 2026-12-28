@@ -175,7 +175,12 @@ impl InferenceBudget {
     /// Settle a completed provider request against `usage`, discounting cached input reads.
     ///
     /// Returns the settled billable token count for this request.
-    pub fn settle(&self, mut reservation: Reservation, model_id: &str, usage: Option<&Usage>) -> u64 {
+    pub fn settle(
+        &self,
+        mut reservation: Reservation,
+        model_id: &str,
+        usage: Option<&Usage>,
+    ) -> u64 {
         reservation.mark_settled();
         if let (Some(cap), Some(u)) = (&self.spend, usage) {
             cap.record(model_id, u);

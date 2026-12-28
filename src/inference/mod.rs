@@ -28,6 +28,6 @@ pub use frame::{
     DEFAULT_MAP_CONCURRENCY, FRAME_CALL_TIMEOUT, FRAME_SYSTEM_PROMPT, MAX_MAP_CONCURRENCY,
 };
 pub use view::{
-    MaterializedView, ViewDigest, ViewResolver, ViewSpec, MAX_TOTAL_VIEW_BYTES, MAX_VIEWS_PER_FRAME,
-    MAX_VIEW_BYTES,
+    MaterializedView, ViewDigest, ViewResolver, ViewSpec, MAX_TOTAL_VIEW_BYTES,
+    MAX_VIEWS_PER_FRAME, MAX_VIEW_BYTES,
 };

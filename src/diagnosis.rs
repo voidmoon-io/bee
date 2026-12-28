@@ -21,7 +21,7 @@ use crate::tools::runtime::{EffectClass, ToolFailure};
 use crate::tools::{Tool, ToolRegistry, ToolResult};
 
 /// Placeholder tool registered under `"diagnose"`. Execution is routed through
-/// [`ToolRegistry::execute_with_sink`] so probes run against the session's live read-only tools
+/// [`ToolRegistry::execute`] so probes run against the session's live read-only tools
 /// without reference cycles.
 pub struct DiagnoseTool;
 
@@ -218,9 +218,11 @@ impl FactRule {
             Self::JsonPointerEq {
                 pointer, equals, ..
             } => {
-                let val = result.data.as_ref().cloned().or_else(|| {
-                    serde_json::from_str::<Value>(&result.content).ok()
-                });
+                let val = result
+                    .data
+                    .as_ref()
+                    .cloned()
+                    .or_else(|| serde_json::from_str::<Value>(&result.content).ok());
                 !result.is_error
                     && val
                         .as_ref()
@@ -535,10 +537,8 @@ pub async fn run_diagnosis(
         if alive_indices.len() <= 1 {
             break;
         }
-        let surviving_refs: Vec<&Hypothesis> = alive_indices
-            .iter()
-            .map(|&i| &spec.hypotheses[i])
-            .collect();
+        let surviving_refs: Vec<&Hypothesis> =
+            alive_indices.iter().map(|&i| &spec.hypotheses[i]).collect();
         let Some((probe_idx, score)) =
             select_next_probe(&spec.probes, &used_probes, &surviving_refs, &known)
         else {

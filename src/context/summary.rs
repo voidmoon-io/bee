@@ -267,7 +267,8 @@ pub async fn summarize_cache_hot(
                 }
                 // Model downgraded forced tool choice (e.g., `rejects_forced_tool_choice`) and
                 // answered in prose/JSON instead.
-                if let Some(outcome) = parse_text_fallback(turn.text, catalog, max_bytes, turn.usage)
+                if let Some(outcome) =
+                    parse_text_fallback(turn.text, catalog, max_bytes, turn.usage)
                 {
                     return Ok(outcome);
                 }

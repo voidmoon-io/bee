@@ -392,11 +392,17 @@ async fn advisory_budget_evicts_low_priority_advice_without_dropping_mandatory()
         .as_ref()
         .expect("diagnostics");
     assert_eq!(
-        diag.selected.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+        diag.selected
+            .iter()
+            .map(|d| d.id.as_str())
+            .collect::<Vec<_>>(),
         vec!["must-keep", "small-advice"]
     );
     assert_eq!(
-        diag.omitted.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+        diag.omitted
+            .iter()
+            .map(|d| d.id.as_str())
+            .collect::<Vec<_>>(),
         vec!["huge-advice"]
     );
 }
@@ -409,8 +415,11 @@ impl ContextContributor for OversizeMandatoryContributor {
     }
 
     fn contribute(&self, _request: &RequestSnapshot) -> Result<Vec<Contribution>, String> {
-        Ok(vec![Contribution::new("huge-mandatory", "A".repeat(40_000))
-            .with_class(ContributionClass::Mandatory)])
+        Ok(vec![Contribution::new(
+            "huge-mandatory",
+            "A".repeat(40_000),
+        )
+        .with_class(ContributionClass::Mandatory)])
     }
 }
 

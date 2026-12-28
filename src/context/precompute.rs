@@ -179,15 +179,11 @@ impl PrecomputeSlot {
             let started = Instant::now();
             let result: Result<(String, Option<Checkpoint>, Option<Usage>), String> = match job.mode
             {
-                PrecomputeMode::Standalone { system, request } => summary::summarize(
-                    model.as_ref(),
-                    system,
-                    request,
-                    job.max_bytes,
-                    job.deadline,
-                )
-                .await
-                .map(|(text, usage)| (text, None, usage)),
+                PrecomputeMode::Standalone { system, request } => {
+                    summary::summarize(model.as_ref(), system, request, job.max_bytes, job.deadline)
+                        .await
+                        .map(|(text, usage)| (text, None, usage))
+                }
                 PrecomputeMode::CacheHot {
                     prefix,
                     tools,

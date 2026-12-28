@@ -57,10 +57,7 @@ impl FileObservationCache {
     }
 
     pub fn clear(&self) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
@@ -652,8 +649,7 @@ impl Tool for EditBatch {
             edits: parsed,
             structured_output: true,
         });
-        let (mut res, meta) =
-            run_structured_file_worker("edit_batch", &batch_req, sandbox).await;
+        let (mut res, meta) = run_structured_file_worker("edit_batch", &batch_req, sandbox).await;
         if !res.is_error {
             let mut files_json = Vec::new();
             if let Some(digests) = meta.batch_sha256 {
@@ -920,8 +916,7 @@ impl Tool for ListDirectory {
             path: args.path,
             structured_output: true,
         });
-        let (mut res, meta) =
-            run_structured_file_worker("list_directory", &req, sandbox).await;
+        let (mut res, meta) = run_structured_file_worker("list_directory", &req, sandbox).await;
         if !res.is_error {
             let entries = meta.entries.unwrap_or_default();
             res.data = Some(json!({

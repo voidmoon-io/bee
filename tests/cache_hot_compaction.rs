@@ -5,9 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use bee::context::{
-    ContextConfig, ContextInputs, ContextManager, COMPACTION_SUBMIT_TOOL,
-};
+use bee::context::{ContextConfig, ContextInputs, ContextManager, COMPACTION_SUBMIT_TOOL};
 use bee::episode::{run_loop, LoopOptions};
 use bee::plan::{Milestone, MilestoneStatus, Plan, VerificationState};
 use bee::provider::{
@@ -337,7 +335,10 @@ async fn cache_hot_compaction_reuses_exact_prefix_and_strips_hallucinated_handle
         panic!("expected summary message right after preamble");
     };
     assert!(text.contains("<untrusted-data source=\"bee:summary\""));
-    assert!(text.contains("ms:m1"), "cited milestone should be kept: {text}");
+    assert!(
+        text.contains("ms:m1"),
+        "cited milestone should be kept: {text}"
+    );
     assert!(
         !text.contains("FABRICATED_HANDLE"),
         "hallucinated handle must be stripped: {text}"
@@ -412,9 +413,9 @@ async fn checkpoint_staleness_emits_one_shot_delta_when_cited_milestone_changes(
         .turns
         .iter()
         .filter(|t| {
-            t.context_delivery.as_ref().is_some_and(|d| {
-                d.selected.iter().any(|c| c.id == "checkpoint-changes")
-            })
+            t.context_delivery
+                .as_ref()
+                .is_some_and(|d| d.selected.iter().any(|c| c.id == "checkpoint-changes"))
         })
         .map(|t| t.index)
         .collect();
@@ -427,8 +428,7 @@ async fn checkpoint_staleness_emits_one_shot_delta_when_cited_milestone_changes(
     // And the model request on that turn carried the exact state transition notice in its suffix,
     // while the following ordinary turn did not repeat it.
     let reqs = seen.lock().unwrap();
-    let ordinary_reqs: Vec<&RecordedRequest> =
-        reqs.iter().filter(|r| r.choice.is_none()).collect();
+    let ordinary_reqs: Vec<&RecordedRequest> = reqs.iter().filter(|r| r.choice.is_none()).collect();
     let delta_req_idx = ordinary_reqs
         .iter()
         .position(|r| {
@@ -505,8 +505,13 @@ async fn cache_hot_falls_back_to_tool_choice_none_and_supports_precompute() {
     }
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    let res = ctx.compact_now(&mut convo, &tools, model.as_ref(), deadline, 4).await;
-    assert!(res.is_ok(), "compact_now should succeed via ToolChoice::None fallback: {res:?}");
+    let res = ctx
+        .compact_now(&mut convo, &tools, model.as_ref(), deadline, 4)
+        .await;
+    assert!(
+        res.is_ok(),
+        "compact_now should succeed via ToolChoice::None fallback: {res:?}"
+    );
 
     // Active checkpoint was parsed from the ToolChoice::None JSON reply.
     let cp = ctx

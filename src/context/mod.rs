@@ -710,7 +710,8 @@ impl ContextManager {
             summary_usage = usage;
             summary_already_billed = billed;
         }
-        let sent_bytes = budget::estimate_bytes(convo, tools).saturating_add(delivery.suffix_bytes());
+        let sent_bytes =
+            budget::estimate_bytes(convo, tools).saturating_add(delivery.suffix_bytes());
         let media_tokens = budget::estimate_media_tokens(convo);
         let estimate_tokens = self.tokens(sent_bytes).saturating_add(media_tokens);
         self.last_media_tokens = media_tokens;
@@ -1539,11 +1540,8 @@ impl ContextManager {
             .filter(|(id, _)| live.contains(id.as_str()))
             .collect();
         self.summary = snapshot.summary;
-        self.staleness.set_checkpoint(
-            self.summary
-                .as_ref()
-                .and_then(|s| s.checkpoint.clone()),
-        );
+        self.staleness
+            .set_checkpoint(self.summary.as_ref().and_then(|s| s.checkpoint.clone()));
         self.head_summary = snapshot.head_summary;
         self.head_marker = snapshot.head_marker;
         self.head_request = snapshot.head_request;

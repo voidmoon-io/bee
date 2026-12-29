@@ -8,10 +8,10 @@ the underlying tools and evidence model.
 
 ## Stage 1 implementation
 
-[`session::durable`](../src/session/durable/mod.rs) is available with and without
+[`session::durable`](../crates/orchestrator/src/session/mod.rs) is available with and without
 the TUI feature. It models operation admission, execution, result delivery,
 recovery, bounded safe retries, deadlines, and cancellation. It has no I/O and
-is driven by the optional stage 4 adapter for `bee run` and `bee repl`.
+is driven by the optional stage 4 adapter for `bee run`, `bee repl` and `bee acp`.
 
 The host opens a validated snapshot with a fresh activation ID and submits events
 to `on_event`. A `Persist` effect contains the candidate snapshot, expected storage
@@ -49,15 +49,14 @@ The current checkpoint format retains operation specifications, current phases,
 attempt counts, publication-pending results, and completed entries. It uses bounded
 full snapshots. Stage 4 adds the submission/conversation journal and bounded stream
 chunks. Stage 5 retains every charged attempt and its settlement or uncertainty.
-Store and checkpoint versions are now **5**, with driver journal version **2**
-and worker journal version **1**. Versions 1–4 are refused without migration or
-resetting data: they predate the publication gate, driver journal, atomic
-budget/wake records, or probe journal and reconciliation records, respectively.
+The store and checkpoint schema versions are **7**. The driver journal version is
+**4**. The store can upgrade versions 5 and 6 when it claims the session. Earlier
+versions are refused. The shared conversation engine uses the existing journal
+fields and requires no additional migration.
 
-Run `bash test/durable-sessions.sh` for deterministic crash schedules, randomized
-event/failure schedules, both feature configurations, existing session and episode
-regressions, and Clippy. These tests simulate persistence and crashes; they do not
-establish OS locking, SQLite crash durability, or real subprocess cleanup.
+Run `cargo test --locked -p bee-orchestrator --all-features` for the engine's
+checkpoint and receipt rules. Run `bash test/durable-driver.sh` for driver recovery,
+session and episode regressions, and Clippy across the supported feature configurations.
 
 ## Stage 2 implementation
 
@@ -178,7 +177,7 @@ names this session. The list keeps the newest 1,024 IDs, independent of the oper
 log, so pruning operations does not make recent receipts uncitable; an evicted ID
 can no longer be cited. Non-durable runs keep schema-1 receipts and their checks.
 
-`bee run` and `bee repl` refuse a `--session-dir` that the active policy, or the
+All three clients refuse a `--session-dir` that the active policy, or the
 ceiling a grant could widen it to, lets a sandboxed tool write. The check uses the
 kernel's own deny list and matcher on the directory, its SQLite files, and the
 evidence directory and receipt names, so a write grant on the directory, an
@@ -234,8 +233,11 @@ regressions plus Clippy. These are host process tests, not kernel-isolation proo
 
 Build with `--features durable-sessions` (or `durable-sessions,repro` for research
 tools). [`session::driver`](../src/session/driver/mod.rs) owns a serialized session
-driver and a dedicated SQLite thread with bounded queues. Both headless execution
-and interactive exchanges call this driver; the legacy path remains available.
+driver and a dedicated SQLite thread with bounded queues. The driver feeds committed
+checkpoints to the same [conversation engine](../crates/orchestrator/src/engine.rs)
+that sequences live headless and interactive turns. On reopen, it checks the saved
+cursor against top-level transcript receipts before authorizing work. Nested script
+receipts stay with their parent until the script completes.
 Persistence requires explicit CLI flags, never a project configuration setting.
 
 For example, from the same working directory and with the same provider configuration:
@@ -256,6 +258,30 @@ settings. Repeating the original request ID and text resumes unfinished work or
 returns its saved report. Changed text under that ID is refused. A REPL (the
 full-screen TUI) with an unfinished submission resumes it before accepting another;
 new interactive inputs receive generated request IDs printed after durable admission.
+
+With `--features durable-sessions,acp`, close the TUI and start the ACP process in
+the same working directory. For the example above, use the following command.
+
+```sh
+bee acp --host --system 'Investigate carefully.' --tools bash \
+  --session-dir /absolute/private/session --session-id investigation
+```
+
+Send `session/load` with `sessionId` set to `investigation`, the original absolute `cwd`
+and an empty `mcpServers` array. The client receives verified history before the load
+response. Loading never executes a pending request. Send `/resume` as the entire text
+of a `session/prompt` to continue pending work. To replay a completed request, start
+ACP with `--resume inspect-1` and then send `/resume` once. If a new prompt parks before
+that replay, `/resume` continues the parked prompt first. The completed replay remains
+available afterward. ACP reports cancellation only when the driver commits it. Replaying
+a cancelled request returns the same stop reason. A bound server refuses
+`session/new` and other session IDs. Ordinary ACP sessions still use conversation records.
+The durable TUI keeps prompts out of the shared input history file.
+
+On Linux, run `cargo test --locked -p bee --features durable-sessions,acp --test durable cross_client`
+to exercise real CLI, pseudo-terminal and ACP processes with a scripted provider. This
+covers history, tool effects, budgets, interrupted admissions, cancellation, missing
+evidence and refusal to retry an unknown tool outcome in host mode.
 
 The driver persists admission, conversation, active submission, operation IDs,
 completed reports, original limits/deadlines, charged provider calls, known usage,
@@ -360,7 +386,7 @@ still requires an enforced VM run; host cleanup is not kernel-isolation proof.
 
 ## Stage 5 implementation
 
-[`driver::budget`](../src/session/driver/budget.rs) records a reservation for each
+[`session::budget`](../crates/orchestrator/src/session/budget.rs) records a reservation for each
 provider or tool attempt. `on_event_with_checkpoint` couples the journal to the
 core lifecycle transition in one SQLite commit: dispatch intent and its charge
 persist together, as do the result and its settlement. Neither dispatch nor delivery
@@ -389,7 +415,7 @@ mean the total is incomplete. The shared `Report` and `Session::budget` API expo
 the same accounting. Error reports retain the last acknowledged accounting; a
 storage failure cannot justify claiming that an unacknowledged settlement persisted.
 
-[`driver::wake`](../src/session/driver/wake.rs) persists the original absolute retry
+[The retry scheduler](../crates/orchestrator/src/schedule/retry.rs) persists the original absolute retry
 deadline, operation/attempt identity, and a monotonically allocated wake generation.
 A transient failure records its unresolved charge and retry wake in the same commit.
 Reopen waits only the remaining delay. An already elapsed wake becomes eligible

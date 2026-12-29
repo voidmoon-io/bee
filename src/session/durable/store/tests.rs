@@ -201,7 +201,7 @@ fn pruning_retires_admissions_atomically_and_refuses_them_forever() {
     );
     // Retiring an unknown admission rolls back the snapshot too.
     assert!(matches!(
-        store.commit_retiring(&prune, &["missing".into()]),
+        store.commit_appending(&prune, &["missing".into()], &[]),
         Err(StoreError::Conflict)
     ));
     assert_eq!(store.load().unwrap(), before);
@@ -209,7 +209,9 @@ fn pruning_retires_admissions_atomically_and_refuses_them_forever() {
         store.submissions(0, 100).unwrap(),
         vec![old.clone(), kept.clone()]
     );
-    let id = store.commit_retiring(&prune, &["old".into()]).unwrap();
+    let id = store
+        .commit_appending(&prune, &["old".into()], &[])
+        .unwrap();
     on_event(&mut state, Event::Committed(id)).unwrap();
     assert!(store.load().unwrap().operation(OperationId(1)).is_none());
     assert_eq!(store.submissions(0, 100).unwrap(), vec![kept.clone()]);
@@ -236,6 +238,16 @@ fn invalid_and_conflicting_commits_do_not_advance_storage() {
     let dir = private_dir();
     let mut store = Store::open(dir.path(), session()).unwrap();
     let (mut state, _) = activate(&mut store);
+    let conflicting = proposed(
+        &mut state.clone(),
+        Event::Submit {
+            id: OperationId(1),
+            spec: OperationSpec {
+                input: json!("different"),
+                ..spec()
+            },
+        },
+    );
     let commit = proposed(
         &mut state,
         Event::Submit {
@@ -252,14 +264,6 @@ fn invalid_and_conflicting_commits_do_not_advance_storage() {
     ));
     assert_eq!(store.load().unwrap(), before);
     store.commit(&commit).unwrap();
-    let mut conflicting = commit.clone();
-    conflicting
-        .snapshot
-        .operations
-        .get_mut(&OperationId(1))
-        .unwrap()
-        .spec
-        .input = json!("different");
     assert!(matches!(
         store.commit(&conflicting),
         Err(StoreError::Conflict)
@@ -838,6 +842,12 @@ fn a_version_5_store_gains_the_conversation_table_on_open() {
     let db = Connection::open(dir.path().join("session.sqlite3")).unwrap();
     db.execute_batch("DROP TABLE conversation; DROP TABLE checkpoints; PRAGMA user_version=5;")
         .unwrap();
+    timeline(&dir.path().join("session.sqlite3"), &session()).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        5
+    );
     drop(db);
     let mut store = Store::open(dir.path(), session()).unwrap();
     assert!(store.conversation().unwrap().is_empty());

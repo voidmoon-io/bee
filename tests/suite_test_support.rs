@@ -11,7 +11,6 @@ mod scripted;
 mod call_characterization;
 mod call_lifecycle;
 mod context_compaction;
-mod episode_progress_strings;
 mod finish_tool;
 mod hooks_leases;
 mod operator;

@@ -41,9 +41,5 @@ Thumbs.db
 __pycache__/
 .pytest_cache/
 
-# Local ML training virtualenv & scrubbed local corpora / embedding caches
-ml/refusal-classifier/.venv/
-ml/refusal-classifier/data/
-
 # Offline Blood verification store caches (test/models/)
 .blood/

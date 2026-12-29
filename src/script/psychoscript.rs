@@ -5,16 +5,19 @@ use std::time::Duration;
 
 /// Execute one step (`Start` or `Resume`) inside a disposable sandboxed `bee psychoscript-worker`.
 pub async fn execute(request: Request, sandbox: &crate::Sandbox) -> Result<Response, String> {
-    super::execute_json_worker(
-        sandbox,
+    bee_orchestrator::execution::script(
         &request,
-        &super::JsonWorkerSpec {
-            subcommand: "psychoscript-worker",
-            label: "TypeScript",
-            max_frame: MAX_FRAME,
-            timeout: Duration::from_secs(3),
-            request_too_large: "TypeScript request exceeds byte limit",
-        },
+        super::execute_json_worker(
+            sandbox,
+            &request,
+            &super::JsonWorkerSpec {
+                subcommand: "psychoscript-worker",
+                label: "TypeScript",
+                max_frame: MAX_FRAME,
+                timeout: Duration::from_secs(3),
+                request_too_large: "TypeScript request exceeds byte limit",
+            },
+        ),
     )
     .await
 }

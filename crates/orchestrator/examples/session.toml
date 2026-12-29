@@ -1,0 +1,17 @@
+[[on]]
+name="observe"
+origin="internal"
+source="fixture"
+topic="assistant::message"
+signals=["tool::response"]
+[on.workflow]
+tools=["bash"]
+max_calls=2
+max_evaluations=3
+source='''
+const call = inputs.envelope.payload.tool_calls[0];
+if (!call) return false;
+const reply = await tools.wait_for_event({topic:"tool::response", call_id:call.id});
+if (!reply.payload.is_error) await tools.bash({command:"printf observer >> count"});
+return reply.payload.name;
+'''

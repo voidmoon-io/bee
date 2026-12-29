@@ -2,7 +2,7 @@
 //!
 //! A **skill** is a `SKILL.md` file — YAML frontmatter (name, description, invocation flags, an
 //! optional capability `requires` block) followed by a markdown body of instructions. The registry
-//! discovers them under one or more roots (operator `~/.claude/skills` first, then repository-local
+//! discovers them under one or more roots (operator Bee and Claude skills first, then repository-local
 //! `.claude/skills`), parses the frontmatter, and holds each skill's metadata plus the path to its
 //! body.
 //!
@@ -632,11 +632,9 @@ pub struct SkillRegistry {
 }
 
 impl SkillRegistry {
-    /// Operator-owned user skills directory (`~/.claude/skills`), when `$HOME` is set.
+    /// Operator skills shared with other clients.
     pub fn user_root() -> Option<PathBuf> {
-        std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(|home| PathBuf::from(home).join(".claude").join("skills"))
+        bee_userspace::os::paths::shared_skills()
     }
 
     /// Repository-local project skills directory (`<project_root>/.claude/skills`).
@@ -644,11 +642,12 @@ impl SkillRegistry {
         project_root.join(".claude").join("skills")
     }
 
-    /// The conventional roots in precedence order: operator `~/.claude/skills` first (wins), then
-    /// repository-local `<project_root>/.claude/skills`. A missing `$HOME` simply drops the user
-    /// root.
+    /// Bee user configuration takes precedence over shared user skills and project skills.
     pub fn default_roots(project_root: &Path) -> Vec<PathBuf> {
         let mut roots = Vec::new();
+        if let Some(config) = bee_userspace::os::paths::Root::Config.current() {
+            roots.push(config.join("skills"));
+        }
         if let Some(user) = Self::user_root() {
             roots.push(user);
         }
@@ -1833,7 +1832,10 @@ mod tests {
             &repo.path().join(".claude").join("skills")
         );
         if let Some(user) = SkillRegistry::user_root() {
-            assert_eq!(roots.first().unwrap(), &user);
+            assert_eq!(roots[roots.len() - 2], user);
+        }
+        if let Some(config) = bee_userspace::os::paths::Root::Config.current() {
+            assert_eq!(roots[0], config.join("skills"));
         }
     }
 
@@ -2074,27 +2076,6 @@ mod tests {
         let reg = SkillRegistry::discover(&[missing]);
         assert!(reg.is_empty());
         assert!(reg.warnings().is_empty());
-    }
-
-    /// The four skills shipped in this repo's `.claude/skills` are a live fixture: discovery must
-    /// pick them up and classify them correctly (all model-invocable, none user-invocable, none
-    /// requiring capabilities).
-    #[test]
-    fn discovers_repo_skills_fixture() {
-        // CARGO_MANIFEST_DIR *is* the workspace root: the application package is the root package.
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let root = workspace.join(".claude").join("skills");
-        if !root.is_dir() {
-            return; // fixture not present (e.g. packaged crate) — skip rather than fail.
-        }
-        let reg = SkillRegistry::discover(&[root]);
-        for name in ["ratatui-tui", "tui-design"] {
-            let s = reg
-                .get(name)
-                .unwrap_or_else(|| panic!("expected repo skill '{name}'"));
-            assert!(s.model_invocable, "{name} should be model-invocable");
-            assert!(!s.description.is_empty());
-        }
     }
 
     #[test]

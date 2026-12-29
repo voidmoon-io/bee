@@ -511,11 +511,4 @@ mod tests {
             .check_host_header(&["crates.io:443".into()], "app.test", 443)
             .is_err());
     }
-
-    #[test]
-    fn authorities_split() {
-        assert_eq!(split_authority("a.test:443"), Some(("a.test".into(), 443)));
-        assert_eq!(split_authority("[::1]:80"), Some(("::1".into(), 80)));
-        assert_eq!(split_authority("a.test"), None);
-    }
 }

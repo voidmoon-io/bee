@@ -119,8 +119,6 @@ fn provider_cfg(
             .then(|| "http://localhost:11434/v1".to_string()),
         model: model.to_string(),
         api_key_env: provider.default_api_key_env().unwrap_or("").to_string(),
-        auth_mode: None,
-        cvp_tier: None,
         max_tokens: Some(4096),
         temperature,
         thinking,

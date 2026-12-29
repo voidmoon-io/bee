@@ -5,7 +5,7 @@
 //! text, and the same `[lines a-b of N; continue with offset=…]` note. `gh_list` is
 //! `list_directory` for a repository's issues, PRs, commits, …; `gh_search` is `search`.
 //!
-//! Every result carries structured `data` for codemode (TypeScript and Python) next to the text, and
+//! Every result carries structured `data` for codemode (TypeScript) next to the text, and
 //! [`Provenance::Remote`], so issue bodies, comments, and commit messages — attacker-written on a
 //! research target — are framed as untrusted data.
 //!

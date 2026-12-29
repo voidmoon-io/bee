@@ -82,8 +82,8 @@ python3 -m unittest discover -s test/evals -p 'test_*.py'
 python3 test/evals/run.py --bee target/debug/bee --mock --output /tmp/bee-eval-new
 ```
 
-Mock providers contain the expected answers deliberately: they test orchestration,
-fixture behavior, scoring, and feedback capture, NOT model effectiveness.
+The mock providers contain the expected answers so they can test orchestration,
+fixture behavior, and scoring.
 
 ## Versioned playbooks and paired reports
 
@@ -236,12 +236,9 @@ quality or playbook improvement.
 `manifest.json` fingerprints the binary, evaluator and provider configuration.
 Each run retains scenario, transcript, console log, fixture request log, and score.
 `results.json` records per-arm pass/fail, evidence coverage, unsupported confirmations,
-tool calls, tool-output bytes, elapsed time and process exit. `feedback.jsonl`
-contains accepted feedback with stable delivery IDs for the retained transcript.
-Delivery to Linear is not implemented; these are triage inputs, not verified bugs.
+tool calls, tool-output bytes, elapsed time and process exit.
 
-Pass requires both the right assessment and observed fixture probes. Feedback is
-reported separately and cannot turn a failed investigation into a pass. Provider
+Passing requires both the right assessment and observed fixture probes. Provider
 failures are infrastructure errors, not evidence that one arm is worse. Review
 paired raw results before drawing conclusions; ties are valid.
 

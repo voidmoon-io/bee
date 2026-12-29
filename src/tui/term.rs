@@ -236,4 +236,32 @@ mod tests {
         assert!(message_from_event(ev(MouseEventKind::Down(MouseButton::Right), 1, 2)).is_none());
         assert!(message_from_event(ev(MouseEventKind::Down(MouseButton::Middle), 1, 2)).is_none());
     }
+
+    #[test]
+    fn restore_guard_runs_on_drop_and_unwind_unless_disarmed() {
+        use std::cell::Cell;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        use std::rc::Rc;
+
+        let n = Rc::new(Cell::new(0));
+        let mk = || {
+            let c = n.clone();
+            RestoreGuard::with(move || c.set(c.get() + 1))
+        };
+
+        drop(mk());
+        assert_eq!(n.get(), 1);
+
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            let _g = mk();
+            panic!("boom");
+        }))
+        .is_err());
+        assert_eq!(n.get(), 2);
+
+        let mut g = mk();
+        g.disarm();
+        drop(g);
+        assert_eq!(n.get(), 2);
+    }
 }

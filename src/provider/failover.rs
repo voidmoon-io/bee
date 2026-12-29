@@ -5,9 +5,6 @@
 //! - reactive refusal / content-filter failover (both HTTP 4xx/451 rejections AND mid-stream
 //!   `stop_reason: "refusal"` / `content_filter` stops) with category-specific routing
 //!   (`category_aliases["cyber"]` -> `refusal_aliases` -> `failover.aliases`);
-//! - opt-in pre-flight calibrated refusal-risk scoring (`advisory` or `route`, strictly fail-open
-//!   on timeout or missing model bundle);
-//! - scrubbed local SQLite turn-outcome telemetry (`TelemetryRecorder`);
 //! - cross-provider reasoning signature stripping (`ReasoningBlock.provider` + `ToolCall.signature`);
 //! - strict context-window checks (never silently sends an over-budget request to a smaller fallback);
 //! - per-route `SpendCap` and `metrics` attribution.
@@ -19,18 +16,15 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 
-use crate::config::{FailoverConfig, PreflightMode, ProviderAuthMode, RefusalRoutingConfig};
+use crate::config::{FailoverConfig, RefusalRoutingConfig};
 use crate::context::budget;
 use crate::metrics::Recorder;
 use crate::provider::limits;
 use crate::provider::{
     extract_stop_details_from_error, Conversation, EventStream, Message, Model, ModelError,
-    ReasoningBlock, StopDetails, StopReason, StreamEvent, ToolSchema, Turn, Usage,
+    ReasoningBlock, StreamEvent, ToolSchema, Turn, Usage,
 };
 use crate::spend::SpendCap;
-use crate::telemetry::{
-    extract_turn_features, RefusalScorer, RiskEstimate, TelemetryRecorder, TurnFeatures,
-};
 
 /// Maximum buffered prose bytes while peeking a stream for an immediate mid-stream refusal stop
 /// (only used when at least one refusal fallback route is configured). Once a `ToolCall` arrives
@@ -46,10 +40,6 @@ pub struct FailoverRoute {
     pub context_window: Option<u32>,
     /// Optional explicit `[provider] max_tokens`; falls back to `budget::DEFAULT_MAX_TOKENS`.
     pub max_tokens: Option<u32>,
-    /// Auth channel for local refusal telemetry & classifier features.
-    pub auth_mode: ProviderAuthMode,
-    /// Optional operator-declared CVP tier (e.g. `"none"`, `"c"`).
-    pub cvp_tier: Option<String>,
 }
 
 impl FailoverRoute {
@@ -59,20 +49,12 @@ impl FailoverRoute {
             model,
             context_window: None,
             max_tokens: None,
-            auth_mode: ProviderAuthMode::Unknown,
-            cvp_tier: None,
         }
     }
 
     pub fn with_window(mut self, context_window: Option<u32>, max_tokens: Option<u32>) -> Self {
         self.context_window = context_window;
         self.max_tokens = max_tokens;
-        self
-    }
-
-    pub fn with_auth(mut self, auth_mode: ProviderAuthMode, cvp_tier: Option<String>) -> Self {
-        self.auth_mode = auth_mode;
-        self.cvp_tier = cvp_tier;
         self
     }
 
@@ -156,15 +138,6 @@ pub fn sanitize_conversation_for_provider(
     out
 }
 
-fn stop_reason_name(stop: &StopReason) -> String {
-    match stop {
-        StopReason::EndTurn => "end_turn".to_string(),
-        StopReason::ToolUse => "tool_use".to_string(),
-        StopReason::MaxTokens => "max_tokens".to_string(),
-        StopReason::Other(s) => s.clone(),
-    }
-}
-
 /// Ordered multi-provider failover and refusal-aware router [`Model`] implementation.
 pub struct FailoverModel {
     primary: FailoverRoute,
@@ -173,13 +146,9 @@ pub struct FailoverModel {
     config: FailoverConfig,
     routing: RefusalRoutingConfig,
     episode_retries: AtomicU32,
-    prior_refusals: AtomicU32,
     spend: Option<SpendCap>,
     metrics: Option<Recorder>,
-    telemetry: Option<TelemetryRecorder>,
-    scorer: Option<Arc<dyn RefusalScorer>>,
     last_route: Mutex<String>,
-    last_advisory: Mutex<Option<String>>,
 }
 
 impl FailoverModel {
@@ -200,13 +169,9 @@ impl FailoverModel {
             config,
             routing: RefusalRoutingConfig::default(),
             episode_retries: AtomicU32::new(0),
-            prior_refusals: AtomicU32::new(0),
             spend: None,
             metrics: None,
-            telemetry: None,
-            scorer: None,
             last_route: Mutex::new(primary_alias),
-            last_advisory: Mutex::new(None),
         }
     }
 
@@ -232,16 +197,6 @@ impl FailoverModel {
         self
     }
 
-    pub fn with_telemetry(mut self, telemetry: Option<TelemetryRecorder>) -> Self {
-        self.telemetry = telemetry;
-        self
-    }
-
-    pub fn with_scorer(mut self, scorer: Option<Arc<dyn RefusalScorer>>) -> Self {
-        self.scorer = scorer;
-        self
-    }
-
     /// Alias of the route that served the most recent successful turn.
     pub fn last_route_alias(&self) -> String {
         self.last_route
@@ -250,30 +205,10 @@ impl FailoverModel {
             .clone()
     }
 
-    /// Latest human-readable routing/risk advisory notice (clears on read).
-    pub fn take_last_advisory(&self) -> Option<String> {
-        self.last_advisory
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-    }
-
-    /// Total refusals observed across this session so far.
-    pub fn prior_refusals(&self) -> u32 {
-        self.prior_refusals.load(Ordering::SeqCst)
-    }
-
     fn estimate_request_tokens(convo: &Conversation, tools: &[ToolSchema]) -> u32 {
         let text_bytes = budget::estimate_bytes(convo, tools);
         let media_tokens = budget::estimate_media_tokens(convo);
         budget::tokens(text_bytes, budget::INITIAL_RATIO).saturating_add(media_tokens)
-    }
-
-    fn max_text_chars(&self) -> usize {
-        self.telemetry
-            .as_ref()
-            .map(TelemetryRecorder::max_text_chars)
-            .unwrap_or(4000)
     }
 
     fn has_any_refusal_fallback(&self) -> bool {
@@ -322,117 +257,15 @@ impl FailoverModel {
         out
     }
 
-    fn preflight_candidates(&self) -> Vec<FailoverRoute> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        let mut push_alias = |alias: &str| {
-            if alias != self.primary.alias && seen.insert(alias.to_string()) {
-                if let Some(route) = self.named_routes.get(alias) {
-                    out.push(route.clone());
-                }
-            }
-        };
-
-        if !self.routing.preflight_aliases.is_empty() {
-            for a in &self.routing.preflight_aliases {
-                push_alias(a);
-            }
-        } else if let Some(cyber) = self.routing.category_aliases.get("cyber") {
-            for a in cyber {
-                push_alias(a);
-            }
-        } else if !self.routing.refusal_aliases.is_empty() {
-            for a in &self.routing.refusal_aliases {
-                push_alias(a);
-            }
-        } else {
-            for fb in &self.fallbacks {
-                push_alias(&fb.alias);
-            }
-        }
-        out
-    }
-
-    async fn score_preflight(&self, features: &TurnFeatures) -> Option<RiskEstimate> {
-        if self.routing.preflight_mode == PreflightMode::Off {
-            return None;
-        }
-        let scorer = self.scorer.as_ref()?.clone();
-        let feats_owned = features.clone();
-        let timeout = Duration::from_millis(self.routing.scorer_timeout_ms);
-        let handle = tokio::task::spawn_blocking(move || scorer.score(&feats_owned));
-        match tokio::time::timeout(timeout, handle).await {
-            Ok(Ok(Ok(est))) => Some(est),
-            _ => None, // Strictly fail-open on timeout, panic, or scorer error.
-        }
-    }
-
-    /// Build the initial ordered route queue for a turn (primary first, or pre-routed fallback
-    /// ahead of primary when pre-flight scoring triggers `PreflightMode::Route`).
-    async fn plan_initial_routes(
-        &self,
-        convo: &Conversation,
-        tools: &[ToolSchema],
-        est_tokens: u32,
-    ) -> (
-        Vec<(FailoverRoute, bool, &'static str)>,
-        TurnFeatures,
-        Option<RiskEstimate>,
-    ) {
-        let primary_features = extract_turn_features(
-            convo,
-            tools,
-            self.primary.model.id(),
-            self.primary.auth_mode,
-            self.primary.cvp_tier.as_deref(),
-            self.prior_refusals(),
-            self.max_text_chars(),
-        );
-        let risk = self.score_preflight(&primary_features).await;
-        let mut queue: Vec<(FailoverRoute, bool, &'static str)> = Vec::new();
-        let mut added = HashSet::new();
-
-        if let Some(ref est) = risk {
-            let above_threshold = est.prob >= self.routing.preflight_threshold;
-            let sufficient_support = est.support >= self.routing.preflight_min_support;
-            if self.routing.preflight_mode == PreflightMode::Route
-                && above_threshold
-                && sufficient_support
-            {
-                let mut rerouted_to: Option<String> = None;
-                for route in self.preflight_candidates() {
-                    if let Some(cap) = route.input_capacity() {
-                        if est_tokens > cap {
-                            continue;
-                        }
-                    }
-                    if rerouted_to.is_none() {
-                        rerouted_to = Some(route.alias.clone());
-                    }
-                    if added.insert(route.alias.clone()) {
-                        queue.push((route, true, "preflight_route"));
-                    }
-                }
-                if let Some(target) = rerouted_to {
-                    *self.last_advisory.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(format!("{} -> pre-routing to {target}", est.format_badge()));
-                }
-            } else if above_threshold {
-                *self.last_advisory.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(est.format_badge());
-            }
-        }
-
-        if added.insert(self.primary.alias.clone()) {
-            queue.push((self.primary.clone(), false, "primary"));
-        }
+    fn initial_routes(&self) -> Vec<(FailoverRoute, bool)> {
+        let mut queue = vec![(self.primary.clone(), false)];
+        let mut added = HashSet::from([self.primary.alias.as_str()]);
         for fb in &self.fallbacks {
-            if added.insert(fb.alias.clone()) {
-                queue.push((fb.clone(), true, "transient_failover"));
+            if added.insert(fb.alias.as_str()) {
+                queue.push((fb.clone(), true));
             }
         }
-
-        (queue, primary_features, risk)
+        queue
     }
 
     fn record_attempt(
@@ -461,45 +294,6 @@ impl FailoverModel {
                 );
             }
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn record_telemetry(
-        &self,
-        route: &FailoverRoute,
-        is_fallback: bool,
-        base_features: &TurnFeatures,
-        usage: Option<&Usage>,
-        latency_ms: u64,
-        stop_reason: &str,
-        stop_details: Option<&StopDetails>,
-        outcome: &str,
-        risk: Option<&RiskEstimate>,
-        routing_action: &str,
-    ) {
-        let Some(tel) = &self.telemetry else {
-            return;
-        };
-        let mut feats = base_features.clone();
-        if route.model.id() != base_features.model_id {
-            feats.provider = route.provider_family().to_ascii_lowercase();
-            feats.model_id = route.model.id().to_string();
-            feats.model_family = crate::telemetry::features::model_family_of(route.model.id());
-            feats.auth_mode = route.auth_mode.as_str().to_string();
-            feats.cvp_tier = route.cvp_tier.clone().unwrap_or_else(|| "none".to_string());
-        }
-        tel.record_turn(
-            &route.alias,
-            is_fallback,
-            &feats,
-            usage,
-            latency_ms,
-            stop_reason,
-            stop_details,
-            outcome,
-            risk,
-            routing_action,
-        );
     }
 
     fn consume_episode_retry(&self) -> bool {
@@ -560,10 +354,6 @@ impl Model for FailoverModel {
         self.primary.model.id()
     }
 
-    fn take_advisory(&self) -> Option<String> {
-        self.take_last_advisory()
-    }
-
     async fn complete(
         &self,
         convo: &Conversation,
@@ -579,8 +369,7 @@ impl Model for FailoverModel {
         choice: Option<&super::ToolChoice>,
     ) -> Result<Turn, ModelError> {
         let est_tokens = Self::estimate_request_tokens(convo, tools);
-        let (mut queue, base_features, risk) =
-            self.plan_initial_routes(convo, tools, est_tokens).await;
+        let mut queue = self.initial_routes();
         let mut tried: HashSet<String> = HashSet::new();
         let mut last_error: Option<ModelError> = None;
         let mut skipped_for_window: Vec<String> = Vec::new();
@@ -588,7 +377,7 @@ impl Model for FailoverModel {
 
         let mut cursor = 0usize;
         while cursor < queue.len() {
-            let (route, is_fallback, routing_action) = queue[cursor].clone();
+            let (route, is_fallback) = queue[cursor].clone();
             cursor += 1;
 
             if !tried.insert(route.alias.clone()) {
@@ -614,7 +403,6 @@ impl Model for FailoverModel {
                     Ok(turn) => {
                         let latency_ms = started.elapsed().as_millis() as u64;
                         if turn.is_refusal() && turn.tool_calls.is_empty() {
-                            self.prior_refusals.fetch_add(1, Ordering::SeqCst);
                             let category = turn.refusal_category();
                             let candidates = self.refusal_candidates(category.as_deref(), &tried);
                             let can_failover = !candidates.is_empty();
@@ -626,27 +414,11 @@ impl Model for FailoverModel {
                                 "error",
                                 is_fallback,
                             );
-                            self.record_telemetry(
-                                &route,
-                                is_fallback,
-                                &base_features,
-                                turn.usage.as_ref(),
-                                latency_ms,
-                                &stop_reason_name(&turn.stop),
-                                turn.stop_details.as_ref(),
-                                "refusal",
-                                risk.as_ref(),
-                                if can_failover {
-                                    "reactive_failover"
-                                } else {
-                                    "refused_terminal"
-                                },
-                            );
                             if can_failover && self.consume_episode_retry() {
                                 // Splice category/refusal routes immediately ahead of remaining queue.
                                 let tail = queue.split_off(cursor);
                                 for cand in candidates {
-                                    queue.push((cand, true, "reactive_failover"));
+                                    queue.push((cand, true));
                                 }
                                 queue.extend(tail);
                                 break;
@@ -664,23 +436,10 @@ impl Model for FailoverModel {
                             "ok",
                             is_fallback,
                         );
-                        self.record_telemetry(
-                            &route,
-                            is_fallback,
-                            &base_features,
-                            turn.usage.as_ref(),
-                            latency_ms,
-                            &stop_reason_name(&turn.stop),
-                            turn.stop_details.as_ref(),
-                            "ok",
-                            risk.as_ref(),
-                            routing_action,
-                        );
                         return Ok(turn);
                     }
                     Err(ModelError::ContentFilter(msg)) => {
                         let latency_ms = started.elapsed().as_millis() as u64;
-                        self.prior_refusals.fetch_add(1, Ordering::SeqCst);
                         let details = extract_stop_details_from_error(&msg, None);
                         let category = details.normalized_category();
                         let candidates = self.refusal_candidates(category.as_deref(), &tried);
@@ -693,22 +452,6 @@ impl Model for FailoverModel {
                             "error",
                             is_fallback,
                         );
-                        self.record_telemetry(
-                            &route,
-                            is_fallback,
-                            &base_features,
-                            None,
-                            latency_ms,
-                            "content_filter",
-                            Some(&details),
-                            "content_filter_http",
-                            risk.as_ref(),
-                            if can_failover {
-                                "reactive_failover"
-                            } else {
-                                "refused_terminal"
-                            },
-                        );
                         let err = ModelError::ContentFilter(msg);
                         if !can_failover || !self.consume_episode_retry() {
                             return Err(err);
@@ -716,7 +459,7 @@ impl Model for FailoverModel {
                         last_error = Some(err);
                         let tail = queue.split_off(cursor);
                         for cand in candidates {
-                            queue.push((cand, true, "reactive_failover"));
+                            queue.push((cand, true));
                         }
                         queue.extend(tail);
                         break;
@@ -733,21 +476,6 @@ impl Model for FailoverModel {
                             "failover_transient",
                             "error",
                             is_fallback,
-                        );
-                        self.record_telemetry(
-                            &route,
-                            is_fallback,
-                            &base_features,
-                            None,
-                            latency_ms,
-                            "transient",
-                            Some(&StopDetails {
-                                http_status: Some(status),
-                                ..Default::default()
-                            }),
-                            "transient",
-                            risk.as_ref(),
-                            routing_action,
                         );
                         let transient_err = ModelError::Transient {
                             status,
@@ -772,19 +500,6 @@ impl Model for FailoverModel {
                         tokio::time::sleep(Self::quick_delay(attempt, retry_after)).await;
                     }
                     Err(err) => {
-                        let latency_ms = started.elapsed().as_millis() as u64;
-                        self.record_telemetry(
-                            &route,
-                            is_fallback,
-                            &base_features,
-                            None,
-                            latency_ms,
-                            "error",
-                            None,
-                            "error",
-                            risk.as_ref(),
-                            routing_action,
-                        );
                         return Err(err);
                     }
                 }
@@ -822,8 +537,7 @@ impl Model for FailoverModel {
         choice: Option<&super::ToolChoice>,
     ) -> Result<EventStream, ModelError> {
         let est_tokens = Self::estimate_request_tokens(convo, tools);
-        let (mut queue, base_features, risk) =
-            self.plan_initial_routes(convo, tools, est_tokens).await;
+        let mut queue = self.initial_routes();
         let mut tried: HashSet<String> = HashSet::new();
         let mut last_error: Option<ModelError> = None;
         let mut skipped_for_window: Vec<String> = Vec::new();
@@ -832,7 +546,7 @@ impl Model for FailoverModel {
 
         let mut cursor = 0usize;
         while cursor < queue.len() {
-            let (route, is_fallback, routing_action) = queue[cursor].clone();
+            let (route, is_fallback) = queue[cursor].clone();
             cursor += 1;
 
             if !tried.insert(route.alias.clone()) {
@@ -899,7 +613,6 @@ impl Model for FailoverModel {
 
                         if let Some(turn) = refused_turn {
                             let latency_ms = started.elapsed().as_millis() as u64;
-                            self.prior_refusals.fetch_add(1, Ordering::SeqCst);
                             let category = turn.refusal_category();
                             let candidates = self.refusal_candidates(category.as_deref(), &tried);
                             let can_failover = !candidates.is_empty();
@@ -911,26 +624,10 @@ impl Model for FailoverModel {
                                 "error",
                                 is_fallback,
                             );
-                            self.record_telemetry(
-                                &route,
-                                is_fallback,
-                                &base_features,
-                                turn.usage.as_ref(),
-                                latency_ms,
-                                &stop_reason_name(&turn.stop),
-                                turn.stop_details.as_ref(),
-                                "refusal",
-                                risk.as_ref(),
-                                if can_failover {
-                                    "reactive_failover"
-                                } else {
-                                    "refused_terminal"
-                                },
-                            );
                             if can_failover && self.consume_episode_retry() {
                                 let tail = queue.split_off(cursor);
                                 for cand in candidates {
-                                    queue.push((cand, true, "reactive_failover"));
+                                    queue.push((cand, true));
                                 }
                                 queue.extend(tail);
                                 break;
@@ -944,7 +641,6 @@ impl Model for FailoverModel {
 
                         if let Some(ModelError::ContentFilter(msg)) = stream_err {
                             let latency_ms = started.elapsed().as_millis() as u64;
-                            self.prior_refusals.fetch_add(1, Ordering::SeqCst);
                             let details = extract_stop_details_from_error(&msg, None);
                             let category = details.normalized_category();
                             let candidates = self.refusal_candidates(category.as_deref(), &tried);
@@ -957,22 +653,6 @@ impl Model for FailoverModel {
                                 "error",
                                 is_fallback,
                             );
-                            self.record_telemetry(
-                                &route,
-                                is_fallback,
-                                &base_features,
-                                None,
-                                latency_ms,
-                                "content_filter",
-                                Some(&details),
-                                "content_filter_http",
-                                risk.as_ref(),
-                                if can_failover {
-                                    "reactive_failover"
-                                } else {
-                                    "refused_terminal"
-                                },
-                            );
                             let err = ModelError::ContentFilter(msg);
                             if !can_failover || !self.consume_episode_retry() {
                                 return Err(err);
@@ -980,7 +660,7 @@ impl Model for FailoverModel {
                             last_error = Some(err);
                             let tail = queue.split_off(cursor);
                             for cand in candidates {
-                                queue.push((cand, true, "reactive_failover"));
+                                queue.push((cand, true));
                             }
                             queue.extend(tail);
                             break;
@@ -991,14 +671,10 @@ impl Model for FailoverModel {
                         *self.last_route.lock().unwrap_or_else(|e| e.into_inner()) =
                             route.alias.clone();
 
-                        // Wrap committed stream so `Done(turn)` records local SQLite telemetry
-                        // and fallback spend/metrics cleanly.
-                        let tel = self.telemetry.clone();
+                        // Record fallback spend and metrics when the committed stream completes.
                         let spend = self.spend.clone();
                         let metrics = self.metrics.clone();
                         let route_cloned = route.clone();
-                        let feats_cloned = base_features.clone();
-                        let risk_cloned = risk.clone();
                         let wrapped: EventStream = Box::pin(async_stream::stream! {
                             let mut saw_done = false;
                             for item in buffered {
@@ -1019,28 +695,6 @@ impl Model for FailoverModel {
                                                 "ok",
                                             );
                                         }
-                                    }
-                                    if let Some(ref t) = tel {
-                                        let mut f = feats_cloned.clone();
-                                        if route_cloned.model.id() != feats_cloned.model_id {
-                                            f.provider = route_cloned.provider_family().to_ascii_lowercase();
-                                            f.model_id = route_cloned.model.id().to_string();
-                                            f.model_family = crate::telemetry::features::model_family_of(route_cloned.model.id());
-                                            f.auth_mode = route_cloned.auth_mode.as_str().to_string();
-                                            f.cvp_tier = route_cloned.cvp_tier.clone().unwrap_or_else(|| "none".to_string());
-                                        }
-                                        t.record_turn(
-                                            &route_cloned.alias,
-                                            is_fallback,
-                                            &f,
-                                            turn.usage.as_ref(),
-                                            latency_ms,
-                                            &stop_reason_name(&turn.stop),
-                                            turn.stop_details.as_ref(),
-                                            if turn.is_refusal() { "refusal" } else { "ok" },
-                                            risk_cloned.as_ref(),
-                                            routing_action,
-                                        );
                                     }
                                 }
                                 yield item;
@@ -1066,28 +720,6 @@ impl Model for FailoverModel {
                                             );
                                         }
                                     }
-                                    if let Some(ref t) = tel {
-                                        let mut f = feats_cloned.clone();
-                                        if route_cloned.model.id() != feats_cloned.model_id {
-                                            f.provider = route_cloned.provider_family().to_ascii_lowercase();
-                                            f.model_id = route_cloned.model.id().to_string();
-                                            f.model_family = crate::telemetry::features::model_family_of(route_cloned.model.id());
-                                            f.auth_mode = route_cloned.auth_mode.as_str().to_string();
-                                            f.cvp_tier = route_cloned.cvp_tier.clone().unwrap_or_else(|| "none".to_string());
-                                        }
-                                        t.record_turn(
-                                            &route_cloned.alias,
-                                            is_fallback,
-                                            &f,
-                                            turn.usage.as_ref(),
-                                            latency_ms,
-                                            &stop_reason_name(&turn.stop),
-                                            turn.stop_details.as_ref(),
-                                            if turn.is_refusal() { "refusal" } else { "ok" },
-                                            risk_cloned.as_ref(),
-                                            routing_action,
-                                        );
-                                    }
                                 }
                                 yield item;
                             }
@@ -1096,7 +728,6 @@ impl Model for FailoverModel {
                     }
                     Err(ModelError::ContentFilter(msg)) => {
                         let latency_ms = started.elapsed().as_millis() as u64;
-                        self.prior_refusals.fetch_add(1, Ordering::SeqCst);
                         let details = extract_stop_details_from_error(&msg, None);
                         let category = details.normalized_category();
                         let candidates = self.refusal_candidates(category.as_deref(), &tried);
@@ -1109,22 +740,6 @@ impl Model for FailoverModel {
                             "error",
                             is_fallback,
                         );
-                        self.record_telemetry(
-                            &route,
-                            is_fallback,
-                            &base_features,
-                            None,
-                            latency_ms,
-                            "content_filter",
-                            Some(&details),
-                            "content_filter_http",
-                            risk.as_ref(),
-                            if can_failover {
-                                "reactive_failover"
-                            } else {
-                                "refused_terminal"
-                            },
-                        );
                         let err = ModelError::ContentFilter(msg);
                         if !can_failover || !self.consume_episode_retry() {
                             return Err(err);
@@ -1132,7 +747,7 @@ impl Model for FailoverModel {
                         last_error = Some(err);
                         let tail = queue.split_off(cursor);
                         for cand in candidates {
-                            queue.push((cand, true, "reactive_failover"));
+                            queue.push((cand, true));
                         }
                         queue.extend(tail);
                         break;
@@ -1149,21 +764,6 @@ impl Model for FailoverModel {
                             "failover_transient",
                             "error",
                             is_fallback,
-                        );
-                        self.record_telemetry(
-                            &route,
-                            is_fallback,
-                            &base_features,
-                            None,
-                            latency_ms,
-                            "transient",
-                            Some(&StopDetails {
-                                http_status: Some(status),
-                                ..Default::default()
-                            }),
-                            "transient",
-                            risk.as_ref(),
-                            routing_action,
                         );
                         let transient_err = ModelError::Transient {
                             status,
@@ -1188,19 +788,6 @@ impl Model for FailoverModel {
                         tokio::time::sleep(Self::quick_delay(attempt, retry_after)).await;
                     }
                     Err(err) => {
-                        let latency_ms = started.elapsed().as_millis() as u64;
-                        self.record_telemetry(
-                            &route,
-                            is_fallback,
-                            &base_features,
-                            None,
-                            latency_ms,
-                            "error",
-                            None,
-                            "error",
-                            risk.as_ref(),
-                            routing_action,
-                        );
                         return Err(err);
                     }
                 }

@@ -12,7 +12,7 @@ use bee::provider::{
     Conversation, Message, Model, ModelError, StopReason, ToolCall, ToolSchema, Turn, Usage,
 };
 use bee::repl::ReplOutput;
-use bee::session::driver::{DriverError, Limits, RunBinding, Session};
+use bee::session::driver::{Limits, RunBinding, Session};
 use bee::session::durable::SessionId;
 use bee::tools::finish::FinishOutcome;
 use bee::tools::{ToolDeps, ToolRegistry, ToolResult};
@@ -327,9 +327,9 @@ async fn finish_completed_refused_with_open_milestones_and_blocked_allowed() {
 
 // --- 3. Durable persistence across --resume and simulated crash -----------------------------------
 
-/// Model double that yields one scripted turn and then fails with a fatal provider error on the
-/// second call, simulating a mid-run crash right after turn 1's tool calls committed to SQLite.
+/// Drop the running future after tool commits, while the second model call is in flight.
 struct CrashOnSecondTurn {
+    started: tokio::sync::Notify,
     first: Mutex<Option<Turn>>,
 }
 
@@ -343,9 +343,13 @@ impl Model for CrashOnSecondTurn {
         _convo: &Conversation,
         _tools: &[ToolSchema],
     ) -> Result<Turn, ModelError> {
-        match self.first.lock().unwrap().take() {
+        let first = self.first.lock().unwrap().take();
+        match first {
             Some(t) => Ok(t),
-            None => Err(ModelError::Request("simulated crash".into())),
+            None => {
+                self.started.notify_one();
+                std::future::pending().await
+            }
         }
     }
 }
@@ -370,6 +374,7 @@ async fn durable_plan_survives_resume_and_simulated_crash() {
         let out = CaptureOutput::default();
 
         let model = CrashOnSecondTurn {
+            started: Default::default(),
             first: Mutex::new(Some(turn(vec![
                 call(
                     "c1",
@@ -397,23 +402,10 @@ async fn durable_plan_survives_resume_and_simulated_crash() {
             ]))),
         };
 
-        let err = session
-            .run(
-                req_id,
-                Some("start work"),
-                "sys",
-                limits.clone(),
-                &model,
-                &mut reg,
-                &mut sb,
-                &out,
-                None,
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(err, DriverError::Provider(_)), "{err:?}");
-
-        // Verify plan was persisted in SQLite AND PlanEvent was emitted with verified milestone!
+        tokio::select! {
+            result = session.run(req_id, Some("start work"), "sys", limits.clone(), &model, &mut reg, &mut sb, &out, None) => panic!("turn finished before interruption: {result:?}"),
+            _ = model.started.notified() => {}
+        }
         let persisted = session.plan(req_id).await.unwrap().expect("persisted plan");
         assert_eq!(persisted.completed_count(), 1);
         assert_eq!(persisted.verified_count(), 1);

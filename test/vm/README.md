@@ -5,6 +5,13 @@ container shares the node kernel and the hooks self-skip, turning deny-cases int
 enforcement is validated against a KubeVirt VM (Ubuntu 24.04, kernel 6.8, `lsm=…,bpf`), mirroring the
 pattern in `agentcontainers/test/vm/`.
 
+## CI
+
+The required enforcement job runs `local.sh` on an Ubuntu runner with KVM. It grants the
+runner user access to the KVM device and runs the guest unprivileged. A failed job retains
+the console, transport and result logs for five days. Only the disposable guest runs the
+privileged test commands. A release tag should point to a commit that passed this job.
+
 ## Local KVM
 
 Run `./test/vm/local.sh` from the checkout on an x86-64 Linux host with read/write
@@ -20,7 +27,7 @@ install `rust-src` for nightly and a `bpf-linker` matching nightly's LLVM.
 The runner also searches `$XDG_CACHE_HOME/bee/kvm/bin` and
 `$XDG_CACHE_HOME/bee/kvm/tools/usr/bin` (default cache root `~/.cache`).
 Set `BEE_BIN` to an absolute path to reuse a compatible release binary built with
-`concurrent,sec,vm-test,acp`. Keep this test-only build out of distribution.
+`concurrent,sec,vm-test,acp,wire`. Keep this test-only build out of distribution.
 
 The first run downloads a checksum-pinned Ubuntu 24.04 cloud image and the Noble
 math library for linking on newer hosts. It caches both and the Cargo build.
@@ -28,7 +35,8 @@ Cloud-init enables BPF LSM in the guest and reboots it once. Each run creates
 a fresh disk overlay and SSH key, then removes them on exit. The printed log
 directory retains the serial console, transport diagnostics and raw matrix results.
 Use `tail -f <log-directory>/results.log` during the run. A missing, skipped or
-failed case, a transport error or a guest timeout fails the run.
+failed case, a transport error or a guest timeout fails the run. The matrix has 35 minutes
+to finish after boot, allowing extra time for nested virtualization on CI runners.
 
 The `wire-session-scope` case needs `bpftool`, `nsenter` and a mounted `/sys/fs/bpf` inside
 the guest. It runs a scripted `bee run` session, checks the worker’s cgroup and lab maps,
@@ -43,7 +51,7 @@ pinned until it verifies that teardown removed the worker’s entries.
 | `matrix.sh` | **Host-side orchestrator**: builds `bee --features enforce`, ships it + the runner into the VM over the `virtctl` tunnel, runs the matrix as root, and gates on the results. |
 | `remote-matrix.sh` | **VM-side runner**: exercises the enforcement matrix against the real kernel and emits `RESULT\|<case>\|<PASS\|FAIL>\|<note>` lines. Exits non-zero on any failure. |
 | `wire-session.py` | Guest-side checks for the Wire worker’s scope, audit events and teardown. |
-| `codemode.sh` / `remote-codemode.sh` | Build and run the 17 required Python codemode enforcement cases in `codemode-cases.txt`. |
+| `codemode.sh` / `remote-codemode.sh` | Build and run the 23 required PsychoScript codemode enforcement cases in `codemode-cases.txt`. |
 | `durable.sh` | Builds and runs the durable executor SIGKILL/reopen gate in the real VM. |
 | `cases.txt` | Shared manifest of the required case names, shipped with the runner. |
 | `validate_results.py` | Validates guest exit status, complete unique results, and one consistent summary. Missing, duplicate, skipped, or failed cases fail the gate. |
@@ -91,35 +99,54 @@ a successful host suite is not evidence that the kernel regressions ran.
 
 ## Durable executor recovery
 
-From the repo root, with the same running VM prerequisites:
+Run `bash test/vm/local.sh durable` from the repo root for a fresh KVM guest.
+For an already-running KubeVirt VM, run `bash test/vm/durable.sh`. That runner
+cleans its temporary guest directory and leaves the VM running.
+
+Both runners build matching Bee and `durable_kernel` executables with
+`durable-sessions,enforce,acp` and the default TUI. The guest checks that all
+fourteen tests are present, then runs them serially under BPF LSM.
+
+- Five executor tests kill Bee with a detached descendant in its cgroup. They
+  cover cleanup before replacement, fresh authorization after reconciliation,
+  a second crash, early tool expiry, and cancellation of an unknown write.
+- Two tests keep interrupted delegated Bash writes unresolved after kernel cleanup,
+  whether the child expires first or both deadlines have passed.
+- Six cross-client tests drive the CLI, a real terminal through a PTY, and ACP
+  over stdio with a scripted model. The tools attempt a forbidden write to the
+  session journal. After a CLI crash, ACP must empty the detached tool's cgroup
+  and leave its uncertain effect unresolved. Other cases cover replay, queued
+  requests, missing evidence, and cancellation during startup and execution.
+- The external workflow test runs two subscriptions concurrently, checks the
+  live cgroup limits and journal write denials, and verifies that a deadline
+  removes the slow workflow's detached process without interrupting its peer.
+  It kills the worker during another write and checks that dispatch reclaims
+  the orphan, charges its scope once and keeps the claim unresolved. A host
+  mode restart of the protected journal must fail.
+
+The recovery tests check recovery after process death. Bee owns the BPF links for its
+process lifetime, so these results cannot establish continuous enforcement
+while Bee is dead.
+
+## PsychoScript codemode enforcement
 
 ```bash
-bash test/vm/durable.sh
-```
-
-This separately builds `durable_kernel` with `durable-sessions,enforce`, kills Bee
-while a detached descendant remains in its enforced cgroup, then reopens the session.
-The four cases check cleanup before replacement, fresh authorization after
-reconciliation, cleanup of the replacement executor after a second crash, and
-expired-tool cleanup before submission expiry. Unknown attempts remain charged.
-All four passed on kernel `6.8.0-147-generic` on 2026-10-30. It does not establish continuous enforcement while
-Bee is dead: Engine owns BPF links for its process lifetime. The script requires an
-already-running VM, removes its guest executable, and leaves VM lifecycle unchanged.
-
-## Python codemode enforcement
-
-```bash
-bash test/vm/codemode.sh
+bash test/vm/local.sh codemode  # disposable local KVM guest
+bash test/vm/codemode.sh        # existing KubeVirt guest
 ```
 
 This gate builds the shipping Bee worker and `codemode_kernel` test harness with
-`durable-sessions,enforce`, then runs 17 mandatory ignored tests as root in the
-BPF-LSM VM. It requires the existing VM to be running, creates a unique guest
+`durable-sessions,enforce,acp`, then runs 23 mandatory ignored tests as root in the
+BPF-LSM VM. The KubeVirt runner requires the existing VM to be running, creates a unique guest
 staging directory, removes its artifacts on exit, and leaves VM lifecycle unchanged.
 `NS`, `VM` and `KEY` work as with the main matrix. The runner checks each test exists,
 executes exactly one test per case, applies a per-case watchdog, and validates the
 complete result manifest (`codemode-cases.txt`) and guest exit status. A missing test
 or skip fails the gate.
+
+Kernel fixture startup allows 90 seconds for BPF attachment on slower guests.
+Recovery cases can attach twice. The per-case watchdog allows 210 seconds.
+Execution and cancellation deadlines start separately after setup.
 
 The cases cover allowed and denied files and writes with receipts and correlated
 audits; worker and inner-tool executable denials; worker timeout and memory cleanup;

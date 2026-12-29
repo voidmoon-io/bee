@@ -22,12 +22,12 @@ pub mod check;
 pub mod condition;
 pub mod store;
 pub mod timer;
-pub mod watch;
-pub mod when;
+pub use bee_orchestrator::schedule::{watch, when};
 
+pub use bee_orchestrator::schedule::alarm::Check;
+use bee_orchestrator::schedule::alarm::Plan;
 use condition::{Condition, Seen};
-use serde_json::Value;
-use watch::{End, Watch};
+use watch::End;
 
 use crate::provider::framing::{frame_untrusted, fresh_nonce, sanitize_for_nonce};
 
@@ -56,6 +56,7 @@ struct Inner {
     /// Held for as long as this process runs the session's wakeups.
     lease: Option<File>,
     wakeups: Vec<Wakeup>,
+    jobs: bee_orchestrator::schedule::alarm::Jobs,
 }
 
 impl Inner {
@@ -67,17 +68,6 @@ impl Inner {
             .enumerate()
             .filter(move |(_, w)| mine && w.state == State::Active)
     }
-}
-
-/// Conditions to check now: one check serves every wakeup that waits for the same thing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Check {
-    ids: Vec<String>,
-    pub condition: Condition,
-    /// What a script kept from its last run.
-    pub state: Value,
-    /// Seconds since the newest of them was created.
-    pub waited: i64,
 }
 
 /// A wakeup whose time has come, already recorded as run.
@@ -172,10 +162,7 @@ impl Wakeups {
         // A job ended with the bee that ran it: look at once, not when the wait runs out.
         let now = timer::now_unix();
         for w in &mut inner.wakeups {
-            let job = |w: &Watch| matches!(w.condition, Condition::Job { .. });
-            if w.watching() && w.watch.as_ref().is_some_and(job) {
-                w.due_at = now;
-            }
+            w.recover(now);
         }
         Ok(problems)
     }
@@ -190,34 +177,8 @@ impl Wakeups {
     ) -> Result<Created, String> {
         let now = timer::now_unix_ceil();
         let note = check_note(note)?;
-        let (tz, tz_name) = when::zone(timezone)?;
-        let (schedule, due_at) = when::resolve(when, now, &tz)?;
-        let until = match (until, schedule.repeats()) {
-            (Some(_), false) => return Err("`until` only applies to `cron` and `every`".into()),
-            (Some(u), true) => {
-                let u = when::parse_end(u, now, &tz)?;
-                if u < due_at {
-                    return Err(format!(
-                        "`until` is before the first run, {}",
-                        when::describe(due_at, &tz)
-                    ));
-                }
-                if u - now > when::MAX_HORIZON_SECS {
-                    return Err("`until` is more than five years away".into());
-                }
-                Some(u)
-            }
-            (None, true) => Some(due_at + when::DEFAULT_REPEAT_SECS),
-            (None, false) => None,
-        };
-
-        let wakeup = self.add(|id, session_id| Wakeup {
-            timezone: tz_name,
-            created_at: now,
-            due_at,
-            until,
-            ..Wakeup::new(id, session_id, note.into(), schedule)
-        })?;
+        let plan = Plan::timed(when, now, timezone, until)?;
+        let wakeup = self.add(plan, note)?;
         Ok(Created { wakeup, now })
     }
 
@@ -233,36 +194,24 @@ impl Wakeups {
     ) -> Result<Created, String> {
         let now = timer::now_unix();
         let note = check_note(note)?;
-        let (tz, tz_name) = when::zone(timezone)?;
-        let until = match until {
-            Some(u) => when::parse_end(u, now, &tz)?,
-            None => now + when::DEFAULT_REPEAT_SECS,
-        };
-        if until <= now {
-            return Err("`until` is in the past".into());
-        }
-        if until - now > when::MAX_HORIZON_SECS {
-            return Err("`until` is more than five years away".into());
-        }
-        let mut watch = Watch::new(condition, check_every);
-        let due_at = watch.take_in(first, now, until, now).unwrap_or(now);
-        let wakeup = self.add(|id, session_id| Wakeup {
-            timezone: tz_name,
-            created_at: now,
-            due_at,
-            until: Some(until),
-            watch: Some(watch),
-            ..Wakeup::new(id, session_id, note.into(), when::Schedule::Once)
-        })?;
+        let plan = Plan::conditional(condition, first, check_every, now, timezone, until)?;
+        let wakeup = self.add(plan, note)?;
         Ok(Created { wakeup, now })
     }
 
-    /// Save the wakeup `make` builds from its id and the session's.
-    fn add(&self, make: impl FnOnce(String, String) -> Wakeup) -> Result<Wakeup, String> {
+    /// Assign identity and save the plan under the session lease.
+    fn add(&self, plan: Plan, note: &str) -> Result<Wakeup, String> {
         let mut inner = self.lock();
         let session_id = self.room(&mut inner)?;
-        let number = inner.wakeups.iter().map(Wakeup::number).max().unwrap_or(0) + 1;
-        let wakeup = make(format!("w{number}"), session_id);
+        let number = inner
+            .wakeups
+            .iter()
+            .map(Wakeup::number)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or("wakeup IDs exhausted")?;
+        let wakeup = plan.bind(format!("w{number}"), session_id, note.into());
         self.store.save(&wakeup)?;
         inner.wakeups.push(wakeup.clone());
         self.prune(&mut inner);
@@ -312,13 +261,11 @@ impl Wakeups {
         let Some(w) = inner.wakeups.iter_mut().find(|w| w.id == id) else {
             return Err(format!("no wakeup '{id}' in this session; see wake_list"));
         };
-        if w.state != State::Active {
-            return Err(format!("wakeup {id} is not waiting any more"));
-        }
-        let mut cancelled = w.clone();
-        cancelled.state = State::Cancelled;
+        let cancelled = w.cancel()?;
         self.store.save(&cancelled)?;
         *w = cancelled.clone();
+        let Inner { jobs, wakeups, .. } = &mut *inner;
+        jobs.refresh(wakeups, timer::now_unix());
         drop(inner);
         self.changed.notify_waiters();
         Ok(cancelled)
@@ -352,45 +299,40 @@ impl Wakeups {
     /// Wait until a wakeup's turn ([`take_due`](Self::take_due)) or a check
     /// ([`take_checks`](Self::take_checks)) is due. Cancel-safe, and returns at once while one is.
     pub async fn due(&self) {
-        loop {
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            // Registered before the state is read, so a change in between is not missed.
-            changed.as_mut().enable();
-            let next = self.lock().active().map(|(_, w)| w.due_at).min();
-            match next {
-                None => changed.await,
-                Some(at) if at <= timer::now_unix() => return,
-                Some(at) => tokio::select! {
-                    () = changed => {}
-                    () = timer::sleep_until(at) => {}
-                },
-            }
-        }
+        use bee_orchestrator::schedule::{wait, Next};
+        wait(
+            &self.changed,
+            || {
+                let now = timer::now_unix();
+                let mut inner = self.lock();
+                let Inner { jobs, wakeups, .. } = &mut *inner;
+                jobs.refresh(wakeups, now);
+                let next = inner.active().map(|(_, w)| w.due_at).min();
+                std::future::ready(Next::deadline(next, now))
+            },
+            |at| async move {
+                let jobs = self.lock().jobs.listeners();
+                tokio::select! {
+                    () = timer::sleep_until(at) => {},
+                    () = jobs => {},
+                }
+            },
+        )
+        .await
     }
 
     /// The earliest wakeup that is due, recorded as run before it is returned, so a crash during its
     /// turn does not run it again.
     pub fn take_due(&self) -> Option<Fired> {
-        let now = timer::now_unix();
+        self.take_due_at(timer::now_unix())
+    }
+
+    fn take_due_at(&self, now: i64) -> Option<Fired> {
         let mut inner = self.lock();
-        let (index, _) = inner
-            .active()
-            .filter(|(_, w)| !w.watching() && w.due_at <= now)
-            .min_by_key(|(_, w)| w.due_at)?;
+        let index = bee_orchestrator::schedule::alarm::next_turn(inner.active(), now)?;
         let w = inner.wakeups.get_mut(index)?;
-        let due_at = w.due_at;
+        let due_at = w.fire(now)?;
         let tz = w.tz();
-        let next = w
-            .schedule
-            .next_after(due_at, now, &tz)
-            .filter(|next| w.until.is_none_or(|u| *next <= u));
-        w.runs += 1;
-        w.last_fired_at = Some(now);
-        match next {
-            Some(next) => w.due_at = next,
-            None => w.state = State::Done,
-        }
         let mut fired = fired(w, due_at, now, &tz);
         if let Err(e) = self.store.save(w) {
             fired.notice = format!("{} ({e}; it may run again after a restart)", fired.notice);
@@ -402,32 +344,10 @@ impl Wakeups {
     /// recorded until [`record`](Self::record), so a check that is dropped is simply due again.
     pub fn take_checks(&self) -> Vec<Check> {
         let now = timer::now_unix();
-        let inner = self.lock();
-        let watching = || inner.active().filter(|(_, w)| w.watching());
-        let mut checks: Vec<Check> = Vec::new();
-        if !watching().any(|(_, w)| w.due_at <= now) {
-            return checks;
-        }
-        for (_, w) in watching() {
-            let Some(watch) = w.watch.as_ref().filter(|x| w.due_at <= now + x.slack()) else {
-                continue;
-            };
-            let waited = now - w.created_at;
-            let same = |c: &&mut Check| c.condition == watch.condition && c.state == watch.state;
-            match checks.iter_mut().find(same) {
-                Some(check) => {
-                    check.ids.push(w.id.clone());
-                    check.waited = check.waited.min(waited);
-                }
-                None => checks.push(Check {
-                    ids: vec![w.id.clone()],
-                    condition: watch.condition.clone(),
-                    state: watch.state.clone(),
-                    waited,
-                }),
-            }
-        }
-        checks
+        let mut inner = self.lock();
+        let Inner { jobs, wakeups, .. } = &mut *inner;
+        jobs.refresh(wakeups, now);
+        bee_orchestrator::schedule::alarm::checks(inner.active(), now)
     }
 
     /// Take in what `check` saw. A wakeup whose wait is over is then due for its turn. The error is a
@@ -437,18 +357,7 @@ impl Wakeups {
         let mut saved = Ok(());
         let mut inner = self.lock();
         for w in &mut inner.wakeups {
-            // It may have been cancelled meanwhile.
-            if w.state != State::Active || !w.watching() || !check.ids.contains(&w.id) {
-                continue;
-            }
-            let (since, until) = (w.created_at, w.until.unwrap_or(i64::MAX));
-            let Some(watch) = &mut w.watch else { continue };
-            let before = watch.state.clone();
-            w.due_at = watch
-                .take_in(seen.clone(), since, until, now)
-                .unwrap_or(now);
-            // Most checks change nothing worth a write: the next one is due again after a restart.
-            if watch.outcome.is_some() || watch.state != before {
+            if check.record(w, &seen, now) {
                 saved = saved.and(self.store.save(w));
             }
         }
@@ -458,26 +367,9 @@ impl Wakeups {
     }
 
     /// Check the wakeups that wait for job `id` as soon as `done` says it ended.
-    pub fn watch_job(self: &Arc<Self>, id: &str, mut done: tokio::sync::watch::Receiver<bool>) {
-        let wakeups = Arc::downgrade(self);
-        let id = id.to_string();
-        tokio::spawn(async move {
-            // An error means the job is gone, which is an end too.
-            let _ = done.wait_for(|ended| *ended).await;
-            let Some(wakeups) = wakeups.upgrade() else {
-                return;
-            };
-            let now = timer::now_unix();
-            for w in &mut wakeups.lock().wakeups {
-                let mine = w.watch.as_ref().is_some_and(
-                    |x| matches!(&x.condition, Condition::Job { id: job } if *job == id),
-                );
-                if mine && w.watching() {
-                    w.due_at = now;
-                }
-            }
-            wakeups.changed.notify_waiters();
-        });
+    pub fn watch_job(&self, id: &str, done: tokio::sync::watch::Receiver<bool>) {
+        self.lock().jobs.register(id, done);
+        self.changed.notify_waiters();
     }
 
     fn prune(&self, inner: &mut Inner) {
@@ -731,19 +623,22 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_repeat_runs_once_however_many_it_missed_and_stops_at_its_end() {
+    #[test]
+    fn a_repeat_runs_once_however_many_it_missed_and_stops_at_its_end() {
         let (_tmp, w) = open();
-        w.create(&every("10m"), "n", None, None).unwrap();
-        age(&w, "w1", 2 * 3600);
-        let fired = w.take_due().unwrap();
+        let created = w.create(&every("10m"), "n", Some("UTC"), None).unwrap();
+        // Sample both polls at the same instant, one second before a slot.
+        let now = created.now + 2 * 3600 - 1;
+        let fired = w.take_due_at(now).unwrap();
         assert!(fired.prompt.contains("It repeats; next run"));
-        assert!(w.take_due().is_none(), "missed runs collapse into one");
-
-        // By default a repeat ends; its last run says so.
-        age(&w, "w1", 3600);
-        w.lock().wakeups[0].until = Some(timer::now_unix());
-        let fired = w.take_due().unwrap();
+        assert_eq!(w.list()[0].due_at, now + 1);
+        assert!(
+            w.take_due_at(now).is_none(),
+            "missed runs collapse into one"
+        );
+        let end = now + 3600;
+        w.lock().wakeups[0].until = Some(end);
+        let fired = w.take_due_at(end).unwrap();
         assert!(fired.prompt.contains("last run"), "{}", fired.prompt);
         assert_eq!(w.list()[0].state, State::Done);
         assert_eq!(w.list()[0].runs, 2);
@@ -811,6 +706,36 @@ mod tests {
         assert!(w.list().len() <= KEEP_FINISHED + 1);
         let (on_disk, _) = w.store.load("s1").unwrap();
         assert_eq!(on_disk, w.list());
+    }
+
+    #[tokio::test]
+    async fn a_job_that_finished_before_registration_is_due_and_cancel_drops_its_receiver() {
+        let (_tmp, w) = open();
+        for id in ["one", "two"] {
+            let created = w
+                .create_watch(
+                    Condition::Job { id: id.into() },
+                    Seen::Waiting {
+                        seen: "running".into(),
+                        state: None,
+                    },
+                    None,
+                    "done",
+                    None,
+                    None,
+                )
+                .unwrap();
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            tx.send(true).unwrap();
+            w.watch_job(id, rx);
+            if id == "one" {
+                w.cancel(&created.wakeup.id).unwrap();
+                assert!(tx.is_closed());
+            } else {
+                assert!(is_due(&w).await);
+                assert_eq!(w.take_checks().len(), 1);
+            }
+        }
     }
 
     fn watch(w: &Wakeups, url: &str, until: Option<&str>) -> Wakeup {

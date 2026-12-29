@@ -13,6 +13,10 @@
 #[cfg(target_os = "linux")]
 pub mod cgroup;
 pub mod detect;
+/// Platform services shared by the host front ends.
+pub mod os {
+    pub use bee_paths as paths;
+}
 #[cfg(target_os = "linux")]
 pub mod events;
 // Pre-exec / pre-main process hardening (FR-011). Was its own package until consolidation issue

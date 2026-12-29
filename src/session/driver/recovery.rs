@@ -3,6 +3,7 @@ use super::*;
 impl Driver {
     pub(super) async fn recover_worker(
         &mut self,
+        model: &dyn Model,
         registry: &mut ToolRegistry,
         sandbox: &mut Sandbox,
         output: &dyn ReplOutput,
@@ -33,12 +34,18 @@ impl Driver {
             return Ok(());
         }
         registry.check_durable_compatibility(&operation.spec, &self.compatibility)?;
+        let now = self.time();
         let mut journal = self
             .storage
-            .worker(attempt.clone(), operation.spec.clone())
+            .worker(
+                attempt.clone(),
+                operation.spec.clone(),
+                now,
+                self.clock.clone(),
+            )
             .await?;
         // An intent without its result is not a resumable checkpoint, even if a PID disappeared.
-        if journal.record().pending() {
+        if journal.record().pending() && call.name != "task" {
             if let Some(probe) = journal.record().probes.iter().find(|p| p.result.is_none()) {
                 output.error(&format!(
                     "probe {} has committed intent but no result; it will not be repeated",
@@ -95,7 +102,13 @@ impl Driver {
             })
             .await?;
         }
-        let future = registry.execute_journaled(&self.state, &self.compatibility, journal, sandbox);
+        let future = registry.execute_journaled(
+            self.child_context(model, hooks, active_policy),
+            &self.state,
+            &self.compatibility,
+            journal,
+            sandbox,
+        );
         let result = if read_only || complete {
             future.await?
         } else {
@@ -105,6 +118,7 @@ impl Driver {
         self.active_mut()
             .budget
             .reconcile(&attempt, result.duration_ms)?;
+        self.charge_child(&attempt, &result)?;
         let now_ms = self.time();
         self.apply(Event::Recovered {
             token: RecoveryToken {

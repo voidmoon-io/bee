@@ -833,3 +833,22 @@ fn anchors_that_do_not_resolve_to_absolute_paths_refuse_every_derivation() {
         .expect_err("`:project_root/.git` has no place under a relative root");
     assert!(err.capability.contains(":project_root"), "{err}");
 }
+
+#[test]
+fn exec_allow_multicall_cannot_be_widened() {
+    let parent = p(r#"
+[policy]
+name = "p"
+[policy.exec]
+allow = ["cargo"]
+allow_multicall = false
+"#);
+    let child = p(r#"
+[policy]
+name = "c"
+[policy.exec]
+allow = ["cargo"]
+allow_multicall = true
+"#);
+    assert!(parent.derive(&R, child).is_err());
+}

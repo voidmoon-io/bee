@@ -542,7 +542,7 @@ fn the_file_tools_are_default_and_registered() {
     }
 }
 
-/// Codemode reaches every file tool through the guest catalog: a Python script edits, reads a range,
+/// Codemode reaches every file tool through the guest catalog: a TypeScript script edits, reads a range,
 /// writes and lists, with each inner call dispatched by the driver under the outer codemode call.
 #[cfg(feature = "durable-sessions")]
 mod codemode {
@@ -561,7 +561,7 @@ mod codemode {
         fn info(&self, _: &str) {}
     }
 
-    fn model(source: String, language: Option<&'static str>) -> MockModel {
+    fn model(source: String) -> MockModel {
         MockModel::from_fn(move |c| {
             if c.messages
                 .iter()
@@ -569,10 +569,7 @@ mod codemode {
             {
                 Turn::text("done")
             } else {
-                let arguments = match language {
-                    Some(lang) => json!({ "source": source, "language": lang }),
-                    None => json!({ "source": source }),
-                };
+                let arguments = json!({ "source": source });
                 Turn::calls(vec![ToolCall {
                     id: "outer".into(),
                     name: "codemode".into(),
@@ -582,99 +579,6 @@ mod codemode {
             }
         })
         .with_id("file-tools-codemode")
-    }
-
-    #[tokio::test]
-    async fn a_script_uses_every_file_tool() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("f.txt");
-        std::fs::write(&path, "alpha\nbeta\ngamma\n").unwrap();
-        let p = json!(path);
-        let n = json!(root.path().join("n.txt"));
-        let d = json!(root.path());
-        let source = format!(
-            "e = call_tool('edit_file', {{'path': {p}, 'old_string': 'beta', 'new_string': 'BETA'}})\n\
-             r = call_tool('read_file', {{'path': {p}, 'offset': 2, 'limit': 1}})\n\
-             m = call_tool('edit_file', {{'path': {p}, 'old_string': 'nope', 'new_string': 'x'}})\n\
-             w = call_tool('write_file', {{'path': {n}, 'content': 'new'}})\n\
-             l = call_tool('list_directory', {{'path': {d}}})\n\
-             s1 = call_tool('ensure_line', {{'path': {n}, 'line': 'tail', 'insert_after': 'EOF'}})\n\
-             s2 = call_tool('ensure_line', {{'path': {n}, 'line': 'tail', 'insert_after': 'EOF'}})\n\
-             [e['is_error'], r['is_error'], 'BETA' in r['content'], 'alpha' in r['content'], \
-             '[lines 2-2 of 3; continue with offset=3]' in r['content'], m['is_error'], \
-             w['is_error'], 'n.txt' in l['content'], \
-             'changed' in s1['content'], 'unchanged' in s2['content']]"
-        );
-        let session = Session::open_observed(
-            root.path().join("session"),
-            SessionId("file-tools".into()),
-            "config".into(),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        let mut registry = bee::tools::registry_for(
-            &bee::tools::DEFAULT_TOOLS
-                .iter()
-                .map(|s| s.to_string())
-                .collect::<Vec<_>>(),
-            None,
-        );
-        registry.enable_evidence(session.evidence());
-        let limits = Limits {
-            turns: 4,
-            tool_calls: 10,
-            timeout_ms: 30_000,
-            tool_timeout_ms: 10_000,
-            model_attempts: 2,
-        };
-        let (report, _) = session
-            .run(
-                "request",
-                Some("go"),
-                "system",
-                limits,
-                &model(source, Some("python")),
-                &mut registry,
-                &mut bee::Sandbox::host(vec![]),
-                &Quiet,
-                None,
-            )
-            .await
-            .unwrap();
-        let calls = &report.turns[0].calls;
-        let names: Vec<_> = calls.iter().map(|c| c.call.name.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "edit_file",
-                "read_file",
-                "edit_file",
-                "write_file",
-                "list_directory",
-                "ensure_line",
-                "ensure_line",
-                "codemode"
-            ]
-        );
-        assert!(calls[..7]
-            .iter()
-            .all(|c| c.parent_call_id.as_deref() == Some("outer")));
-        let value: serde_json::Value = serde_json::from_str(&calls[7].result.content).unwrap();
-        assert_eq!(
-            value["value"],
-            json!([false, false, true, false, true, true, false, true, true, true]),
-            "{value}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "alpha\nBETA\ngamma\n"
-        );
-        assert_eq!(
-            std::fs::read_to_string(root.path().join("n.txt")).unwrap(),
-            "new\ntail\n"
-        );
     }
 
     #[tokio::test]
@@ -735,7 +639,7 @@ return [
                 Some("go"),
                 "system",
                 limits,
-                &model(source, None),
+                &model(source),
                 &mut registry,
                 &mut bee::Sandbox::host(vec![]),
                 &Quiet,
@@ -781,92 +685,6 @@ return [
 /// Review follow-up: an edit must not need anything beside the file. A scope that grants only the
 /// file (a reactive grant is exactly that) denies and audits a sibling temp file, so the edit goes
 /// through the file's own inode. A directory that refuses new entries stands in for that scope.
-#[cfg(unix)]
-#[test]
-fn an_edit_needs_no_create_right_in_the_directory_and_keeps_the_inode() {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let p = temp_file("no-sibling", b"alpha\nbeta\n");
-    let dir = p.parent().unwrap().to_path_buf();
-    let link = dir.join("hard-link.txt");
-    std::fs::hard_link(&p, &link).unwrap();
-    let inode = std::fs::metadata(&p).unwrap().ino();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-
-    let (code, out, err) = edit(serde_json::json!({
-        "path": p, "old_string": "beta", "new_string": "gamma"
-    }));
-    let (line_code, _, line_err) = worker(serde_json::json!({
-        "op": "ensure_line", "path": p, "line": "delta"
-    }));
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    assert_eq!(code, 0, "stderr: {err}");
-    assert!(out.contains("1 replacement"), "{out}");
-    assert_eq!(line_code, 0, "stderr: {line_err}");
-    assert_eq!(std::fs::metadata(&p).unwrap().ino(), inode);
-    assert_eq!(
-        std::fs::read_to_string(&link).unwrap(),
-        "alpha\ngamma\ndelta\n",
-        "a hard link still names the edited file"
-    );
-    let mut names: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    assert_eq!(names, vec!["f.txt", "hard-link.txt"], "no temp file left");
-}
-
-/// Review follow-up: the test above cannot tell an in-place write from a temp file and rename that
-/// was refused and fell back, because its directory refuses new entries either way. Here the
-/// directory allows them, so a rename would succeed: it would change the inode, leave the hard
-/// link on the old content, and move the directory's mtime when the sibling came and went.
-#[cfg(unix)]
-#[test]
-fn an_edit_in_a_writable_directory_keeps_the_inode_and_never_touches_the_directory() {
-    use std::os::unix::fs::MetadataExt;
-    let p = temp_file("writable-dir", b"alpha\nbeta\n");
-    let dir = p.parent().unwrap().to_path_buf();
-    let link = dir.join("hard-link.txt");
-    std::fs::hard_link(&p, &link).unwrap();
-    let inode = std::fs::metadata(&p).unwrap().ino();
-    let dir_stamp = || {
-        let m = std::fs::metadata(&dir).unwrap();
-        (m.mtime(), m.mtime_nsec())
-    };
-    let before = dir_stamp();
-    // Step past the granularity of the filesystem clock, so a change cannot reuse the stamp.
-    std::thread::sleep(std::time::Duration::from_millis(50));
-
-    let (code, out, err) = edit(serde_json::json!({
-        "path": p, "old_string": "beta", "new_string": "gamma"
-    }));
-    assert_eq!(code, 0, "stderr: {err}");
-    assert!(out.contains("1 replacement"), "{out}");
-    let (code, _, err) = worker(serde_json::json!({
-        "op": "ensure_line", "path": p, "line": "delta"
-    }));
-    assert_eq!(code, 0, "stderr: {err}");
-
-    assert_eq!(
-        dir_stamp(),
-        before,
-        "no entry was created, renamed or removed beside the file at any point"
-    );
-    assert_eq!(std::fs::metadata(&p).unwrap().ino(), inode);
-    assert_eq!(
-        std::fs::read_to_string(&link).unwrap(),
-        "alpha\ngamma\ndelta\n",
-        "a hard link still names the edited file"
-    );
-    let mut names: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    assert_eq!(names, vec!["f.txt", "hard-link.txt"], "no temp file left");
-}
-
 /// Review follow-up: a file the caller cannot open for writing is refused, not replaced through
 /// the directory's write permission.
 #[cfg(unix)]

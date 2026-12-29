@@ -129,6 +129,14 @@ pub async fn run(
         app.reporter = workspace::Reporter::connect(config.wakeups.clone());
     }
     app.snapshots = config.snapshots.clone();
+    // Durable prompts belong only to the operator-selected journal.
+    #[cfg(feature = "durable-sessions")]
+    let hist_path = config
+        .durable
+        .is_none()
+        .then(crate::repl::history_path)
+        .flatten();
+    #[cfg(not(feature = "durable-sessions"))]
     let hist_path = crate::repl::history_path();
     if let Some(p) = &hist_path {
         app.input.load_history(p);
@@ -142,6 +150,18 @@ pub async fn run(
         mut ledger,
         resume_durable,
     } = open_session(&mut app, model.id(), registry, config);
+    #[cfg(feature = "durable-sessions")]
+    if let Some(session) = &config.durable {
+        if let Some(saved) = session
+            .restore(config, model, registry, sandbox)
+            .await
+            .map_err(io::Error::other)?
+        {
+            ledger.seed(&saved.messages);
+            replay_history(&mut app, &saved.messages);
+            conversation = saved;
+        }
+    }
     // Load persisted Cockpit v2 dock & UI layout preferences (best-effort, never blocks startup).
     let workdir = std::env::current_dir().ok();
     let ui_prefs = layout_store::load(workdir.as_deref());
@@ -379,14 +399,6 @@ pub async fn run(
                                             &session_sink,
                                             &crate::context::describe(ev, budget_tokens),
                                         );
-                                    }
-                                    if let Some(ref digest) = config.lessons_digest {
-                                        if conversation.ensure_lessons_digest(digest) {
-                                            crate::repl::ReplOutput::info(
-                                                &session_sink,
-                                                "lessons: re-injected harness digest after compaction",
-                                            );
-                                        }
                                     }
                                     if let Some(hist) = &config.history {
                                         let sctx = crate::repl::session_context(
@@ -647,10 +659,7 @@ pub fn open_session(
         }
     }
     #[cfg(feature = "durable-sessions")]
-    let resume_durable = config
-        .durable
-        .as_ref()
-        .is_some_and(|s| s.resume_request().is_some());
+    let resume_durable = config.durable.as_ref().is_some_and(|s| s.has_unfinished());
     #[cfg(not(feature = "durable-sessions"))]
     let resume_durable = false;
     Opening {

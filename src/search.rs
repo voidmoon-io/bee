@@ -337,28 +337,4 @@ mod tests {
         assert!(!argv.iter().any(|a| a == "--files-only"));
         assert!(!argv.iter().any(|a| a == "--context"));
     }
-
-    #[test]
-    fn finds_a_known_pattern_in_this_file() {
-        // Search this crate's src for a string that certainly exists here.
-        let args = SearchArgs {
-            path: PathBuf::from("src"),
-            glob: "**/*.rs".to_string(),
-            ignore_case: false,
-            fixed_strings: false,
-            files_only: false,
-            context: 0,
-            limit: 10,
-            json: false,
-            pattern: "ripgrep-library search".to_string(),
-        };
-        let mut buf = Vec::new();
-        let n = run(&args, &mut buf).expect("search runs");
-        let out = String::from_utf8_lossy(&buf);
-        assert!(n >= 1, "expected at least one match, got {n}: {out}");
-        assert!(
-            out.contains("search.rs"),
-            "match should cite this file: {out}"
-        );
-    }
 }

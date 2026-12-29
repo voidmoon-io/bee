@@ -7,7 +7,7 @@ use crate::session::durable::composition::{
 fn script_spec() -> ScriptSpec {
     ScriptSpec {
         source_input_sha256: "a".repeat(64),
-        runtime: "monty-1.4.0/postcard-1".into(),
+        runtime: "fixture-runtime-v1".into(),
         compatibility: "fixture-v1".into(),
         deadline_ms: 1000,
         max_calls: 2,
@@ -410,7 +410,7 @@ fn blob_count(store: &Store) -> i64 {
 }
 
 #[test]
-fn staging_survives_unrelated_commits_and_is_reclaimed_after_abandon_or_reopen() {
+fn staging_survives_unrelated_commits_and_is_reclaimed_on_reopen() {
     let dir = private_dir();
     let mut store = Store::open(dir.path(), session()).unwrap();
     let (mut state, _) = activate(&mut store);
@@ -419,13 +419,6 @@ fn staging_survives_unrelated_commits_and_is_reclaimed_after_abandon_or_reopen()
         .unwrap();
     start(&mut store, &mut state);
     assert_eq!(store.load_checkpoint(&staged).unwrap(), b"pending");
-    store
-        .abandon_checkpoint(state.activation(), &staged)
-        .unwrap();
-    assert_eq!(blob_count(&store), 0);
-    store
-        .put_checkpoint(state.activation(), b"abandoned by crash")
-        .unwrap();
     drop(store);
     let store = Store::open(dir.path(), session()).unwrap();
     assert_eq!(blob_count(&store), 0);
@@ -976,6 +969,10 @@ fn v6_store_gains_checkpoints_and_rolls_back_on_invalid_scripts() {
             .execute_batch("DROP TABLE checkpoints; PRAGMA user_version=6;")
             .unwrap();
         drop(store);
+        assert_eq!(
+            timeline(&dir.path().join("session.sqlite3"), &session()).is_ok(),
+            !corrupt
+        );
         let reopened = Store::open(dir.path(), session());
         let conn = Connection::open(dir.path().join("session.sqlite3")).unwrap();
         let version: i64 = conn

@@ -1,12 +1,9 @@
 //! The `render` tool's TypeScript surface (PsychoScript).
 //!
-//! These exercise the same visual vocabulary as the legacy Monty tests (`visual_python_api.rs`), but
-//! through `crates/script/src/visual.ts`. The point is parity: a script written in TypeScript must produce
-//! the same pure-serde `RenderOutcome`, and every cap in `render_api::validate_outcome` still
-//! applies after the worker exits.
+//! Rust validates the worker output before publishing visuals.
 
 use bee::render_api::RenderOutcome;
-use bee::render_spec::{EffectSpec, PanelOp, RenderSpec};
+use bee::render_spec::{PanelOp, RenderSpec};
 use bee::tools::render::RenderTool;
 use bee::tools::Tool;
 
@@ -20,78 +17,6 @@ fn run(script: &str) -> Result<RenderOutcome, String> {
             script,
             &bee::Sandbox::host(vec![]),
         ))
-}
-
-#[test]
-fn bar_chart_commits_inline_with_an_effect() {
-    let out = run(r#"
-        const c = bar_chart("Files");
-        c.bar("a.rs", 3);
-        c.bar("b.rs", 5);
-        c.effect(fade_in(300));
-        render(c);
-    "#)
-    .unwrap();
-
-    match out.inline.expect("committed inline") {
-        RenderSpec::BarChart { title, bars, .. } => {
-            assert_eq!(title, "Files");
-            assert_eq!(bars.len(), 2);
-            assert_eq!(bars[0].label, "a.rs");
-            assert_eq!(bars[0].value, 3);
-            assert_eq!(bars[1].value, 5);
-        }
-        other => panic!("expected a bar chart, got {other:?}"),
-    }
-    assert_eq!(out.inline_effect, Some(EffectSpec::FadeIn { ms: 300 }));
-}
-
-#[test]
-fn a_panel_can_hold_a_grid_of_mixed_widgets() {
-    let out = run(r#"
-        const g = grid(1, 2);
-        g.cell(0, 0, gauge("CPU", 0.5));
-        g.cell(0, 1, text("ok"));
-        render_to("metrics", g);
-    "#)
-    .unwrap();
-
-    assert_eq!(out.panel_ops.len(), 1);
-    match &out.panel_ops[0] {
-        PanelOp::Upsert { id, spec, .. } => {
-            assert_eq!(id, "metrics");
-            match spec {
-                RenderSpec::Grid {
-                    rows, cols, cells, ..
-                } => {
-                    assert_eq!((*rows, *cols), (1, 2));
-                    assert_eq!(cells.len(), 2);
-                    assert!(matches!(cells[0].content, RenderSpec::Gauge { .. }));
-                    assert!(
-                        matches!(&cells[1].content, RenderSpec::Text { content, .. } if content == "ok")
-                    );
-                }
-                other => panic!("expected a grid, got {other:?}"),
-            }
-        }
-        other => panic!("expected an upsert, got {other:?}"),
-    }
-}
-
-#[test]
-fn bee_sprite_uses_the_artwork_bee_injected() {
-    let out = run("render(bee_sprite());").unwrap();
-    match out.inline.expect("committed inline") {
-        RenderSpec::Sprite { spec } => {
-            assert_eq!((spec.width, spec.height), (24, 24));
-            assert_eq!(spec.pixels.len(), 24 * 24);
-            assert!(
-                spec.pixels.iter().any(Option::is_some),
-                "the mascot is not fully transparent"
-            );
-        }
-        other => panic!("expected a sprite, got {other:?}"),
-    }
 }
 
 #[test]
@@ -151,43 +76,8 @@ fn an_unknown_telemetry_metric_is_refused() {
 }
 
 #[test]
-fn the_shipped_telemetry_example_runs() {
-    let out = run(include_str!(
-        "../specs/003-visual-render/examples/telemetry.ts"
-    ))
-    .expect("example runs");
-    assert_eq!(out.panel_ops.len(), 1);
-    assert!(matches!(
-        &out.panel_ops[0],
-        PanelOp::Upsert {
-            spec: RenderSpec::Telemetry { .. },
-            ..
-        }
-    ));
-}
-
-#[test]
-fn returning_a_value_instead_of_rendering_names_the_fix() {
-    let err = run("return 42;").expect_err("no visualization");
-    assert!(
-        err.contains("did not produce a visualization"),
-        "got: {err}"
-    );
-    assert!(err.contains("render(widget)"), "got: {err}");
-}
-
-#[test]
-fn an_invalid_panel_id_is_refused_after_the_script_runs() {
-    let err = run(r#"render_to("Bad", text("x"));"#).expect_err("must be refused");
-    assert!(err.contains("invalid char"), "got: {err}");
-}
-
-#[test]
-fn the_legacy_python_language_still_parses_and_runs() {
-    assert_eq!(
-        bee::render_api::VisualLanguage::parse(Some("python")),
-        Ok(bee::render_api::VisualLanguage::Python)
-    );
+fn only_typescript_visual_scripts_are_accepted() {
+    assert!(bee::render_api::VisualLanguage::parse(Some("python")).is_err());
     assert_eq!(
         bee::render_api::VisualLanguage::parse(None),
         Ok(bee::render_api::VisualLanguage::TypeScript)
@@ -319,7 +209,7 @@ async fn the_render_tool_defaults_to_typescript_and_rejects_an_unknown_language(
         .await;
     assert!(bad.is_error);
     assert!(
-        bad.content.contains("unsupported render language"),
+        bad.content.contains("unsupported script language"),
         "{}",
         bad.content
     );

@@ -18,20 +18,7 @@ cleanup() {
   rm -rf -- "$local_stage"
 }
 trap cleanup EXIT
-cargo build --offline --locked --features durable-sessions,enforce,legacy-python --bin bee
-cargo test --offline --locked --features durable-sessions,enforce,legacy-python --test codemode_kernel --no-run --message-format=json > "$local_stage/build.jsonl"
-binary=$(python3 - "$local_stage/build.jsonl" <<'PY'
-import json, sys
-with open(sys.argv[1]) as stream:
-    bins = [r["executable"] for line in stream if (r := json.loads(line)).get("reason") == "compiler-artifact" and r.get("target", {}).get("name") == "codemode_kernel" and r.get("executable")]
-if len(bins) != 1:
-    raise SystemExit("expected exactly one codemode_kernel executable")
-print(bins[0])
-PY
-)
-cp target/debug/bee "$local_stage/bee"
-cp "$binary" "$local_stage/codemode_kernel"
-strip "$local_stage/bee" "$local_stage/codemode_kernel"
+bash test/vm/build-kernel.sh "$local_stage" codemode_kernel
 sha256sum "$local_stage/bee" "$local_stage/codemode_kernel"
 guest_stage=$(guest 'mktemp -d /home/ubuntu/bee-codemode.XXXXXXXX')
 [[ "$guest_stage" =~ ^/home/ubuntu/bee-codemode\.[a-zA-Z0-9]+$ ]] || { echo 'invalid guest staging directory' >&2; exit 1; }

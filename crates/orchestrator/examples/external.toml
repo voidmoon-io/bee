@@ -1,0 +1,25 @@
+[[on]]
+name="review"
+origin="push"
+source="inbox"
+topic="received"
+signals=["approved"]
+[on.workflow]
+source='''
+const signed = await tools.wait_for_event({topic:"approved", call_id:inputs.envelope.id});
+return {approved:signed.payload.approved};
+'''
+tools=[]
+max_calls=1
+max_evaluations=2
+
+[[on]]
+name="seen"
+origin="poll"
+source="tickets"
+topic="new"
+[on.workflow]
+source="return inputs.envelope.payload.id;"
+tools=[]
+max_calls=0
+max_evaluations=1

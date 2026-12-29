@@ -2,7 +2,7 @@
 //! **skip cleanly** when the endpoint/key is absent: no Ollama on `localhost:11434` → skip; no
 //! `ANTHROPIC_API_KEY` → skip; etc.
 //!
-//! Run with output: `cargo test --test live_smoke -- --nocapture`.
+//! Run with output: `cargo test --test core live_smoke:: -- --ignored --nocapture`.
 
 use std::net::TcpStream;
 use std::time::Duration;
@@ -170,8 +170,6 @@ fn base_cfg(provider: ProviderType, model: String, api_key_env: &str) -> Provide
         base_url: None,
         model,
         api_key_env: api_key_env.to_string(),
-        auth_mode: None,
-        cvp_tier: None,
         max_tokens: Some(4096),
         temperature: None,
         thinking: None,
@@ -182,6 +180,7 @@ fn base_cfg(provider: ProviderType, model: String, api_key_env: &str) -> Provide
 }
 
 #[tokio::test]
+#[ignore = "requires live local Ollama on localhost:11434"]
 async fn ollama_openai_compat_smoke() {
     // Skip unless a local Ollama is listening.
     let base = "http://localhost:11434/v1";
@@ -215,6 +214,7 @@ async fn ollama_openai_compat_smoke() {
 }
 
 #[tokio::test]
+#[ignore = "requires live ANTHROPIC_API_KEY"]
 async fn anthropic_smoke() {
     let key = {
         let _env = crate::env_lock::EnvGuard::lock().await;
@@ -247,6 +247,7 @@ async fn anthropic_smoke() {
 }
 
 #[tokio::test]
+#[ignore = "requires live ANTHROPIC_API_KEY"]
 async fn anthropic_multiturn_tools_thinking_and_replay() {
     let key = {
         let _env = crate::env_lock::EnvGuard::lock().await;
@@ -373,6 +374,7 @@ async fn anthropic_multiturn_tools_thinking_and_replay() {
 }
 
 #[tokio::test]
+#[ignore = "requires live OPENAI_API_KEY"]
 async fn openai_responses_standin_message_replay() {
     let key = match std::env::var("OPENAI_API_KEY") {
         Ok(k) if !k.is_empty() => k,
@@ -445,6 +447,7 @@ async fn openai_responses_standin_message_replay() {
 }
 
 #[tokio::test]
+#[ignore = "requires live ANTHROPIC_API_KEY"]
 async fn anthropic_catalog_refusals() {
     let key = {
         let _env = crate::env_lock::EnvGuard::lock().await;
@@ -487,6 +490,7 @@ async fn anthropic_catalog_refusals() {
 }
 
 #[tokio::test]
+#[ignore = "requires live OPENAI_API_KEY"]
 async fn openai_responses_multiturn_tools_and_replay() {
     let key = match std::env::var("OPENAI_API_KEY") {
         Ok(k) if !k.is_empty() => k,
@@ -525,6 +529,7 @@ async fn openai_responses_multiturn_tools_and_replay() {
 }
 
 #[tokio::test]
+#[ignore = "requires live OPENROUTER_API_KEY"]
 async fn openrouter_chat_openai_and_gemini_multiturn() {
     let key = match std::env::var("OPENROUTER_API_KEY") {
         Ok(k) if !k.is_empty() => k,
@@ -561,6 +566,7 @@ async fn openrouter_chat_openai_and_gemini_multiturn() {
 }
 
 #[tokio::test]
+#[ignore = "requires live OPENROUTER_API_KEY"]
 async fn openrouter_responses_gemini_multiturn() {
     let key = match std::env::var("OPENROUTER_API_KEY") {
         Ok(k) if !k.is_empty() => k,
@@ -587,6 +593,7 @@ async fn openrouter_responses_gemini_multiturn() {
 }
 
 #[tokio::test]
+#[ignore = "requires live GEMINI_API_KEY"]
 async fn gemini_native_multiturn_tools_and_thought_signature() {
     let key = match std::env::var("GEMINI_API_KEY") {
         Ok(k) if !k.is_empty() && !k.starts_with("sk-or-") => k,

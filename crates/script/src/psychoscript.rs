@@ -20,7 +20,7 @@ use super::{
     ProposedCall, Request, Response, MAX_BATCH_CALLS, MAX_CHECKPOINT, MAX_OUTPUT_BYTES, MAX_SOURCE,
 };
 
-pub const RUNTIME_ID: &str = "psychoscript-0.8.0/bee-ts-1/json-1";
+pub const RUNTIME_ID: &str = "psychoscript-0.10.3+aebf7d67/bee-ts-1/json-1";
 
 const MEMORY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_VALUE_DEPTH: usize = 64;
@@ -29,9 +29,6 @@ const MAX_DATA_OPS_PER_TURN: usize = 256;
 
 /// Framed PsychoScript checkpoint prefix:
 /// `[TS_CHECKPOINT_MAGIC (7B)][mode: u8][expected_count: u8][raw psychoscript bytes]`.
-///
-/// Unframed legacy checkpoints (without `TS_CHECKPOINT_MAGIC`) remain decodable for
-/// backwards-compatible durable session recovery.
 const TS_CHECKPOINT_MAGIC: &[u8; 7] = b"BEETS1\0";
 const TS_MODE_SINGLE: u8 = 0;
 const TS_MODE_IMPLICIT_BATCH: u8 = 1;
@@ -100,8 +97,6 @@ enum ResumeMode {
     ImplicitBatch(usize),
     /// Explicit `call_tools([...])` (`Response::Batch`): require an array of exact length.
     ExplicitBatch(usize),
-    /// Pre-framing checkpoint without `TS_CHECKPOINT_MAGIC`.
-    Legacy,
 }
 
 fn encode_ts_checkpoint(mode: ResumeMode, raw: &[u8]) -> Result<Vec<u8>, String> {
@@ -115,7 +110,6 @@ fn encode_ts_checkpoint(mode: ResumeMode, raw: &[u8]) -> Result<Vec<u8>, String>
             TS_MODE_EXPLICIT_BATCH,
             u8::try_from(n).map_err(|_| "batch size exceeds checkpoint limit".to_string())?,
         ),
-        ResumeMode::Legacy => return Err("cannot encode legacy checkpoint mode".into()),
     };
     let header_len = TS_CHECKPOINT_MAGIC.len() + 2;
     let total = header_len.saturating_add(raw.len());
@@ -135,7 +129,7 @@ fn decode_ts_checkpoint(snapshot: &[u8]) -> Result<(ResumeMode, &[u8]), String> 
         return Err("TypeScript checkpoint exceeds byte limit".into());
     }
     if !snapshot.starts_with(TS_CHECKPOINT_MAGIC) {
-        return Ok((ResumeMode::Legacy, snapshot));
+        return Err("missing TypeScript checkpoint header".into());
     }
     let header_len = TS_CHECKPOINT_MAGIC.len() + 2;
     if snapshot.len() < header_len {
@@ -198,13 +192,6 @@ impl ResumeState {
                     }
                 }
             }
-            ResumeMode::Legacy => {
-                if let Value::Array(items) = &result {
-                    for (idx, item) in items.iter().enumerate() {
-                        slots.insert(idx, item.clone());
-                    }
-                }
-            }
         }
         Ok(Self {
             mode,
@@ -247,23 +234,6 @@ impl ResumeState {
                 }
                 self.consumed = true;
                 Ok(self.raw.clone())
-            }
-            ResumeMode::Legacy => {
-                if explicit_batch {
-                    if self.consumed {
-                        return Err("duplicate resume delivery for call_tools".into());
-                    }
-                    self.consumed = true;
-                    return Ok(self.raw.clone());
-                }
-                if let Some(item) = self.slots.remove(&slot) {
-                    return Ok(item);
-                }
-                if slot == 0 && !self.consumed {
-                    self.consumed = true;
-                    return Ok(self.raw.clone());
-                }
-                Err(format!("missing resumed tool result for slot {slot}"))
             }
         }
     }
@@ -1024,8 +994,42 @@ async fn evaluate_async(request: Request) -> Result<Response, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn checkpoint_header_is_required() {
+        for snapshot in [
+            b"raw snapshot".as_slice(),
+            super::TS_CHECKPOINT_MAGIC.as_slice(),
+        ] {
+            assert!(super::decode_ts_checkpoint(snapshot).is_err());
+        }
+    }
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn resumed_script_preserves_the_unescaped_backtick_hint() {
+        let tools = vec!["read_file".to_string()];
+        let start = evaluate(Request::Start {
+            source: "await tools.read_file({path:'demo'}); return `prefix``suffix`;".into(),
+            inputs: json!({}),
+            visual: false,
+            tools: tools.clone(),
+        })
+        .unwrap();
+        let Response::Call { snapshot, .. } = start else {
+            panic!("expected a suspended read, got {start:?}");
+        };
+        let resumed = evaluate(Request::Resume {
+            snapshot,
+            result: json!(null),
+            tools,
+        })
+        .unwrap();
+        assert!(
+            matches!(&resumed, Response::Error { message } if message.contains("unescaped backtick")),
+            "{resumed:?}"
+        );
+    }
 
     #[test]
     fn pure_typescript_runs_with_erasable_types_and_inputs() {

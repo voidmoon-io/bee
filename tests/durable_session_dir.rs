@@ -81,3 +81,23 @@ fn a_policy_without_write_grants_or_in_observe_mode_reaches_the_dir() {
     // Observe mode records and blocks nothing.
     assert!(reach("mode = \"observe\"", "/srv/session").is_some());
 }
+
+#[test]
+fn nested_journal_grants_are_rejected() {
+    for path in [
+        ".session-events/journal.sqlite3-wal",
+        "child-abc/session.sqlite3",
+        "child-abc/.session-events",
+    ] {
+        let policy = Policy::from_toml(&format!(
+            "[policy]\nname='p'\n[policy.filesystem]\n'/srv/session/{path}'='write'"
+        ))
+        .unwrap();
+        assert!(
+            tool_writable_path(&policy, Path::new("/srv/session"), &Fixed)
+                .unwrap()
+                .is_some(),
+            "{path}"
+        );
+    }
+}

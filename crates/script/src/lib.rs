@@ -9,7 +9,7 @@ pub const MAX_CHECKPOINT: usize = 4 * 1024 * 1024;
 pub const MAX_BATCH_CALLS: usize = 4;
 pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
-/// Wire request shared by `bee psychoscript-worker` and `bee python-worker`.
+/// Wire request for `bee psychoscript-worker`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", deny_unknown_fields)]
 pub enum Request {
@@ -19,7 +19,7 @@ pub enum Request {
         #[serde(default)]
         visual: bool,
         /// Optional list of registered tool names exposed on the `tools` namespace for
-        /// `Object.keys(tools)` (PsychoScript) and `tools.<name>(...)` (Monty Python).
+        /// `Object.keys(tools)` and `tools.<name>(...)`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tools: Vec<String>,
     },
@@ -27,7 +27,7 @@ pub enum Request {
         snapshot: Vec<u8>,
         result: Value,
         /// Registered tool names kept live across resumes for `Object.keys(tools)` and
-        /// strict namespace resolution in both PsychoScript and Monty Python.
+        /// strict namespace resolution in PsychoScript.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tools: Vec<String>,
     },

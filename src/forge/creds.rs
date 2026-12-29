@@ -227,13 +227,11 @@ Personal API keys), then run `bee auth linear` and paste it, or set LINEAR_API_K
 
 /// `$XDG_STATE_HOME/bee/auth/linear-api-key` (else `~/.local/state/…`).
 pub fn linear_key_path() -> Option<std::path::PathBuf> {
-    use std::path::PathBuf;
-    if let Some(x) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(x).join("bee/auth/linear-api-key"));
-    }
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(|h| PathBuf::from(h).join(".local/state/bee/auth/linear-api-key"))
+    Some(
+        bee_userspace::os::paths::Root::State
+            .current()?
+            .join("auth/linear-api-key"),
+    )
 }
 
 fn credential_for(key: String) -> Credential {

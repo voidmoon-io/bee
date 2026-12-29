@@ -1,16 +1,16 @@
 //! `bee trigger` — deterministic cron & event workflows (MOON-344).
 //!
 //! Subcommands:
-//! - `bee trigger validate <file.toml>` — offline validation of cron/event, TypeScript/Python
+//! - `bee trigger validate <file.toml>` — offline validation of cron/event, TypeScript
 //!   probe syntax, read-only probe tools, and policy/ceiling attenuation (`probe_policy ⊆ ceiling`
 //!   and `action_policy ⊆ ceiling`).
 //! - `bee trigger tick <file.toml>` — one-shot evaluation suitable for cron/systemd timers or
-//!   event webhooks. Runs the deterministic probe (TypeScript default, legacy Python) with **zero
+//!   event webhooks. Runs the deterministic probe (TypeScript) with **zero
 //!   LLM calls**; constructs the provider model and wakes the agent ONLY when the probe returns
 //!   `wake = true` and passes dedup/cooldown/rate-limit checks.
 //! - `bee trigger status <file.toml>` — prints persisted cursor state, consecutive failure counter,
 //!   and recent tick history.
-//! - `bee trigger dlq <file.toml>` — inspects dead-lettered events persisted in `dlq.jsonl`.
+//! - `bee trigger dlq <file.toml>` — inspects dead-lettered events persisted in the dead-letter queue.
 //! - `bee trigger watch <paths>...` — composable background scheduler for one or more cron/event
 //!   triggers, with optional isolated authenticated external webhook ingress (`--webhook-listen` +
 //!   `--webhook-config`).
@@ -36,9 +36,10 @@ use bee::trigger::{
     TriggerScheduler, TriggerSpec, TriggerStore, ValidateOptions, WakeOutcome, WebhookConfig,
     WebhookServer,
 };
+use bee::workflow::program::WakeProgram;
 use bee::workflow::{
     LiveAgentExecutor, StageKind, ValidateOptions as WorkflowValidateOptions, WorkflowRunOptions,
-    WorkflowSpec, WorkflowStore,
+    WorkflowSpec,
 };
 use bee::{run_episode_with, EpisodeOptions};
 
@@ -55,8 +56,7 @@ pub struct TriggerArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum TriggerCmd {
-    /// Offline-validate a trigger spec: cron/event syntax, probe script compilation (TypeScript
-    /// default / legacy Python), read-only probe tools, and static policy + ceiling attenuation.
+    /// Validate cron/event syntax, TypeScript compilation, read-only tools and policy limits.
     Validate {
         /// Path to the trigger TOML file.
         trigger: PathBuf,
@@ -72,50 +72,7 @@ pub enum TriggerCmd {
         json: bool,
     },
     /// Evaluate one trigger tick (zero LLM calls unless the deterministic probe wakes the agent).
-    Tick {
-        /// Path to the trigger TOML file.
-        trigger: PathBuf,
-        /// Override state directory (defaults to `$XDG_STATE_HOME/bee/triggers/<name>`).
-        #[arg(long)]
-        state_dir: Option<PathBuf>,
-        /// Optional event payload JSON file (for `event = "..."` triggers).
-        #[arg(long, conflicts_with = "event_json")]
-        event_file: Option<PathBuf>,
-        /// Optional inline JSON event payload (for `event = "..."` triggers).
-        #[arg(long, conflicts_with = "event_file")]
-        event_json: Option<String>,
-        /// Optional expected event name (verified against `trigger.event`).
-        #[arg(long)]
-        event_name: Option<String>,
-        /// Bypass cron schedule matching and run the probe immediately.
-        #[arg(long)]
-        force: bool,
-        /// Run the probe and evaluate cooldown/rate limits without waking the agent or mutating
-        /// persisted state.
-        #[arg(long)]
-        dry_run: bool,
-        /// Provider TOML used ONLY if the trigger fires and wakes the agent.
-        #[arg(long)]
-        provider: Option<PathBuf>,
-        /// Explicit configuration file used ONLY if the trigger fires and wakes the agent.
-        #[arg(long)]
-        config: Option<PathBuf>,
-        /// Operator capability ceiling policy enforced on both the probe and the woken agent.
-        #[arg(long)]
-        ceiling_policy: Option<PathBuf>,
-        /// Run unenforced in host mode (shorthand for `--sandbox host`).
-        #[arg(long)]
-        host: bool,
-        /// Sandbox enforcement backend (`ebpf`, `landlock`, `seatbelt`, `host`).
-        #[arg(long, value_name = "BACKEND")]
-        sandbox: Option<bee_userspace::SandboxBackend>,
-        /// Suppress live agent progress lines on stderr.
-        #[arg(long)]
-        quiet: bool,
-        /// Emit the tick report as JSON on stdout.
-        #[arg(long)]
-        json: bool,
-    },
+    Tick(TickCmdArgs),
     /// Show persisted state, failure status, and recent tick history for a trigger.
     Status {
         /// Path to the trigger TOML file.
@@ -130,7 +87,7 @@ pub enum TriggerCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Inspect dead-lettered events (`dlq.jsonl`) for a trigger.
+    /// Inspect dead-lettered events for a trigger.
     Dlq {
         /// Path to the trigger TOML file.
         trigger: PathBuf,
@@ -145,45 +102,7 @@ pub enum TriggerCmd {
         json: bool,
     },
     /// Run the composable background trigger scheduler (and optional authenticated webhook ingress).
-    Watch {
-        /// One or more trigger TOML files or directories containing `.toml` triggers.
-        #[arg(required = true)]
-        paths: Vec<PathBuf>,
-        /// Operator capability ceiling policy enforced on every probe and woken agent.
-        #[arg(long)]
-        ceiling_policy: Option<PathBuf>,
-        /// Provider TOML used ONLY when a trigger fires and wakes an agent.
-        #[arg(long)]
-        provider: Option<PathBuf>,
-        /// Explicit configuration file used ONLY when a trigger fires and wakes an agent.
-        #[arg(long)]
-        config: Option<PathBuf>,
-        /// Base state directory (each trigger stores state under `<state_dir>/<trigger_name>`).
-        #[arg(long)]
-        state_dir: Option<PathBuf>,
-        /// Run unenforced in host mode (shorthand for `--sandbox host`).
-        #[arg(long)]
-        host: bool,
-        /// Sandbox enforcement backend (`ebpf`, `landlock`, `seatbelt`, `host`).
-        #[arg(long, value_name = "BACKEND")]
-        sandbox: Option<bee_userspace::SandboxBackend>,
-        /// Bind address for the isolated external webhook HTTP listener (`<host:port>`).
-        /// Requires `--webhook-config`.
-        #[arg(long, value_name = "HOST:PORT")]
-        webhook_listen: Option<SocketAddr>,
-        /// Declarative operator-owned webhook sources TOML (requires `--webhook-listen`).
-        #[arg(long)]
-        webhook_config: Option<PathBuf>,
-        /// Execute a single scheduler pass (due cron triggers + queued events) and exit.
-        #[arg(long)]
-        once: bool,
-        /// Suppress live probe/wake progress lines on stderr.
-        #[arg(long)]
-        quiet: bool,
-        /// Emit typed `TriggerEngineEvent` records as newline-delimited JSON on stdout.
-        #[arg(long)]
-        json: bool,
-    },
+    Watch(WatchCmdArgs),
 }
 
 pub fn main(args: TriggerArgs) -> ExitCode {
@@ -206,92 +125,43 @@ pub fn main(args: TriggerArgs) -> ExitCode {
             limit,
             json,
         } => cmd_dlq(&trigger, state_dir.as_deref(), limit, json),
-        TriggerCmd::Watch {
-            paths,
-            ceiling_policy,
-            provider,
-            config,
-            state_dir,
-            host,
-            sandbox,
-            webhook_listen,
-            webhook_config,
-            once,
-            quiet,
-            json,
-        } => {
-            let runtime = match tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(e) => {
-                    eprintln!("{CMD}: cannot start the async runtime: {e}");
-                    return ExitCode::from(EX_SOFTWARE);
-                }
-            };
-            runtime.block_on(cmd_watch(WatchCmdArgs {
-                paths,
-                ceiling_policy,
-                provider,
-                config,
-                state_dir,
-                host,
-                sandbox,
-                webhook_listen,
-                webhook_config,
-                once,
-                quiet,
-                json,
-            }))
+        TriggerCmd::Watch(args) => run_trigger(args.workflows.clone(), |controller| {
+            cmd_watch(args, controller)
+        }),
+        TriggerCmd::Tick(args) => run_trigger(args.workflows.clone(), |controller| {
+            cmd_tick(args, controller)
+        }),
+    }
+}
+
+fn run_trigger<F: std::future::Future<Output = ExitCode>>(
+    path: Option<PathBuf>,
+    command: impl FnOnce(Option<WakeProgram>) -> F,
+) -> ExitCode {
+    let controller = match path
+        .as_deref()
+        .map(|path| super::workflow::read_program(path).and_then(WakeProgram::compile))
+        .transpose()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{CMD}: {e}");
+            return ExitCode::from(EX_USAGE);
         }
-        TriggerCmd::Tick {
-            trigger,
-            state_dir,
-            event_file,
-            event_json,
-            event_name,
-            force,
-            dry_run,
-            provider,
-            config,
-            ceiling_policy,
-            host,
-            sandbox,
-            quiet,
-            json,
-        } => {
-            let runtime = match tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(e) => {
-                    eprintln!("{CMD}: cannot start the async runtime: {e}");
-                    return ExitCode::from(EX_SOFTWARE);
-                }
-            };
-            runtime.block_on(cmd_tick(TickCmdArgs {
-                trigger,
-                state_dir,
-                event_file,
-                event_json,
-                event_name,
-                force,
-                dry_run,
-                provider,
-                config,
-                ceiling_policy,
-                host,
-                sandbox,
-                quiet,
-                json,
-            }))
+    };
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(command(controller)),
+        Err(e) => {
+            eprintln!("{CMD}: cannot start the async runtime: {e}");
+            ExitCode::from(EX_SOFTWARE)
         }
     }
 }
 
-pub fn cmd_validate(
+fn cmd_validate(
     trigger_path: &Path,
     ceiling_path: Option<&Path>,
     host: bool,
@@ -376,11 +246,8 @@ fn cmd_status(
     };
     let history = match store.recent_history_tail(history_limit) {
         Ok(tail) => {
-            if tail.skipped > 0 {
-                eprintln!(
-                    "{CMD}: warning: skipped {} unreadable history line(s)",
-                    tail.skipped
-                );
+            if tail.truncated {
+                eprintln!("{CMD}: history results truncated at the journal read limit");
             }
             tail.entries
         }
@@ -465,11 +332,8 @@ fn cmd_dlq(
     };
     let entries = match store.recent_dlq_tail(limit) {
         Ok(tail) => {
-            if tail.skipped > 0 {
-                eprintln!(
-                    "{CMD}: warning: skipped {} unreadable dead-letter line(s)",
-                    tail.skipped
-                );
+            if tail.truncated {
+                eprintln!("{CMD}: dead-letter results truncated at the journal read limit");
             }
             tail.entries
         }
@@ -512,40 +376,110 @@ fn cmd_dlq(
     ExitCode::SUCCESS
 }
 
-struct TickCmdArgs {
+#[derive(Args, Debug)]
+pub struct TickCmdArgs {
+    /// Path to the trigger TOML file.
     trigger: PathBuf,
+    /// Override state directory (defaults to `$XDG_STATE_HOME/bee/triggers/<name>`).
+    #[arg(long)]
     state_dir: Option<PathBuf>,
+    /// Optional event payload JSON file (for `event = "..."` triggers).
+    #[arg(long, conflicts_with = "event_json")]
     event_file: Option<PathBuf>,
+    /// Optional inline JSON event payload (for `event = "..."` triggers).
+    #[arg(long, conflicts_with = "event_file")]
     event_json: Option<String>,
+    /// Optional expected event name (verified against `trigger.event`).
+    #[arg(long)]
     event_name: Option<String>,
+    /// Bypass cron schedule matching and run the probe immediately.
+    #[arg(long)]
     force: bool,
+    /// Run the probe and evaluate cooldown/rate limits without waking the agent or mutating
+    /// persisted state.
+    #[arg(long)]
     dry_run: bool,
+    /// Provider TOML used ONLY if the trigger fires and wakes the agent.
+    #[arg(long)]
     provider: Option<PathBuf>,
+    /// Explicit configuration file used ONLY if the trigger fires and wakes the agent.
+    #[arg(long)]
     config: Option<PathBuf>,
+    /// Operator capability ceiling policy enforced on both the probe and the woken agent.
+    #[arg(long)]
     ceiling_policy: Option<PathBuf>,
+    /// Run unenforced in host mode (shorthand for `--sandbox host`).
+    #[arg(long)]
     host: bool,
+    /// Sandbox enforcement backend (`ebpf`, `landlock`, `seatbelt`, `host`).
+    #[arg(long, value_name = "BACKEND")]
     sandbox: Option<bee_userspace::SandboxBackend>,
+    /// Suppress live agent progress lines on stderr.
+    #[arg(long)]
     quiet: bool,
+    /// Emit the tick report as JSON on stdout.
+    #[arg(long)]
     json: bool,
+
+    /// Trusted PsychoScript wake controller, evaluated before any wake is claimed.
+    #[arg(long)]
+    workflows: Option<PathBuf>,
 }
 
-struct WatchCmdArgs {
+#[derive(Args, Debug)]
+pub struct WatchCmdArgs {
+    /// One or more trigger TOML files or directories containing `.toml` triggers.
+    #[arg(required = true)]
     paths: Vec<PathBuf>,
+    /// Operator capability ceiling policy enforced on every probe and woken agent.
+    #[arg(long)]
     ceiling_policy: Option<PathBuf>,
+    /// Provider TOML used ONLY when a trigger fires and wakes an agent.
+    #[arg(long)]
     provider: Option<PathBuf>,
+    /// Explicit configuration file used ONLY when a trigger fires and wakes an agent.
+    #[arg(long)]
     config: Option<PathBuf>,
+    /// Base state directory (each trigger stores state under `<state_dir>/<trigger_name>`).
+    #[arg(long)]
     state_dir: Option<PathBuf>,
+    /// Run unenforced in host mode (shorthand for `--sandbox host`).
+    #[arg(long)]
     host: bool,
+    /// Sandbox enforcement backend (`ebpf`, `landlock`, `seatbelt`, `host`).
+    #[arg(long, value_name = "BACKEND")]
     sandbox: Option<bee_userspace::SandboxBackend>,
+    /// Bind address for the isolated external webhook HTTP listener (`<host:port>`).
+    /// Requires `--webhook-config`.
+    #[arg(long, value_name = "HOST:PORT")]
     webhook_listen: Option<SocketAddr>,
+    /// Declarative operator-owned webhook sources TOML (requires `--webhook-listen`).
+    #[arg(long)]
     webhook_config: Option<PathBuf>,
+    /// Maximum simultaneous trigger executions per watcher.
+    #[arg(long, default_value_t = 4)]
+    concurrency: usize,
+    /// Maximum outstanding webhook deliveries, including active ones.
+    #[arg(long, default_value_t = 256)]
+    inbox_capacity: usize,
+    /// Execute a single scheduler pass (due cron triggers + queued events) and exit.
+    #[arg(long)]
     once: bool,
+    /// Suppress live probe/wake progress lines on stderr.
+    #[arg(long)]
     quiet: bool,
+    /// Emit typed `TriggerEngineEvent` records as newline-delimited JSON on stdout.
+    #[arg(long)]
     json: bool,
+
+    /// Trusted PsychoScript wake controller, evaluated before any wake is claimed.
+    #[arg(long)]
+    workflows: Option<PathBuf>,
 }
 
 #[derive(Clone)]
 struct CliExecConfig {
+    controller: Option<WakeProgram>,
     enforcement: bee::session::Enforcement,
     requested_sandbox: Option<bee_userspace::SandboxBackend>,
     is_host: bool,
@@ -731,7 +665,7 @@ async fn run_cli_trigger_tick(
     let enforcement = cfg.enforcement;
     let is_host = cfg.is_host;
     let extra_strip_env = cfg.extra_strip_env.clone();
-    let workflow_store_dir = store.dir().join("workflow-runs");
+    let workflow_store = store.workflows().clone();
     let probe_hooks = probe_session
         .escalation
         .as_ref()
@@ -745,6 +679,7 @@ async fn run_cli_trigger_tick(
         &mut probe_session.sandbox,
         probe_hooks,
         has_ceiling,
+        cfg.controller.as_ref(),
         tick_opts,
         |wake_ctx| async move {
             // ONLY reached when the deterministic probe fired and passed cooldown/rate-limit!
@@ -891,8 +826,6 @@ async fn run_cli_trigger_tick(
                         )
                     };
 
-                let checkpoint_store = WorkflowStore::open(workflow_store_dir)
-                    .map_err(|e| format!("workflow checkpoint store error: {e}"))?;
                 let wf_opts = WorkflowRunOptions {
                     workflow_dir: wf_dir,
                     workdir: None,
@@ -901,7 +834,7 @@ async fn run_cli_trigger_tick(
                     validate_opts: WorkflowValidateOptions {
                         skip_policy_compile: is_host,
                     },
-                    checkpoint_store: Some(checkpoint_store),
+                    checkpoint_store: Some(workflow_store),
                     transcript_dir: None,
                     run_id: None,
                     resume: false,
@@ -915,7 +848,6 @@ async fn run_cli_trigger_tick(
                     http_scope_advisory: false,
                     trigger_context: None,
                     deterministic_registry: None,
-                    stop_after_stage: None,
                 };
                 return execute_workflow_wake(&wf_path, &wake_ctx, wf_opts).await;
             }
@@ -1037,7 +969,7 @@ async fn run_cli_trigger_tick(
     outcome.transpose()
 }
 
-async fn cmd_watch(args: WatchCmdArgs) -> ExitCode {
+async fn cmd_watch(args: WatchCmdArgs, controller: Option<WakeProgram>) -> ExitCode {
     if args.webhook_listen.is_some() != args.webhook_config.is_some() {
         eprintln!("{CMD}: --webhook-listen and --webhook-config must be provided together");
         return ExitCode::from(EX_USAGE);
@@ -1141,6 +1073,7 @@ async fn cmd_watch(args: WatchCmdArgs) -> ExitCode {
 
     let executor = Arc::new(CliTriggerExecutor {
         cfg: CliExecConfig {
+            controller,
             enforcement,
             requested_sandbox,
             is_host,
@@ -1152,7 +1085,13 @@ async fn cmd_watch(args: WatchCmdArgs) -> ExitCode {
             quiet: args.quiet,
         },
     });
-    let scheduler = match TriggerScheduler::new(managed, executor, Some(events_tx)) {
+    let scheduler = match TriggerScheduler::with_limits(
+        managed,
+        executor,
+        Some(events_tx),
+        args.concurrency,
+        args.inbox_capacity,
+    ) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{CMD}: {e}");
@@ -1160,43 +1099,37 @@ async fn cmd_watch(args: WatchCmdArgs) -> ExitCode {
         }
     };
 
-    let (incoming_tx, mut incoming_rx) = mpsc::channel(256);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (abort_tx, abort_rx) = watch::channel(false);
 
     // Optional decoupled webhook ingress listener.
     let webhook_server = match (args.webhook_listen, resolved_webhook) {
-        (Some(addr), Some(cfg)) => {
-            match WebhookServer::bind(addr, cfg, scheduler.event_route_counts(), incoming_tx).await
-            {
-                Ok(server) => {
-                    if !args.quiet && !args.json {
-                        eprintln!(
-                            "{CMD}: webhook ingress listening on http://{}",
-                            server.local_addr()
-                        );
-                    }
-                    Some(server)
+        (Some(addr), Some(cfg)) => match WebhookServer::bind(addr, cfg, scheduler.inbox()).await {
+            Ok(server) => {
+                if !args.quiet && !args.json {
+                    eprintln!(
+                        "{CMD}: webhook ingress listening on http://{}",
+                        server.local_addr()
+                    );
                 }
-                Err(e) => {
-                    eprintln!("{CMD}: {e}");
-                    return ExitCode::from(EX_IOERR);
-                }
+                Some(server)
             }
-        }
-        _ => {
-            drop(incoming_tx);
-            None
-        }
+            Err(e) => {
+                eprintln!("{CMD}: {e}");
+                return ExitCode::from(EX_IOERR);
+            }
+        },
+        _ => None,
     };
 
     if args.once {
-        let results = scheduler
-            .run_once(OffsetDateTime::now_utc(), Some(&mut incoming_rx))
-            .await;
+        let results = scheduler.run_once(OffsetDateTime::now_utc()).await;
         drop(webhook_server);
         drop(scheduler);
         let _ = printer.await;
+        for error in results.iter().filter_map(|r| r.as_ref().err()) {
+            eprintln!("{CMD}: {error}");
+        }
         let had_error = results.iter().any(|r| {
             matches!(
                 r,
@@ -1250,19 +1183,13 @@ async fn cmd_watch(args: WatchCmdArgs) -> ExitCode {
     });
 
     let run_res = scheduler
-        .run(
-            &mut incoming_rx,
-            ShutdownSignals::new(shutdown_rx, abort_rx),
-        )
+        .run(ShutdownSignals::new(shutdown_rx, abort_rx))
         .await;
     let _ = shutdown_tx.send(true);
     signal_task.abort();
     if let Some(task) = webhook_task {
         let _ = task.await;
     }
-    // `run` closed the channel before draining it, so nothing was accepted after that. This
-    // second pass only catches a send that raced the close itself.
-    scheduler.dead_letter_queued_events(&mut incoming_rx, "shutdown");
     drop(scheduler);
     let _ = printer.await;
 
@@ -1446,7 +1373,7 @@ fn print_engine_event(ev: &TriggerEngineEvent) {
     }
 }
 
-async fn cmd_tick(args: TickCmdArgs) -> ExitCode {
+async fn cmd_tick(args: TickCmdArgs, controller: Option<WakeProgram>) -> ExitCode {
     let spec = match TriggerSpec::from_path(&args.trigger) {
         Ok(s) => s,
         Err(e) => {
@@ -1529,54 +1456,6 @@ async fn cmd_tick(args: TickCmdArgs) -> ExitCode {
 
     let now = OffsetDateTime::now_utc();
 
-    // Fast-path schedule pre-check BEFORE building the probe sandbox or spawning MCP servers.
-    // `tick()` still re-checks under the exclusive `flock` so concurrent invocations stay atomic.
-    if !args.force && spec.trigger.schedule.is_some() {
-        let state = match store.load_state() {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("{CMD}: {e}");
-                return ExitCode::from(EX_IOERR);
-            }
-        };
-        match bee::trigger::check_schedule_due(&spec, &state, now, args.force) {
-            Ok(Some(schedule)) => {
-                let report = bee::trigger::TickReport {
-                    trigger: spec.trigger.name.clone(),
-                    timestamp_unix: now.unix_timestamp(),
-                    outcome: TickOutcome::SkippedSchedule {
-                        schedule: schedule.clone(),
-                    },
-                    llm_called: false,
-                    probe_calls: 0,
-                    probe_invocations: 0,
-                    probe_receipts: vec![],
-                    consecutive_failures: state.consecutive_failures,
-                    failure_alert: state.consecutive_failures >= spec.trigger.failure_alert_after,
-                    dead_lettered: false,
-                    record_warnings: vec![],
-                };
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&report).unwrap_or_default()
-                    );
-                } else {
-                    println!(
-                        "trigger '{}': skipped (schedule '{}' did not match)",
-                        report.trigger, schedule
-                    );
-                }
-                return ExitCode::SUCCESS;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                eprintln!("{CMD}: {e}");
-                return ExitCode::from(EX_USAGE);
-            }
-        }
-    }
-
     let tick_opts = TickOptions {
         now,
         event_name: args.event_name,
@@ -1586,6 +1465,7 @@ async fn cmd_tick(args: TickCmdArgs) -> ExitCode {
         scheduled_for: None,
     };
     let exec_cfg = CliExecConfig {
+        controller,
         enforcement,
         requested_sandbox,
         is_host,

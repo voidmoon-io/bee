@@ -1,9 +1,6 @@
 //! Visual output validation, independent of the interpreter and renderer.
 //!
-//! The builder vocabulary is available to both bounded runtimes: TypeScript through PsychoScript
-//! (`crates/script/src/visual.ts`, the default) and the deprecated Monty Python fallback
-//! (`src/python/visual.py`). Both produce the same pure-serde [`RenderOutcome`]; every cap, fit
-//! check, and visual-gate tier is applied here, after the script and before any session event.
+//! TypeScript produces a validated [`RenderOutcome`] before any session event.
 use crate::render_spec::{EffectSpec, PanelOp, RenderSpec};
 use crate::visual_gate;
 use serde::{Deserialize, Serialize};
@@ -129,38 +126,7 @@ fn validate_panel_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Which bounded runtime executes a visual script.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VisualLanguage {
-    /// The primary runtime: erasable TypeScript in PsychoScript.
-    TypeScript,
-    /// The deprecated Monty Python subset, retained for older visual scripts.
-    Python,
-}
-
-impl VisualLanguage {
-    /// Parse a `render` tool language tag. Absent means TypeScript, so a model that omits the field
-    /// gets the current runtime; `python`/`py` remains available as a legacy opt-in.
-    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
-        match raw.map(str::trim).filter(|s| !s.is_empty()) {
-            None | Some("ts" | "typescript" | "js" | "javascript" | "psychoscript") => {
-                Ok(Self::TypeScript)
-            }
-            Some("python" | "py" | "monty") => Ok(Self::Python),
-            Some(other) => Err(format!(
-                "unsupported render language '{other}'; use 'ts' (default) or 'python' (deprecated)"
-            )),
-        }
-    }
-
-    /// Short display label for tool summaries and transcripts.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::TypeScript => "ts",
-            Self::Python => "python",
-        }
-    }
-}
+pub use crate::script::ScriptLanguage as VisualLanguage;
 
 /// Remove the common leading indentation a model often puts around a fenced script.
 fn dedent(script: &str) -> String {
@@ -177,12 +143,6 @@ fn dedent(script: &str) -> String {
         .join("\n")
 }
 
-/// The legacy entry point: run a Python visual script. Kept for the existing visual tests and for
-/// front-ends that have not moved to [`evaluate_with`] yet.
-pub async fn evaluate(script: &str, sandbox: &crate::Sandbox) -> Result<RenderOutcome, String> {
-    evaluate_with(VisualLanguage::Python, script, sandbox).await
-}
-
 /// Run a visual script in the specified runtime and return its validated outcome.
 pub async fn evaluate_with(
     language: VisualLanguage,
@@ -190,23 +150,13 @@ pub async fn evaluate_with(
     sandbox: &crate::Sandbox,
 ) -> Result<RenderOutcome, String> {
     let source = dedent(script);
-    let (script_language, inputs) = match language {
-        // The artwork is data, not a host capability: the worker cannot read or write anything,
-        // it can only paint the pixels bee handed it.
-        VisualLanguage::TypeScript => (
-            crate::script::ScriptLanguage::TypeScript,
-            serde_json::json!({
-                "__bee_sprite": crate::viz::bee::sprite(),
-                "__bee_animation": crate::viz::bee::animation(),
-            }),
-        ),
-        VisualLanguage::Python => (
-            crate::script::ScriptLanguage::Python,
-            serde_json::Value::Null,
-        ),
-    };
+    // The worker receives the artwork as data and has no filesystem access.
+    let inputs = serde_json::json!({
+        "__bee_sprite": crate::viz::bee::sprite(),
+        "__bee_animation": crate::viz::bee::animation(),
+    });
     let response = crate::script::execute(
-        script_language,
+        language,
         crate::script::Request::Start {
             source,
             inputs,

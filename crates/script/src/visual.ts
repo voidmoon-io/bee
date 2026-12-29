@@ -1,9 +1,7 @@
 // Bee visual builders for PsychoScript.
 //
-// This prelude is prepended to a `render` tool script. It mirrors the legacy Monty
-// (`src/python/visual.py`) builder surface so the same drawing vocabulary works in TypeScript, but
-// it is ordinary JavaScript: no imports, no host access, and no way to call a tool. Rust validates
-// the finished `RenderOutcome` exactly as it does for Python (caps, fit checks, the visual gate).
+// The render worker prepends these builders to the script. They have no host or tool access.
+// Rust validates the finished RenderOutcome before publishing any visuals.
 //
 // The script ends by calling render(widget), render_to(id, widget), or render_fullscreen(widget);
 // the worker appends `return __bee_output;` after the user's source.

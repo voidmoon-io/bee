@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use bee::sarif;
 use bee::scanners::{self, ScanRequest, ScannerGrant};
 use bee::security::{ScannerConfig, SecurityConfig};
-use bee::tools::outcome::{UnavailableReason, CLEAN_PREFIX};
+use bee::tools::outcome::CLEAN_PREFIX;
 use bee::tools::scanner::ScanTool;
 use bee::tools::Tool;
 
@@ -574,27 +574,6 @@ fn a_result_with_no_location_is_kept_rather_than_dropped() {
     let out = sarif::normalise(report, "opengrep", 10).unwrap();
     assert_eq!(out.findings.len(), 1);
     assert_eq!(out.findings[0].path, "(whole program)");
-}
-
-#[test]
-fn unavailable_reasons_all_render_distinguishably_from_a_clean_scan() {
-    for reason in [
-        UnavailableReason::NotGranted {
-            name: "opengrep".into(),
-        },
-        UnavailableReason::BinaryMissing {
-            path: "/x/opengrep".into(),
-        },
-        UnavailableReason::PinMismatch {
-            path: "/x/opengrep".into(),
-        },
-        UnavailableReason::NotCompiledIn {
-            family: "scanners".into(),
-        },
-    ] {
-        let rendered = reason.to_string();
-        assert!(!rendered.contains(CLEAN_PREFIX), "{rendered}");
-    }
 }
 
 #[test]

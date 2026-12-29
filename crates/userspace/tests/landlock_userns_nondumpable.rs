@@ -12,7 +12,7 @@ use std::os::unix::ffi::OsStrExt;
 
 use bee_common::AccessMode;
 use bee_core::{CompiledPolicy, FsPrimitive};
-use bee_userspace::hardening::set_non_dumpable;
+use bee_userspace::hardening::{disable_core_dumps, set_non_dumpable};
 use bee_userspace::landlock::{probe_abi, probe_userns};
 use bee_userspace::LandlockPlan;
 
@@ -44,6 +44,7 @@ fn nested_carveout_masks_work_from_non_dumpable_process() {
         return;
     }
 
+    disable_core_dumps().expect("setrlimit RLIMIT_CORE");
     set_non_dumpable().expect("prctl PR_SET_DUMPABLE");
     assert!(
         probe_userns(),

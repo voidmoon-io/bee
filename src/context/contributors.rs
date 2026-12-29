@@ -49,16 +49,7 @@ pub const PRIORITY_MANDATORY_REMINDER: i32 = -100;
 /// Priority band for passive leads and general advisory notices.
 pub const PRIORITY_PASSIVE_ADVICE: i32 = 100;
 
-/// Whether a contribution is required or competes for the advisory token budget.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ContributionClass {
-    /// Always included regardless of the advisory token budget.
-    Mandatory,
-    /// Subject to the shared advisory token budget, evicted lowest-priority first.
-    Advice,
-}
-
+pub use bee_orchestrator::conversation::discipline::ContributionClass;
 /// How long a contribution is expected to stay relevant, controlling suffix block placement.
 ///
 /// Longer-lived contributions (`WhileRelevant`, `Turn`) render ahead of `NextRequest`
@@ -447,13 +438,6 @@ impl ContributorRegistry {
         }
     }
 
-    /// Remove a contributor by ID, returning whether it was present.
-    pub fn unregister(&mut self, id: &str) -> bool {
-        let before = self.contributors.len();
-        self.contributors.retain(|c| c.id() != id);
-        self.contributors.len() != before
-    }
-
     /// Registered contributor IDs in deterministic execution order.
     pub fn ids(&self) -> Vec<&str> {
         self.contributors.iter().map(|c| c.id()).collect()
@@ -704,6 +688,13 @@ impl ContextContributor for QueuedNotesContributor {
                     ContributionLifetime::NextRequest,
                     true,
                 ),
+                NoteKind::Workflow => (
+                    "workflow",
+                    PRIORITY_MANDATORY_REMINDER,
+                    ContributionClass::Mandatory,
+                    ContributionLifetime::NextRequest,
+                    true,
+                ),
                 NoteKind::EmptyTurn => (
                     "empty-turn",
                     PRIORITY_MANDATORY_REMINDER - 30,
@@ -711,9 +702,6 @@ impl ContextContributor for QueuedNotesContributor {
                     ContributionLifetime::NextRequest,
                     true,
                 ),
-                // Lessons are injected durably via Conversation::ensure_lessons_digest so they
-                // remain in the cached conversation prefix.
-                NoteKind::Lessons => continue,
             };
             let idx = kind_counts.entry(kind_tag).or_insert(0);
             let id = if *idx == 0 {
@@ -737,11 +725,9 @@ impl ContextContributor for QueuedNotesContributor {
     }
 }
 
-/// Partition queued [`HarnessNote`]s into:
-/// - **durable notes** that MUST be pushed into `convo.messages` (e.g. `NoteKind::Lessons`, or
-///   turn-separator nudges when `convo.messages` ends with `Message::Assistant` so alternating-role
-///   providers never see two consecutive `Assistant` messages), and
-/// - **ephemeral notes** routed through the request-local contributor suffix pipeline.
+/// Keep turn separators in the conversation when the last message is from the assistant.
+/// Providers that require alternating roles need that boundary on subsequent requests.
+/// Other notes apply only to the current request.
 pub fn partition_turn_notes(
     convo: &Conversation,
     notes: Vec<HarnessNote>,
@@ -750,12 +736,14 @@ pub fn partition_turn_notes(
     let mut durable = Vec::new();
     let mut ephemeral = Vec::new();
     for note in notes {
-        let force_durable = matches!(note.kind, NoteKind::Lessons)
-            || (needs_user_separator
-                && matches!(
-                    note.kind,
-                    NoteKind::FinishRequired | NoteKind::EmptyTurn | NoteKind::ExitGate
-                ));
+        let force_durable = needs_user_separator
+            && matches!(
+                note.kind,
+                NoteKind::FinishRequired
+                    | NoteKind::EmptyTurn
+                    | NoteKind::ExitGate
+                    | NoteKind::Workflow
+            );
         if force_durable {
             durable.push(note);
         } else {
@@ -1015,10 +1003,9 @@ mod tests {
             vec![
                 HarnessNote::new(NoteKind::FinishRequired, "call finish"),
                 HarnessNote::new(NoteKind::Passive, "1 lead"),
-                HarnessNote::new(NoteKind::Lessons, "lesson digest"),
             ],
         );
-        assert_eq!(durable.len(), 2);
+        assert_eq!(durable.len(), 1);
         assert_eq!(ephemeral.len(), 1);
         assert_eq!(ephemeral[0].kind, NoteKind::Passive);
 

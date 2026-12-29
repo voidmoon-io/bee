@@ -36,12 +36,11 @@ impl Cache {
 
     /// The default location, or `None` when neither `XDG_CACHE_HOME` nor `HOME` is set.
     pub fn default_location() -> Option<Self> {
-        if let Some(x) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-            return Some(Self::new(PathBuf::from(x).join("bee").join("forge")));
-        }
-        std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(|h| Self::new(PathBuf::from(h).join(".cache/bee/forge")))
+        Some(Self::new(
+            bee_userspace::os::paths::Root::Cache
+                .current()?
+                .join("forge"),
+        ))
     }
 
     pub fn dir(&self) -> &Path {

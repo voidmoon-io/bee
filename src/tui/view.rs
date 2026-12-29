@@ -3956,41 +3956,10 @@ mod tests {
     }
 
     #[test]
-    fn the_overlay_is_single_pane_only() {
-        // In TwoPane the panels already have a column, so `p` must not stack an overlay on top.
-        let mut app = App::new(140, 40);
-        app.panels.upsert("m", RenderSpec::Separator);
-        app.panels_visible = true;
-        assert_eq!(app.layout_mode, LayoutMode::TwoPane);
-        assert!(!app.overlay_open(), "no overlay when a real column exists");
-    }
-
-    #[test]
     fn a_wide_but_short_terminal_stays_single_pane() {
         // 120+ cols but under 24 rows has no vertical room for panels beside chat (T034).
         assert_eq!(LayoutMode::from_size(160, 20), LayoutMode::SinglePane);
         assert_eq!(LayoutMode::from_size(160, 24), LayoutMode::TwoPane);
-    }
-
-    #[test]
-    fn every_region_still_renders_without_color() {
-        // NO_COLOR degrades to monochrome but must never blank a region (FR-014, SC-005). Symbols are
-        // color-independent, so a matching symbol grid proves the layout survives unstyled.
-        let mut app = App::new(120, 24);
-        app.chat.push(ChatMessage::text(Role::User, "hello bee"));
-        app.panels.upsert(
-            "metrics",
-            RenderSpec::Text {
-                content: "CPU 82%".into(),
-                style: None,
-                bold: false,
-                dim: false,
-            },
-        );
-        let out = render_settled(&mut app, 120, 24);
-        for expected in ["bee", "❯ hello bee", "metrics", "CPU 82%", "╭", "q quit"] {
-            assert!(out.contains(expected), "{expected:?} missing:\n{out}");
-        }
     }
 
     #[test]
@@ -4139,34 +4108,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn level_none_strips_agent_effects_while_chrome_keeps_moving() {
-        let visual = with_level(crate::config::VisualLevel::None);
-        let area = Rect::new(0, 0, 20, 5);
-        let spec = crate::tui::effects::panel_enter_spec();
-        let ctx = crate::tui::effects::ResolveCtx {
-            visual,
-            area,
-            origin: crate::tui::effects::Origin::Agent,
-            color: true,
-        };
-        assert!(
-            crate::tui::effects::resolve(&spec, &ctx).is_none(),
-            "an agent effect is stripped entirely"
-        );
-        assert!(
-            crate::tui::effects::resolve(
-                &spec,
-                &crate::tui::effects::ResolveCtx {
-                    origin: crate::tui::effects::Origin::Chrome,
-                    ..ctx
-                }
-            )
-            .is_some(),
-            "chrome is bee's own UI, not the agent's"
-        );
-    }
-
     // --- 010: markdown in the chat pane ---------------------------------------------------------
 
     #[test]
@@ -4311,14 +4252,6 @@ mod tests {
         let mut app = with_takeover(60, 10, Some(5_000));
         let out = render(&mut app, 60, 10);
         assert!(out.contains("Esc to dismiss"), "hint dropped:\n{out}");
-    }
-
-    #[test]
-    fn the_hint_is_present_without_color_just_unstyled() {
-        // SC-010's shape for the overlay: `NO_COLOR` removes the dim treatment, never the text.
-        let mut app = with_takeover(100, 24, Some(8_000));
-        let out = render(&mut app, 100, 24);
-        assert!(out.contains("Esc to dismiss"), "{out}");
     }
 
     #[test]

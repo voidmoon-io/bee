@@ -64,7 +64,25 @@ impl Driver {
                 .spec
                 .clone();
             registry.check_durable_compatibility(&spec, &self.compatibility)?;
-            let attempt = self.authorize(id).await?;
+            // Commit executor identity and authorization together. Recovery must be
+            // able to stop the original executor from the very first running snapshot.
+            let slot = if refusal.is_none() {
+                Some(sandbox.batch_slot()?)
+            } else {
+                None
+            };
+            if let Some(slot) = &slot {
+                if let Some(executor) = executor::Executor::capture(slot)? {
+                    self.active_mut().batch_executors.insert(id, executor);
+                }
+            }
+            let attempt = match self.authorize(id).await {
+                Ok(attempt) => attempt,
+                Err(error) => {
+                    self.active_mut().batch_executors.remove(&id);
+                    return Err(error);
+                }
+            };
             let parent = self.cursor_parent();
             presentation::start(
                 output,
@@ -78,12 +96,7 @@ impl Driver {
                 self.apply(Event::Completed { attempt, result }).await?;
                 continue;
             }
-            let slot = sandbox.batch_slot()?;
-            if let Some(executor) = executor::Executor::capture(&slot)? {
-                self.active_mut().batch_executors.insert(id, executor);
-                self.save().await?;
-            }
-            slots.push(slot);
+            slots.push(slot.expect("non-refused leaf has a slot"));
             admitted.push((attempt, spec.deadline_ms));
         }
         if admitted.is_empty() {
@@ -104,10 +117,11 @@ impl Driver {
         });
         // Poll every leaf concurrently, but publish completions in input order. A completed
         // prefix is durable even if a later sibling is interrupted.
-        let mut futures: futures_util::stream::FuturesOrdered<_> = futures.collect();
+        let mut futures = bee_orchestrator::children::ordered(futures.collect());
         let mut audits: std::collections::BTreeMap<u64, Vec<bee_core::AuditEvent>> =
             Default::default();
         let mut failure = None;
+        let mut unknown = Vec::new();
         for (attempt, _) in &admitted {
             let (result, duration_ms) = self
                 .wait(futures.next(), limit, output)
@@ -142,13 +156,27 @@ impl Driver {
                     })
                     .await?;
                 }
+                Err(crate::tools::durable::AdapterError::OutcomeUnknown(detail)) => {
+                    output.error(&format!(
+                        "operation {}: {detail}. Outcome unresolved",
+                        attempt.operation.0
+                    ));
+                    unknown.push(attempt.clone());
+                }
                 Err(error) => {
                     failure.get_or_insert(error);
                 }
             }
         }
         drop(futures);
+        let unresolved = unknown.first().map(|a| a.operation);
+        for attempt in unknown {
+            self.record_unknown(attempt).await?;
+        }
         self.reconcile_batch_executors().await?;
+        if let Some(id) = unresolved {
+            return Err(DriverError::Unresolved(id.0));
+        }
         match failure {
             Some(error) => Err(error.into()),
             None => Ok(()),

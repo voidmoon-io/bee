@@ -91,7 +91,6 @@ impl AgentStageExecutor for StubAgent {
             duration_ms: 1,
             error: None,
             transcript_path: None,
-            feedback: Vec::new(),
             exit_gate_unmet: Vec::new(),
         })
     }

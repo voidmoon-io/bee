@@ -22,7 +22,7 @@ use bee::render_spec::{
 };
 use bee::status::{StatusState, StatusUpdate};
 use bee::tools::ToolResult;
-use bee::tui::app::{update, App, ConsentModal};
+use bee::tui::app::{update, App};
 use bee::tui::chat::{ChatMessage, Role};
 use bee::tui::effects::Chrome;
 use bee::tui::events::SessionEvent;
@@ -382,15 +382,13 @@ pub fn run(theme_name: &str, out_dir: Option<&Path>, gif_path: Option<&Path>) ->
     rec.capture(&mut app, 14)?;
 
     // Operator Consent Modal: policy escalation request (explicitly bounded, operator decides)
-    app.consent = Some(ConsentModal {
-        lines: vec![
-            "Policy escalation requested by tool `read_file`:".into(),
-            "  + fs.read  /etc/ssl/certs/ca-bundle.crt  (within ceiling)".into(),
-            "  denied:    /etc/shadow  (outside ceiling — never grantable)".into(),
-            "".into(),
-            "Scope lease: current turn only · kernel policy reloads atomically".into(),
-        ],
-    });
+    app.ask_consent(vec![
+        "Policy escalation requested by tool `read_file`:".into(),
+        "  + fs.read  /etc/ssl/certs/ca-bundle.crt  (within ceiling)".into(),
+        "  denied:    /etc/shadow  (outside ceiling — never grantable)".into(),
+        "".into(),
+        "Scope lease: current turn only · kernel policy reloads atomically".into(),
+    ]);
     rec.capture(&mut app, 22)?;
     // Operator denies / dismisses modal
     app.consent = None;

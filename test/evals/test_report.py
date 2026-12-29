@@ -18,7 +18,7 @@ def fixture(root, mode='mock-pipeline-only'):
                 'provider_sha256': 'provider', 'corpus': 'endpoint', 'split': None,
                 'corpus_sha256': None, 'inventory_sha256': None, 'tasks': None,
                 'mode': mode, 'repeats': 1, 'turn_limit': 8, 'timeout_secs': 90,
-                'tools': ['bash', 'feedback'], 'finish': False, 'diagnostic_version': DIAGNOSTIC_VERSION}
+                'tools': ['bash'], 'finish': False, 'diagnostic_version': DIAGNOSTIC_VERSION}
     rows = []
     for case, expected in CASES.items():
         for arm in ('baseline', 'candidate'):
@@ -26,7 +26,7 @@ def fixture(root, mode='mock-pipeline-only'):
             directory.mkdir(parents=True)
             scenario = {'id': case, 'system_prompt': manifest['playbooks'][arm]['prompt'],
                         'task': 'Investigate http://127.0.0.1:1234/documents/alice',
-                        'turn_limit': 8, 'timeout_secs': 90, 'tools': ['bash', 'feedback'], 'finish': False}
+                        'turn_limit': 8, 'timeout_secs': 90, 'tools': ['bash'], 'finish': False}
             (directory / 'scenario.toml').write_text('[scenario]\n' + '\n'.join(f'{k} = {json.dumps(v)}' for k,v in scenario.items()))
             transcript = {'model_id': 'mock', 'status': {'status': 'completed'},
                           'turns': [{'assistant_text': json.dumps({'assessment': expected})}]}

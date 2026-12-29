@@ -1,0 +1,28 @@
+[[before]]
+name = "local-status"
+effect = "model"
+script = '''
+const message = inputs.envelope.payload.message;
+if (message.topic === "human::message" && message.payload.text === "/status") {
+    return {action: "reply", text: "Workflow ready"};
+}
+return {action: "continue"};
+'''
+
+[[before]]
+name = "shell-policy"
+effect = "tool"
+script = '''
+const call = inputs.envelope.payload.call;
+if (call.name === "bash") return {action: "stop", reason: "Shell calls disabled"};
+return {action: "continue"};
+'''
+
+[[before]]
+name = "review-draft"
+effect = "reply"
+script = '''
+const message = inputs.envelope.payload.message;
+if (message.payload.text === "draft") return {action: "steer", text: "Revise the draft."};
+return {action: "continue"};
+'''

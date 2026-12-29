@@ -594,42 +594,6 @@ async fn a_plugin_past_the_nesting_limit_is_a_tool_error() {
     assert_eq!(count.load(Ordering::SeqCst), 0);
 }
 
-#[cfg(feature = "legacy-python")]
-#[tokio::test]
-async fn a_python_script_calls_a_typescript_plugin() {
-    let root = tempfile::tempdir().unwrap();
-    let dir = plugin_dir(root.path(), TWICE);
-    let session = open(root.path(), None).await;
-    let count = Arc::new(AtomicUsize::new(0));
-    let mut reg = registry(&session, &dir, Origin::User, count.clone(), Arc::default());
-    let model = codemode_model_with(json!({
-        "language": "python",
-        "source": "r = call_tool('read_twice', {'tag': 'p'})\nr['data']",
-    }));
-    let (report, _) = session
-        .run(
-            "request",
-            Some("go"),
-            "system",
-            limits(),
-            &model,
-            &mut reg,
-            &mut Sandbox::host(vec![]),
-            &Output,
-            None,
-        )
-        .await
-        .unwrap();
-    let last = report.turns[0].calls.last().unwrap();
-    let body: Value = serde_json::from_str(&last.result.content).unwrap();
-    assert_eq!(
-        body["value"],
-        json!({"tag": "p", "reads": ["1", "2"]}),
-        "{}",
-        last.result.content
-    );
-}
-
 /// Turn the plugin in `dir` into a subprocess plugin with the same name, schema and effect.
 fn make_subprocess(dir: &Path, script: &str) {
     use std::os::unix::fs::PermissionsExt;

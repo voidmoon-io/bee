@@ -43,9 +43,11 @@ const CAPTURE_CAP: usize = MAX_GUIDANCE_BYTES + 4096;
 /// Operator guidance path under user configuration: `$XDG_CONFIG_HOME/bee/AGENTS.md` when
 /// `XDG_CONFIG_HOME` is set and non-empty, else `$HOME/.config/bee/AGENTS.md`.
 pub fn resolve_operator_guidance_path() -> Option<PathBuf> {
-    let xdg = std::env::var_os("XDG_CONFIG_HOME");
-    let home = std::env::var_os("HOME");
-    resolve_operator_guidance_path_from(xdg.as_deref(), home.as_deref())
+    Some(
+        bee_userspace::os::paths::Root::Config
+            .current()?
+            .join("AGENTS.md"),
+    )
 }
 
 /// Pure path resolver for [`resolve_operator_guidance_path`], parameterized for unit tests so
@@ -54,16 +56,10 @@ pub fn resolve_operator_guidance_path_from(
     xdg_config_home: Option<&OsStr>,
     home: Option<&OsStr>,
 ) -> Option<PathBuf> {
-    if let Some(xdg) = xdg_config_home {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("bee").join("AGENTS.md"));
-        }
-    }
-    let home = home.filter(|h| !h.is_empty())?;
+    use bee_userspace::os::paths::{Platform, Root};
     Some(
-        PathBuf::from(home)
-            .join(".config")
-            .join("bee")
+        Root::Config
+            .resolve(Platform::Linux, xdg_config_home, home)?
             .join("AGENTS.md"),
     )
 }

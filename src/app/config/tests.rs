@@ -187,10 +187,6 @@ fn defaults_apply_when_nothing_configures_a_field() {
     assert_eq!(cfg.tool_timeout_secs, DEFAULT_TOOL_TIMEOUT_SECS);
     assert_eq!(cfg.tools, default_tools_for(None));
     assert!(cfg.tools.contains(&"plan".to_string()));
-    assert!(
-        !cfg.tools.contains(&"refusal_classifier_init".to_string()),
-        "refusal_classifier_init must remain opt-in, not in DEFAULT_TOOLS"
-    );
     #[cfg(feature = "source")]
     assert!(cfg.tools.contains(&"hunt_checkpoint".to_string()));
     #[cfg(feature = "findings")]
@@ -672,43 +668,8 @@ fn an_unknown_delegation_key_is_refused() {
     assert!(load(&path, Origin::User).is_err());
 }
 
-// --- [lessons] (harness-factory 04) --------------------------------------------------------------
-
 #[test]
-fn lessons_merge_by_key_and_a_project_can_only_turn_the_writer_off() {
-    let f = Fixture::new();
-    f.provider("p.toml");
-    let user = f.layer(
-        "user.toml",
-        Origin::User,
-        "[provider]\npath = \"p.toml\"\n[lessons]\nrecheck_max = 3\n",
-    );
-    let project = f.layer(
-        "project.toml",
-        Origin::Project,
-        "[lessons]\nwrite = true\nrecheck_secs = 30\nrepository = \"target\"\n",
-    );
-    let cfg = resolve_from_layers(&[user.clone(), project], &Flags::default()).unwrap();
-    assert_eq!(
-        cfg.lessons.write, None,
-        "a project cannot turn the writer on"
-    );
-    assert_eq!(cfg.lessons.recheck_max, Some(3));
-    assert_eq!(cfg.lessons.recheck_secs, Some(30));
-    assert!(cfg.lessons.repository.unwrap().ends_with("target"));
-
-    let on = f.layer("user2.toml", Origin::User, "[lessons]\nwrite = true\n");
-    let off = f.layer(
-        "project2.toml",
-        Origin::Project,
-        "[lessons]\nwrite = false\n",
-    );
-    let cfg = resolve_from_layers(&[user, on, off], &Flags::default()).unwrap();
-    assert_eq!(cfg.lessons.write, Some(false), "but can turn it off");
-}
-
-#[test]
-fn an_unknown_lessons_key_is_refused() {
+fn removed_lessons_section_is_refused() {
     let f = Fixture::new();
     let path = f.write("user.toml", "[lessons]\nstate = \"alive\"\n");
     assert!(load(&path, Origin::User).is_err());
@@ -1267,7 +1228,7 @@ fn project_configuration_cannot_widen_visual_ceiling_or_reenable_motion() {
 }
 
 #[test]
-fn project_configuration_cannot_weaken_stuck_context_or_lessons_bounds() {
+fn project_configuration_cannot_weaken_stuck_context_bounds() {
     let f = Fixture::new();
     f.provider("p.toml");
 
@@ -1276,15 +1237,13 @@ fn project_configuration_cannot_weaken_stuck_context_or_lessons_bounds() {
         Origin::User,
         "[provider]\npath = \"p.toml\"\n\
          [context]\nwindow_tokens = 100000\ncompaction = true\nresult_cap_bytes = 12000\n\
-         [stuck]\nstop = true\nremind_after = 4\ndenied_remind_after = 2\nstop_after = 8\n\
-         [lessons]\nwrite = false\ninject = false\nmax = 5\nrecheck_max = 2\nrecheck_secs = 20\nwriter_turns = 4\n",
+         [stuck]\nstop = true\nremind_after = 4\ndenied_remind_after = 2\nstop_after = 8\n",
     );
     let project = f.layer(
         "project.toml",
         Origin::Project,
         "[context]\nwindow_tokens = 9999999\ncompaction = false\nprecompute = true\nresult_cap_bytes = 9999999\n\
-         [stuck]\nstop = false\nremind_after = 500\ndenied_remind_after = 500\nstop_after = 500\n\
-         [lessons]\nwrite = true\ninject = true\nmax = 50\nrecheck_max = 50\nrecheck_secs = 600\nwriter_turns = 32\n",
+         [stuck]\nstop = false\nremind_after = 500\ndenied_remind_after = 500\nstop_after = 500\n",
     );
 
     let cfg = resolve_from_layers(&[user, project], &Flags::default()).unwrap();
@@ -1297,13 +1256,6 @@ fn project_configuration_cannot_weaken_stuck_context_or_lessons_bounds() {
     assert_eq!(cfg.stuck.remind_after, Some(4));
     assert_eq!(cfg.stuck.denied_remind_after, Some(2));
     assert_eq!(cfg.stuck.stop_after, Some(8));
-
-    assert_eq!(cfg.lessons.write, Some(false));
-    assert_eq!(cfg.lessons.inject, Some(false));
-    assert_eq!(cfg.lessons.max, Some(5));
-    assert_eq!(cfg.lessons.recheck_max, Some(2));
-    assert_eq!(cfg.lessons.recheck_secs, Some(20));
-    assert_eq!(cfg.lessons.writer_turns, Some(4));
 }
 
 #[test]

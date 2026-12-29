@@ -1,20 +1,15 @@
-//! Bounded multi-runtime script execution for Bee codemode.
+//! Bounded TypeScript script execution for Bee codemode.
 //!
-//! TypeScript via PsychoScript (`bee psychoscript-worker`) is the primary runtime, with erasable
+//! TypeScript via PsychoScript (`bee psychoscript-worker`) is the runtime, with erasable
 //! TypeScript syntax, zero ambient host authority, `tools.<name>(args)` namespace bindings, native
 //! `Promise.all` atomic batching, and serializable suspend/resume checkpoints.
 //!
-//! Monty Python (`bee python-worker`, `crate::python`) remains available as a deprecated legacy
-//! fallback for older scripts, visual render scripts, workflows, and triggers.
-
 pub mod psychoscript;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[cfg(feature = "legacy-python")]
-pub(crate) use bee_script::script_data_limits;
-#[cfg(any(feature = "legacy-python", test))]
+#[cfg(test)]
 pub(crate) use bee_script::{parse_pipeline_spec, parse_query_all_option};
 pub use bee_script::{
     ProposedCall, Request, Response, MAX_BATCH_CALLS, MAX_CHECKPOINT, MAX_OUTPUT_BYTES, MAX_SOURCE,
@@ -25,7 +20,7 @@ pub(crate) const MAX_FRAME: usize = 24 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScriptLanguage {
-    /// Primary codemode runtime: erasable TypeScript / JavaScript in PsychoScript.
+    /// Codemode runtime: erasable TypeScript / JavaScript in PsychoScript.
     #[default]
     #[serde(
         alias = "ts",
@@ -34,77 +29,45 @@ pub enum ScriptLanguage {
         alias = "psychoscript"
     )]
     TypeScript,
-    /// Deprecated legacy runtime: Monty Python subset.
-    #[serde(alias = "py")]
-    Python,
 }
 
 impl ScriptLanguage {
     /// Parse a language tag from tool arguments (`"ts"`, `"typescript"`, `"js"`, `"javascript"`,
-    /// `"psychoscript"`, `"python"`, `"py"`). Defaults to [`ScriptLanguage::TypeScript`].
+    /// `"psychoscript"`). Defaults to [`ScriptLanguage::TypeScript`].
     pub fn parse(raw: Option<&str>) -> Result<Self, String> {
         match raw.map(str::trim).filter(|s| !s.is_empty()) {
             None | Some("ts" | "typescript" | "js" | "javascript" | "psychoscript") => {
                 Ok(Self::TypeScript)
             }
-            Some("python" | "py") => Ok(Self::Python),
-            Some(other) => Err(format!(
-                "unsupported codemode language '{other}'; use 'ts' (default) or 'python' (deprecated)"
-            )),
+            Some("python" | "py") => Err(PYTHON_REMOVED.into()),
+            Some(other) => Err(format!("unsupported script language '{other}'; use 'ts'")),
         }
     }
 
-    /// Whether this language is deprecated in favor of TypeScript.
-    pub const fn is_deprecated(self) -> bool {
-        matches!(self, Self::Python)
-    }
-
-    /// Stable runtime identifier stored in durable script checkpoints.
-    pub const fn runtime_id(self) -> &'static str {
-        match self {
-            Self::TypeScript => psychoscript::RUNTIME_ID,
-            Self::Python => PYTHON_RUNTIME_ID,
+    /// Reject removed script files even when a caller supplies a language override.
+    pub fn for_file(raw: Option<&str>, path: Option<&std::path::Path>) -> Result<Self, String> {
+        if path
+            .and_then(std::path::Path::extension)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
+        {
+            return Err(PYTHON_REMOVED.into());
         }
-    }
-
-    /// Recover the language from a durable checkpoint's `runtime` field.
-    pub fn from_runtime_id(runtime: &str) -> Option<Self> {
-        if runtime == psychoscript::RUNTIME_ID || runtime.starts_with("psychoscript-") {
-            Some(Self::TypeScript)
-        } else if runtime == PYTHON_RUNTIME_ID || runtime.starts_with("monty-") {
-            Some(Self::Python)
-        } else {
-            None
-        }
+        Self::parse(raw)
     }
 
     /// Short display label for TUI/transcript summaries.
     pub const fn label(self) -> &'static str {
         match self {
             Self::TypeScript => "ts",
-            Self::Python => "python",
         }
     }
 }
 
-/// Runtime identifier of the Monty Python worker. Defined here, not in `crate::python`, because
-/// durable fingerprints and checkpoint recovery name it in every build, with or without the
-/// `legacy-python` feature.
-pub const PYTHON_RUNTIME_ID: &str = "monty-1.7.0/bee-python-3/cbor-17";
-
-/// What a Python script gets from a build without the `legacy-python` feature.
-#[cfg(not(feature = "legacy-python"))]
-pub const PYTHON_UNAVAILABLE: &str = "Python scripts are deprecated and this build has no Python \
-     runtime: rewrite the script in TypeScript (the default), or use a bee built with \
-     `--features legacy-python`";
+const PYTHON_REMOVED: &str = "embedded Python was removed; rewrite this script in TypeScript";
 /// Offline syntax/compile check with zero execution.
 pub fn compile_check(lang: ScriptLanguage, source: &str) -> Result<(), String> {
     match lang {
         ScriptLanguage::TypeScript => psychoscript::compile_check(source),
-        #[cfg(feature = "legacy-python")]
-        ScriptLanguage::Python => crate::python::compile_check(source),
-        #[cfg(not(feature = "legacy-python"))]
-        ScriptLanguage::Python => Err(PYTHON_UNAVAILABLE.into()),
     }
 }
 
@@ -116,13 +79,6 @@ pub async fn execute(
 ) -> Result<Response, String> {
     match lang {
         ScriptLanguage::TypeScript => Box::pin(psychoscript::execute(request, sandbox)).await,
-        #[cfg(feature = "legacy-python")]
-        ScriptLanguage::Python => Box::pin(crate::python::execute(request, sandbox)).await,
-        #[cfg(not(feature = "legacy-python"))]
-        ScriptLanguage::Python => {
-            let _ = (request, sandbox);
-            Err(PYTHON_UNAVAILABLE.into())
-        }
     }
 }
 
@@ -272,7 +228,7 @@ fn one_line_summary(desc: &str) -> String {
 fn known_return_data_type(name: &str) -> &'static str {
     match name {
         // Core file & search tools
-        "read_file" => "{ path: string; next_offset?: number | null }",
+        "read_file" => "{ path: string; next_offset?: number | null; sha256?: string | null }",
         "write_file" | "edit_file" | "ensure_line" => "{ path: string; changed: boolean }",
         "list_directory" => "{ path: string; entries: string[] }",
         "glob" => "{ pattern: string; path: string; paths: string[]; count: number }",
@@ -419,7 +375,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn language_parsing_defaults_to_typescript_and_marks_python_deprecated() {
+    fn language_parsing_defaults_to_typescript_and_rejects_python() {
         assert_eq!(ScriptLanguage::parse(None), Ok(ScriptLanguage::TypeScript));
         assert_eq!(
             ScriptLanguage::parse(Some("ts")),
@@ -433,13 +389,22 @@ mod tests {
             ScriptLanguage::parse(Some("js")),
             Ok(ScriptLanguage::TypeScript)
         );
-        assert!(!ScriptLanguage::TypeScript.is_deprecated());
         assert_eq!(
             ScriptLanguage::parse(Some("python")),
-            Ok(ScriptLanguage::Python)
+            Err(PYTHON_REMOVED.into())
         );
-        assert!(ScriptLanguage::Python.is_deprecated());
+
         assert!(ScriptLanguage::parse(Some("ruby")).is_err());
+    }
+
+    #[test]
+    fn removed_script_files_are_rejected_even_with_an_override() {
+        for tag in [None, Some("ts")] {
+            assert_eq!(
+                ScriptLanguage::for_file(tag, Some(std::path::Path::new("stage.PY"))),
+                Err(PYTHON_REMOVED.into())
+            );
+        }
     }
 
     #[test]
@@ -458,7 +423,7 @@ mod tests {
         }];
         let dts = render_ts_catalog(&schemas);
         assert!(dts.contains(
-            "read_file(args: { offset?: number; path: string }): Promise<ToolResult<{ path: string; next_offset?: number | null }>>;"
+            "read_file(args: { offset?: number; path: string }): Promise<ToolResult<{ path: string; next_offset?: number | null; sha256?: string | null }>>;"
         ));
         assert!(dts.contains("declare const data: {"));
         assert!(dts.contains("extract(pattern: string, input: string"));

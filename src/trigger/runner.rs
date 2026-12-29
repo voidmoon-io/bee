@@ -2,8 +2,7 @@
 //! nonced `<untrusted-data>` framed wake dispatch (MOON-344).
 
 use std::future::Future;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -17,7 +16,7 @@ use crate::workflow::{
 };
 
 use super::cron::CronSchedule;
-use super::probe::{run_probe_with_hooks, ProbeRunConfig, ProbeToolCall};
+use super::probe::{ProbeRunConfig, ProbeToolCall};
 use super::spec::TriggerSpec;
 use super::store::{
     DeadLetterEntry, TickHistoryEntry, TickOutcomeKind, TriggerState, TriggerStore,
@@ -62,6 +61,8 @@ impl Default for TickOptions {
 /// suppressed by cooldown or rate limits.
 #[derive(Debug, Clone, Serialize)]
 pub struct WakeContext {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow_run_id: Option<String>,
     pub trigger_name: String,
     pub reason: Option<String>,
     pub dedup_key: Option<String>,
@@ -125,6 +126,9 @@ pub async fn execute_workflow_wake(
     let (wf_spec, wf_dir) =
         WorkflowSpec::from_path(workflow_path).map_err(|e| format!("wake.workflow error: {e}"))?;
     opts.workflow_dir = wf_dir;
+    if let Some(id) = &wake_ctx.workflow_run_id {
+        opts.run_id = Some(id.clone());
+    }
     opts.trigger_context = Some(wake_ctx.to_workflow_trigger_context());
     let report = run_workflow(&wf_spec, &opts)
         .await
@@ -164,7 +168,7 @@ pub enum TickOutcome {
     LockStuck {
         /// Seconds since the holder took the lock.
         held_secs: u64,
-        /// Process that took the lock, as recorded in the lock file.
+        /// Process that took the lock, as recorded in the journal.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         holder_pid: Option<u32>,
         threshold_secs: u64,
@@ -275,15 +279,13 @@ pub struct TickReport {
     pub probe_receipts: Vec<String>,
     pub consecutive_failures: u32,
     pub failure_alert: bool,
-    /// True when the event payload for this tick was persisted to `dlq.jsonl` (event-driven
+    /// True when the event payload for this tick was persisted to the dead-letter queue (event-driven
     /// `ProbeFailed`, `WakeFailed`, `SkippedBusy`, `LockStuck`, or `Suppressed` by `rate_limit`
     /// or `backoff`).
     #[serde(default)]
     pub dead_lettered: bool,
-    /// Records of this tick that could not be written after its outcome and `state.json` were
-    /// committed: a history row, a dead-letter entry, or the wake marker. The outcome above
-    /// stands and must not be recorded again as a failed tick; these say what the audit trail
-    /// (or, for a dead-letter entry, the event's safety net) is missing.
+    /// An audit history insert failed. The outcome stands and must not be
+    /// recorded again as a failed tick.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub record_warnings: Vec<String>,
 }
@@ -365,165 +367,110 @@ pub fn check_schedule_due(
         return Ok(None);
     };
     let schedule = CronSchedule::parse(schedule_expr)?;
-    let now_minute = now.unix_timestamp().div_euclid(60);
-    if !schedule.matches(now)
-        || state
-            .last_schedule_minute
-            .is_some_and(|last| last >= now_minute)
+    if schedule
+        .due(now, Some(now), state.last_schedule_minute)
+        .is_none()
     {
         return Ok(Some(schedule_expr.clone()));
     }
     Ok(None)
 }
 
-/// First retry delay after a failed wake, in seconds.
-pub const WAKE_BACKOFF_BASE_SECS: u64 = 60;
-/// Upper bound on the retry delay after repeated failed wakes, in seconds.
-pub const WAKE_BACKOFF_MAX_SECS: u64 = 3600;
-
-/// Minimum seconds between a failed wake and its retry: 60s, doubling per consecutive failed
-/// wake, capped at one hour. Zero when no wake has failed.
-pub fn wake_backoff_secs(consecutive_wake_failures: u32) -> u64 {
-    match consecutive_wake_failures {
-        0 => 0,
-        n => WAKE_BACKOFF_BASE_SECS
-            .saturating_mul(1u64 << (n - 1).min(16))
-            .min(WAKE_BACKOFF_MAX_SECS),
-    }
-}
+use bee_orchestrator::trigger::{clamp_future_timestamps, Decision, WakeLimits};
+pub use bee_orchestrator::trigger::{
+    wake_backoff_secs, WAKE_BACKOFF_BASE_SECS, WAKE_BACKOFF_MAX_SECS,
+};
 
 /// How long another tick may hold the tick lock before a tick that finds it held reports
 /// [`TickOutcome::LockStuck`] instead of an ordinary [`TickOutcome::SkippedBusy`]. Generous on
 /// purpose: a wake is a whole model episode or workflow and may legitimately run for hours.
 pub const TICK_LOCK_STUCK_SECS: u64 = 6 * 3600;
 
-/// What the holder of the tick lock writes into the lock file, for the ticks that find it held
-/// and for the next holder.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TickLockInfo {
-    /// Process that took the lock.
-    pub pid: u32,
-    /// When it took the lock (Unix seconds, from the tick's `now`).
-    pub taken_unix: i64,
-    /// Set just before a wake starts and cleared once its result is recorded. A value found by
-    /// the next holder means that wake never concluded: its process was killed or its tick was
-    /// aborted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wake_started_unix: Option<i64>,
-}
-
-fn tick_lock_path(store: &TriggerStore) -> PathBuf {
-    // Must name the file `TriggerStore::lock` locks, so both kinds of holder exclude each other.
-    store.dir().join(".trigger.lock")
-}
-
-/// Read what the current (or last) holder of the tick lock recorded. `None` when the file is
-/// missing, empty (a holder that records nothing, such as [`TriggerStore::lock`]) or mid-rewrite.
+pub use bee_orchestrator::journal::triggers::TickLockInfo;
 pub fn read_tick_lock_info(store: &TriggerStore) -> Option<TickLockInfo> {
-    let bytes = std::fs::read(tick_lock_path(store)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    store.owner().ok().filter(|i| i.pid != 0)
 }
-
-fn write_tick_lock_info(mut file: &std::fs::File, info: &TickLockInfo) -> std::io::Result<()> {
-    use std::io::{Seek, SeekFrom, Write};
-    let bytes = serde_json::to_vec(info).map_err(std::io::Error::other)?;
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(&bytes)?;
-    file.set_len(bytes.len() as u64)?;
-    file.sync_data()
-}
-
-/// Proof that this process holds the per-trigger tick lock. Released on drop.
 #[derive(Debug)]
 pub struct TickLock {
-    file: std::fs::File,
-    info: Mutex<TickLockInfo>,
+    _lease: super::store::TriggerLock,
+    store: TriggerStore,
 }
-
 impl TickLock {
-    /// Start time of a wake that a previous holder began and never concluded, if any.
-    pub fn interrupted_wake(&self) -> Option<i64> {
-        self.info
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .wake_started_unix
-    }
-
-    /// Record in the lock file that a wake is starting (`Some`) or has concluded (`None`).
-    fn set_wake_started(&self, started_unix: Option<i64>) -> Result<(), String> {
-        let mut info = self.info.lock().unwrap_or_else(|e| e.into_inner());
-        info.wake_started_unix = started_unix;
-        write_tick_lock_info(&self.file, &info)
-            .map_err(|e| format!("cannot update trigger lock file: {e}"))
+    fn interrupted_wake(&self) -> Result<Option<i64>, String> {
+        Ok(self.store.owner()?.wake_started_unix)
     }
 }
-
-impl Drop for TickLock {
-    /// Unlock explicitly instead of leaving it to `close`. An `flock` belongs to the open file
-    /// description, and a child forked by another thread holds a copy of that description until
-    /// it execs; closing our descriptor alone would leave the trigger locked for that long, and
-    /// the next tick would wrongly find it busy.
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        crate::dirfd::flock_unlock(&self.file);
-        #[cfg(not(unix))]
-        let _ = &self.file;
-    }
-}
-
-/// [`try_lock_tick_at`] stamped with the wall clock.
 pub fn try_lock_tick(store: &TriggerStore) -> Result<Option<TickLock>, String> {
     try_lock_tick_at(store, OffsetDateTime::now_utc())
 }
-
-/// Take the per-trigger tick lock without waiting. `Ok(None)` means another tick of this trigger
-/// is in progress (in this process or another one).
-///
-/// This is the same advisory lock as [`TriggerStore::lock`], taken with `LOCK_NB`: a tick that
-/// overlaps a long wake gives up at once, where a blocking lock queues one process per cron
-/// minute and then runs each of them with the timestamp it captured before waiting.
-///
-/// The holder writes a [`TickLockInfo`] into the lock file, stamped with `now`, so that a tick
-/// finding the lock held can tell a short overlap from a holder that has been stuck for hours
-/// (see [`busy_report`]).
-///
-/// **Not on Unix:** no lock is taken at all. This always returns `Ok(Some(_))`, overlapping
-/// ticks are not excluded, and neither `SkippedBusy` nor `LockStuck` is ever reported.
 pub fn try_lock_tick_at(
     store: &TriggerStore,
     now: OffsetDateTime,
 ) -> Result<Option<TickLock>, String> {
-    let path = tick_lock_path(store);
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)
-        .map_err(|e| format!("cannot open trigger lock '{}': {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-        if !crate::dirfd::try_flock_exclusive(&file)
-            .map_err(|err| format!("cannot lock trigger state '{}': {err}", path.display()))?
-        {
-            return Ok(None);
-        }
+    Ok(store
+        .begin_tick(now.unix_timestamp())?
+        .map(|lease| TickLock {
+            _lease: lease,
+            store: store.clone(),
+        }))
+}
+
+pub(super) fn recover_delivery(
+    spec: &TriggerSpec,
+    store: &TriggerStore,
+    now: OffsetDateTime,
+) -> Result<(), String> {
+    if store.owner()?.wake_started_unix.is_some() {
+        let lock = try_lock_tick_at(store, now)?
+            .ok_or("interrupted delivery still has an active owner")?;
+        recover_wake(
+            spec,
+            store,
+            &lock,
+            &mut store.load_state()?,
+            now.unix_timestamp(),
+        )?;
     }
-    // A wake marker left by the previous holder outlives it: carry it over until a tick has
-    // accounted for it.
-    let info = TickLockInfo {
-        pid: std::process::id(),
-        taken_unix: now.unix_timestamp(),
-        wake_started_unix: read_tick_lock_info(store).and_then(|prev| prev.wake_started_unix),
-    };
-    // Best effort: the lock itself is what excludes other ticks.
-    let _ = write_tick_lock_info(&file, &info);
-    Ok(Some(TickLock {
-        file,
-        info: Mutex::new(info),
-    }))
+    Ok(())
+}
+
+fn recover_wake(
+    spec: &TriggerSpec,
+    store: &TriggerStore,
+    lock: &TickLock,
+    state: &mut TriggerState,
+    now_unix: i64,
+) -> Result<Vec<String>, String> {
+    if let Some(started_unix) = lock.interrupted_wake()? {
+        let handoff = store.handoff()?;
+        if let Some(h) = &handoff {
+            match store.workflows().load(&h.run) {
+                Ok(run) if run.status==WorkflowRunStatus::Running=>return Err(format!("interrupted workflow {} requires reconciliation or resume before the next tick",h.run)),
+                Ok(run) if matches!(run.status,WorkflowRunStatus::Completed|WorkflowRunStatus::Blocked)=>{
+                    *state=h.success.clone();
+                    let mut row=history_row(spec,now_unix,TickOutcomeKind::Woken,state);
+                    row.workflow_run_id=Some(h.run.clone());
+                    row.workflow_status=Some(if run.status==WorkflowRunStatus::Completed{"completed"}else{"blocked"}.into());
+                    row.wake_status=row.workflow_status.clone();
+                    row.llm_called=run.total_llm_calls>0;
+                    return Ok(store.settle_interrupted(state,&row)?.warnings);
+                }
+                Ok(_)|Err(bee_orchestrator::workflow::execution::CheckpointError::NotFound(_))=>{},
+                Err(e)=>return Err(e.to_string()),
+            }
+        }
+        state.fail_wake();
+        let mut row = history_row(spec, now_unix, TickOutcomeKind::WakeFailed, state);
+        row.workflow_run_id = handoff.map(|h| h.run);
+        row.llm_called = true;
+        row.wake_status = Some("interrupted".into());
+        row.error = Some(format!(
+                "the wake started at {started_unix} never concluded: its process was killed or its tick was aborted"
+            ));
+        return Ok(store.settle_interrupted(state, &row)?.warnings);
+    }
+
+    Ok(vec![])
 }
 
 /// Fail closed unless an explicitly named incoming event is the one this trigger subscribes to.
@@ -591,55 +538,13 @@ fn history_row(
     }
 }
 
-/// What [`persist_tick`] wrote besides `state.json`.
-#[derive(Debug, Default)]
-struct Recorded {
-    /// True when a dead-letter entry was asked for and written.
-    dead_lettered: bool,
-    /// Writes that failed after the state was committed.
-    warnings: Vec<String>,
-}
-
-/// Write one tick's records: state, then the dead-letter entry, then the history row.
-///
-/// `Err` means the state could not be committed, and then nothing else is written: the tick has
-/// no recorded outcome and its caller records it with [`record_tick_error`], which also keeps the
-/// event. Once the state is committed the outcome stands. A dead-letter or history write that
-/// fails after that is returned as a warning, never as `Err`: treating it as a failed tick would
-/// count a second failure and dead-letter the same event again, or dead-letter an event whose
-/// wake succeeded. Both writes are attempted, so an unwritable `history.jsonl` cannot cost the
-/// event its dead-letter entry.
-fn persist_tick(
-    store: &TriggerStore,
-    state: &TriggerState,
-    history: &TickHistoryEntry,
-    dlq: Option<&DeadLetterEntry>,
-) -> Result<Recorded, String> {
-    store.save_state(state)?;
-    let mut recorded = Recorded::default();
-    if let Some(entry) = dlq {
-        match store.append_dlq(entry) {
-            Ok(()) => recorded.dead_lettered = true,
-            Err(e) => recorded
-                .warnings
-                .push(format!("event NOT dead-lettered ({}): {e}", entry.reason)),
-        }
-    }
-    if let Err(e) = store.append_history(history) {
-        recorded
-            .warnings
-            .push(format!("history row not written: {e}"));
-    }
-    Ok(recorded)
-}
-
 /// Report for a tick that found another tick of the same trigger in progress. Nothing ran and
 /// no state was written; an event carried by this tick is dead-lettered so it is not lost.
 ///
 /// An ordinary overlap is [`TickOutcome::SkippedBusy`]. When the holder took the lock more than
 /// [`TICK_LOCK_STUCK_SECS`] before `opts.now`, the report is [`TickOutcome::LockStuck`] with
 /// `failure_alert` set, and a history row says so: a hung holder would otherwise make every tick
-/// succeed silently. `state.json` belongs to the holder and is left alone, so the persisted
+/// succeed silently. Trigger state belongs to the holder and is left alone, so the persisted
 /// `consecutive_failures` does not move; the alert is carried by the report and the history row.
 pub fn busy_report(
     spec: &TriggerSpec,
@@ -703,9 +608,12 @@ pub fn busy_report(
 pub fn schedule_skip_report(
     spec: &TriggerSpec,
     store: &TriggerStore,
-    _lock: &TickLock,
+    lock: &TickLock,
     opts: &TickOptions,
 ) -> Result<Option<TickReport>, String> {
+    if lock.store.dir() != store.dir() {
+        return Err("tick lease belongs to a different trigger store".into());
+    }
     let state = store.load_state()?;
     let due_at = opts.scheduled_for.unwrap_or(opts.now);
     Ok(
@@ -728,14 +636,14 @@ pub fn schedule_skip_report(
 /// What [`record_tick_error`] managed to persist.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TickErrorRecord {
-    /// Persisted `consecutive_failures` after the bump, when `state.json` could be updated.
+    /// Persisted `consecutive_failures` after the bump, when trigger state could be updated.
     pub consecutive_failures: Option<u32>,
-    /// True when the tick's event payload was written to `dlq.jsonl`.
+    /// True when the tick's event payload was written to the dead-letter queue.
     pub dead_lettered: bool,
 }
 
 /// Record a tick that ended in `Err` instead of a [`TickReport`] (unreadable policy, probe
-/// session setup failure, corrupt or unwritable `state.json`): dead-letter its event and bump
+/// session setup failure, corrupt or unwritable trigger state): dead-letter its event and bump
 /// the persisted failure counter. Only for an `Err`: a tick that returned a report has recorded
 /// its own outcome, even when the report carries `record_warnings`. Best effort by design, because the failure being recorded may be
 /// the state directory itself; the caller still has to surface `error`.
@@ -752,20 +660,17 @@ pub fn record_tick_error(
         return record;
     }
     let now_unix = opts.now.unix_timestamp();
-    if is_event_tick(spec, opts) {
-        let entry = dlq_row(spec, opts, now_unix, "tick_error", Some(error.to_string()));
-        record.dead_lettered = store.append_dlq(&entry).is_ok();
-    }
-    // Only under the lock: a tick that is still running owns `state.json`.
-    if let Ok(Some(_lock)) = try_lock_tick(store) {
-        if let Ok(mut state) = store.load_state() {
-            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-            state.last_tick_unix = Some(now_unix);
-            if store.save_state(&state).is_ok() {
-                record.consecutive_failures = Some(state.consecutive_failures);
-            }
+    let entry = is_event_tick(spec, opts)
+        .then(|| dlq_row(spec, opts, now_unix, "tick_error", Some(error.to_string())));
+    if let Ok(Some(_lease)) = store.acquire(false) {
+        if let Ok(Some(count)) = store.fail_tick(now_unix, entry.as_ref()) {
+            record.consecutive_failures = Some(count);
+            record.dead_lettered = entry.is_some();
+            return record;
         }
     }
+    // A busy or unreadable cursor must not prevent preserving the delivery.
+    record.dead_lettered = entry.is_some_and(|row| store.append_dlq(&row).is_ok());
     record
 }
 
@@ -801,7 +706,7 @@ where
 /// Execute one trigger tick with the tick lock already held (take it with [`try_lock_tick`]
 /// before building the probe session):
 /// 1. Check cron schedule match and per-minute guard (unless `opts.force` or event trigger).
-/// 2. Run the zero-LLM script probe via [`run_probe_with_hooks`].
+/// 2. Run the zero-LLM script probe through the workflow engine.
 /// 3. Apply retry backoff, dedup cooldown and sliding rate-window checks.
 /// 4. ONLY if `wake == true` and not suppressed (and not `dry_run`), count the wake against the
 ///    cooldown and rate window, persist that, and then invoke `wake_fn`.
@@ -810,13 +715,13 @@ where
 /// A wake is counted before it runs, as a failure until it reports otherwise. A wake that fails,
 /// or that never returns because the process died, is therefore still rate-limited and backed
 /// off, and `cursor_state` stays put so its condition is retried instead of dropped. A wake that
-/// never returned is also found by the next tick (through the marker in the lock file) and
+/// never returned is also found by the next tick (through the marker in the journal) and
 /// counted in `consecutive_failures`, so a wake that keeps killing its process reaches the
 /// failure alert.
 ///
 /// `Err` means the tick has no recorded outcome; record it with [`record_tick_error`]. A tick
-/// whose outcome and state were committed returns its report even if a later history or
-/// dead-letter write failed, and lists those in [`TickReport::record_warnings`].
+/// whose outcome and state were committed reports audit failures through
+/// [`TickReport::record_warnings`]. Required dead letters commit with the state.
 pub async fn tick_locked<F, Fut>(
     spec: &TriggerSpec,
     store: &TriggerStore,
@@ -838,6 +743,7 @@ where
         probe_sandbox,
         &[],
         false,
+        None,
         opts,
         wake_fn,
     )
@@ -855,6 +761,7 @@ pub async fn tick_locked_with_hooks<F, Fut>(
     probe_sandbox: &mut Sandbox,
     probe_hooks: &[Box<dyn crate::hooks::LoopHook>],
     confined: bool,
+    controller: Option<&crate::workflow::program::WakeProgram>,
     opts: &TickOptions,
     wake_fn: F,
 ) -> Result<TickReport, String>
@@ -863,12 +770,6 @@ where
     Fut: Future<Output = Result<WakeOutcome, String>>,
 {
     let now_unix = opts.now.unix_timestamp();
-    let schedule_minute = opts
-        .scheduled_for
-        .unwrap_or(opts.now)
-        .unix_timestamp()
-        .div_euclid(60);
-    let is_scheduled = spec.trigger.schedule.is_some();
     let is_event_tick = is_event_tick(spec, opts);
     let alert_after = spec.trigger.failure_alert_after;
 
@@ -880,28 +781,18 @@ where
         return Ok(report);
     }
     let mut state = store.load_state()?;
+    let guard = crate::workflow::program::WakeProgram::open(
+        controller,
+        store,
+        &spec.trigger.name,
+        opts.dry_run,
+        state.controlled,
+    )?;
+    state.controlled = guard.is_some();
     let mut record_warnings: Vec<String> = Vec::new();
 
-    // A wake that a previous tick started and never concluded (process killed, tick aborted) is
-    // a failure nobody has counted yet.
     if !opts.dry_run {
-        if let Some(started_unix) = lock.interrupted_wake() {
-            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-            state.last_outcome = Some(TickOutcomeKind::WakeFailed);
-            store.save_state(&state)?;
-            if let Err(e) = lock.set_wake_started(None) {
-                record_warnings.push(e);
-            }
-            let mut row = history_row(spec, now_unix, TickOutcomeKind::WakeFailed, &state);
-            row.llm_called = true;
-            row.wake_status = Some("interrupted".into());
-            row.error = Some(format!(
-                "the wake started at {started_unix} never concluded: its process was killed or its tick was aborted"
-            ));
-            if let Err(e) = store.append_history(&row) {
-                record_warnings.push(format!("history row not written: {e}"));
-            }
-        }
+        record_warnings.extend(recover_wake(spec, store, lock, &mut state, now_unix)?);
     }
 
     // 2. Prune expired windows & run the ZERO-LLM probe. A timestamp later than `now` (the
@@ -927,17 +818,17 @@ where
         timeout_secs: spec.probe.timeout_secs,
     };
 
-    let probe_result =
-        run_probe_with_hooks(&probe_cfg, probe_registry, probe_sandbox, probe_hooks).await;
-    state.last_tick_unix = Some(now_unix);
-    if is_scheduled && !opts.force {
-        // A catch-up tick evaluates an earlier minute; never move the guard backwards.
-        state.last_schedule_minute = Some(
-            state
-                .last_schedule_minute
-                .map_or(schedule_minute, |m| m.max(schedule_minute)),
-        );
-    }
+    let probe_result = super::probe::run_event_probe(
+        &probe_cfg,
+        probe_registry,
+        probe_sandbox,
+        probe_hooks,
+        opts.event_name.as_deref().or(spec.trigger.event.as_deref()),
+    )
+    .await;
+    let scheduled_for = (spec.trigger.schedule.is_some() && !opts.force)
+        .then(|| opts.scheduled_for.unwrap_or(opts.now).unix_timestamp());
+    state.record_tick(now_unix, scheduled_for);
 
     let probe_res = match probe_result {
         Ok(res) => res,
@@ -953,7 +844,7 @@ where
                 row.error = Some(error.clone());
                 let dlq = is_event_tick
                     .then(|| dlq_row(spec, opts, now_unix, "probe_failed", Some(error.clone())));
-                let recorded = persist_tick(store, &state, &row, dlq.as_ref())?;
+                let recorded = store.settle(&state, &row, dlq.as_ref())?;
                 dead_lettered = recorded.dead_lettered;
                 record_warnings.extend(recorded.warnings);
             }
@@ -1004,30 +895,33 @@ where
     };
 
     // 3. Deterministic no-wake path: ZERO LLM calls.
-    let retry_pending = state.consecutive_wake_failures > 0;
-    if !verdict.wake {
-        if !is_event_tick {
-            // A polling probe inspects the same condition on every tick, so "no wake" says the
-            // condition is gone, and with it the retry of a wake that failed on it.
-            state.consecutive_failures = 0;
-            state.consecutive_wake_failures = 0;
-            if let Some(next_state) = verdict.next_state.clone() {
-                state.cursor_state = next_state;
-            }
-        } else if !retry_pending {
-            // The probe ran cleanly, which ends a run of probe failures.
-            state.consecutive_failures = 0;
-            if let Some(next_state) = verdict.next_state.clone() {
-                state.cursor_state = next_state;
-            }
+    let mut decision = state.decide(
+        &verdict,
+        now_unix,
+        is_event_tick,
+        opts.force,
+        WakeLimits {
+            cooldown_secs: spec.trigger.cooldown_secs,
+            rate_window_secs: spec.trigger.rate_window_secs,
+            max_wakes_per_window: spec.trigger.max_wakes_per_window,
+        },
+    );
+    let mut suppression_reason = verdict.reason.clone();
+    if let (Decision::Wake, Some(guard)) = (&decision, guard.as_ref()) {
+        let payload = json!({"event":opts.event,"event_name":spec.trigger.event,"scheduled_for":scheduled_for,"verdict":verdict});
+        if let Some(reason) = guard
+            .stop_reason(&spec.trigger.name, payload, probe_sandbox)
+            .await?
+        {
+            suppression_reason = Some(reason);
+            decision = state.suppress(&verdict, "workflow");
         }
-        // Otherwise: an event that does not match says nothing about the failed wake still
-        // waiting for its retry. The counters and the cursor held for that retry stay put.
-        state.last_outcome = Some(TickOutcomeKind::CheckedNoWake);
+    }
+    if decision == Decision::Idle {
         let failure_alert = state.consecutive_failures >= alert_after;
         if !opts.dry_run {
             let row = probe_row(TickOutcomeKind::CheckedNoWake, &state);
-            record_warnings.extend(persist_tick(store, &state, &row, None)?.warnings);
+            record_warnings.extend(store.settle(&state, &row, None)?.warnings);
         }
         return Ok(TickReport {
             trigger: spec.trigger.name.clone(),
@@ -1048,46 +942,16 @@ where
 
     // 4. Backoff, cooldown & rate-limit suppression: ZERO LLM calls. `--force` is the operator
     //    asking for a retry now, so it skips the backoff (never the cooldown or the rate limit).
-    let backoff_secs = wake_backoff_secs(state.consecutive_wake_failures);
-    let in_backoff = retry_pending
-        && !opts.force
-        && state
-            .last_wake_unix
-            .is_some_and(|t| now_unix < t.saturating_add(backoff_secs as i64));
-    let suppressed_by = if in_backoff {
-        Some("backoff")
-    } else if verdict
-        .dedup_key
-        .as_deref()
-        .is_some_and(|key| state.is_dedup_active(key, now_unix, spec.trigger.cooldown_secs))
-    {
-        Some("cooldown")
-    } else if state.wakes_in_window(now_unix, spec.trigger.rate_window_secs)
-        >= spec.trigger.max_wakes_per_window as usize
-    {
-        Some("rate_limit")
-    } else {
-        None
-    };
-
-    if let Some(by) = suppressed_by {
-        // While a failed wake awaits its retry the cursor must not advance and the failure count
-        // must not reset: either would drop the condition the failed wake was meant to handle.
-        if !retry_pending {
-            state.consecutive_failures = 0;
-            if let Some(next_state) = verdict.next_state.clone() {
-                state.cursor_state = next_state;
-            }
-        }
-        state.last_outcome = Some(TickOutcomeKind::Suppressed);
+    if let Decision::Suppressed(by) = decision {
         let failure_alert = state.consecutive_failures >= alert_after;
         let mut dead_lettered = false;
         if !opts.dry_run {
             let mut row = probe_row(TickOutcomeKind::Suppressed, &state);
             row.suppressed_by = Some(by.into());
+            row.reason = suppression_reason.clone();
             // A cooldown repeat is a duplicate by design; the other two drop a distinct event.
             let dlq = (is_event_tick && by != "cooldown").then(|| probe_dlq(by, None));
-            let recorded = persist_tick(store, &state, &row, dlq.as_ref())?;
+            let recorded = store.settle(&state, &row, dlq.as_ref())?;
             dead_lettered = recorded.dead_lettered;
             record_warnings.extend(recorded.warnings);
         }
@@ -1097,7 +961,7 @@ where
             outcome: TickOutcome::Suppressed {
                 by: by.into(),
                 dedup_key: verdict.dedup_key,
-                reason: verdict.reason,
+                reason: suppression_reason,
             },
             llm_called: false,
             probe_calls: probe_calls_count,
@@ -1143,20 +1007,14 @@ where
     // 6. Condition met and admitted. Count the wake against the cooldown and the rate window
     //    BEFORE it runs, and as a failed attempt until it reports success. Refusing to start a
     //    wake that cannot be accounted for is what keeps a failing trigger rate-limited.
-    if let Some(key) = &verdict.dedup_key {
-        state.dedup_seen.insert(key.clone(), now_unix);
-    }
-    state.wake_timestamps.push(now_unix);
-    state.last_wake_unix = Some(now_unix);
-    state.consecutive_wake_failures = state.consecutive_wake_failures.saturating_add(1);
-    // The marker goes first: if the process dies inside the wake, the next tick finds it.
-    lock.set_wake_started(Some(now_unix))?;
-    if let Err(e) = store.save_state(&state) {
-        let _ = lock.set_wake_started(None);
-        return Err(e);
-    }
-
+    state.claim(&verdict, now_unix);
+    let pending = is_event_tick.then(|| probe_dlq("interrupted", None));
     let wake_ctx = WakeContext {
+        workflow_run_id: spec
+            .wake
+            .workflow
+            .as_ref()
+            .map(|_| crate::session::history::generate_session_id("wake")),
         trigger_name: spec.trigger.name.clone(),
         reason: verdict.reason.clone(),
         dedup_key: verdict.dedup_key.clone(),
@@ -1166,6 +1024,19 @@ where
         probe_calls: probe_res.calls,
         framed_envelope,
     };
+    let handoff = if let Some(run) = &wake_ctx.workflow_run_id {
+        let mut success = state.clone();
+        success.succeed(&verdict);
+        Some(bee_orchestrator::journal::triggers::WorkflowHandoff {
+            run: run.clone(),
+            success,
+            context: serde_json::to_value(wake_ctx.to_workflow_trigger_context())
+                .map_err(|e| e.to_string())?,
+        })
+    } else {
+        None
+    };
+    store.claim(&state, now_unix, pending.as_ref(), handoff.as_ref())?;
     let wake_result = match wake_fn(wake_ctx).await {
         // `failed` is a crash and `running` means the run stopped short of a terminal state.
         Ok(outcome)
@@ -1183,21 +1054,29 @@ where
             Err((err, outcome.workflow_run_id, outcome.workflow_status))
         }
         Ok(outcome) => Ok(outcome),
-        Err(error) => Err((error, None, None)),
+        Err(error) => {
+            if let Some(h) = &handoff {
+                match store.workflows().load(&h.run) {
+                    Ok(_) => {
+                        return Err(format!(
+                            "recover workflow {} before retrying: {error}",
+                            h.run
+                        ))
+                    }
+                    Err(bee_orchestrator::workflow::execution::CheckpointError::NotFound(_)) => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            Err((error, None, None))
+        }
     };
-
-    // The wake has concluded, one way or the other.
-    if let Err(e) = lock.set_wake_started(None) {
-        record_warnings.push(e);
-    }
 
     let wake_outcome = match wake_result {
         Ok(outcome) => outcome,
         Err((error, workflow_run_id, workflow_status)) => {
             // Wake failed: keep `cursor_state` unchanged so the condition is not silently dropped,
             // increment `consecutive_failures`, and persist state + history for alerting/audit.
-            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-            state.last_outcome = Some(TickOutcomeKind::WakeFailed);
+            state.fail_wake();
             let failure_alert = state.consecutive_failures >= alert_after;
             let mut row = probe_row(TickOutcomeKind::WakeFailed, &state);
             row.llm_called = true;
@@ -1210,7 +1089,7 @@ where
             row.workflow_run_id = workflow_run_id.clone();
             row.workflow_status = workflow_status.clone();
             let dlq = is_event_tick.then(|| probe_dlq("wake_failed", Some(error.clone())));
-            let recorded = persist_tick(store, &state, &row, dlq.as_ref())?;
+            let recorded = store.settle(&state, &row, dlq.as_ref())?;
             record_warnings.extend(recorded.warnings);
             return Ok(TickReport {
                 trigger: spec.trigger.name.clone(),
@@ -1239,18 +1118,13 @@ where
     // The wake finished: either it completed, or its workflow parked itself in `blocked`, which
     // is a designed terminal state. A blocked run is checkpointed and waits for an operator, so
     // the condition is handed over, not pending: commit the cursor and do not retry.
-    state.consecutive_failures = 0;
-    state.consecutive_wake_failures = 0;
-    if let Some(next_state) = verdict.next_state.clone() {
-        state.cursor_state = next_state;
-    }
-    state.last_outcome = Some(TickOutcomeKind::Woken);
+    state.succeed(&verdict);
     let mut row = probe_row(TickOutcomeKind::Woken, &state);
     row.llm_called = true;
     row.wake_status = Some(wake_outcome.status.clone());
     row.workflow_run_id = wake_outcome.workflow_run_id.clone();
     row.workflow_status = wake_outcome.workflow_status.clone();
-    record_warnings.extend(persist_tick(store, &state, &row, None)?.warnings);
+    record_warnings.extend(store.settle(&state, &row, None)?.warnings);
 
     let outcome = if wake_outcome.workflow_status.as_deref() == Some("blocked") {
         TickOutcome::WakeBlocked {
@@ -1278,21 +1152,4 @@ where
         dead_lettered: false,
         record_warnings,
     })
-}
-
-/// Pull every persisted timestamp that lies after `now_unix` back to `now_unix`.
-///
-/// The backoff, cooldown and rate window all compare `now` with a stored timestamp. After the
-/// clock steps backwards those timestamps lie in the future, and each check would hold for the
-/// size of the step plus its own window. A future timestamp is treated as "just now" instead.
-fn clamp_future_timestamps(state: &mut TriggerState, now_unix: i64) {
-    if let Some(last) = state.last_wake_unix.as_mut() {
-        *last = (*last).min(now_unix);
-    }
-    for ts in state.wake_timestamps.iter_mut() {
-        *ts = (*ts).min(now_unix);
-    }
-    for ts in state.dedup_seen.values_mut() {
-        *ts = (*ts).min(now_unix);
-    }
 }

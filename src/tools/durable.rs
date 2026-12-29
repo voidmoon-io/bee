@@ -55,6 +55,7 @@ impl ToolRegistry {
     #[cfg(feature = "durable-sessions")]
     pub(crate) fn execute_journaled<'a>(
         &'a self,
+        child: crate::session::driver::delegation::Context<'a>,
         state: &State,
         compatibility: &str,
         mut journal: crate::session::driver::journal::Journal,
@@ -82,7 +83,7 @@ impl ToolRegistry {
             let evidence = self.durable_evidence(&record.attempt)?.clone();
             Ok((input.call, evidence))
         })();
-        async move {
+        Box::pin(async move {
             let (call, evidence) = prepared?;
             if let Some(result) = &journal.record().completion {
                 self.validate_durable_result(
@@ -96,12 +97,31 @@ impl ToolRegistry {
             sandbox
                 .check_cleanup()
                 .map_err(crate::session::driver::DriverError::Refused)?;
-            let observed = self
+            let executor = self
                 .tools
                 .get(call.name.as_str())
-                .ok_or(AdapterError::Incompatible)?
-                .call_journaled(call.arguments.clone(), sandbox, &mut journal)
-                .await?;
+                .ok_or(AdapterError::Incompatible)?;
+            let observed = bee_orchestrator::execution::tool(
+                &call,
+                async {
+                    if call.name == "task" {
+                        let parsed = executor.call(call.arguments.clone(), sandbox).await;
+                        Box::pin(child.delegate(self, sandbox, &mut journal, &call.id, parsed))
+                            .await
+                    } else {
+                        executor
+                            .call_journaled(call.arguments.clone(), sandbox, &mut journal)
+                            .await
+                    }
+                },
+                |r| {
+                    r.as_ref().map_or(
+                        bee_orchestrator::execution::Outcome::Uncertain,
+                        ToolResult::execution_outcome,
+                    )
+                },
+            )
+            .await?;
             let mut result =
                 Self::prepare_completion(&evidence, &journal.record().attempt, &call, observed)?;
             for probe in &journal.record().probes {
@@ -116,7 +136,7 @@ impl ToolRegistry {
             validate_completion(&result)?;
             journal.finish(result.clone()).await?;
             Ok(result)
-        }
+        })
     }
     /// Construct admission from trusted registration, ignoring recovery claims in model arguments.
     /// The host must derive compatibility from current configuration again on every activation.
@@ -162,7 +182,13 @@ impl ToolRegistry {
         compatibility: &str,
     ) -> Result<(), AdapterError> {
         let input: Input = serde_json::from_value(spec.input.clone())?;
-        if self.durable_spec(&input.call, compatibility, spec.deadline_ms)? != *spec {
+        let mut current = self.durable_spec(&input.call, compatibility, spec.deadline_ms)?;
+        // The short-lived v1 Reconcile implementation used the same child journal.
+        // Keep the full policy comparison so NeverReplay cannot be upgraded here.
+        if current.name == "task" && current.version == 2 && spec.version == 1 {
+            current.version = 1;
+        }
+        if current != *spec {
             return Err(AdapterError::Incompatible);
         }
         Ok(())
@@ -210,6 +236,12 @@ impl ToolRegistry {
                          runs it as a script",
                         call.name
                     ),
+                    None,
+                )
+                .into_tool_result()
+            } else if call.name == "task" {
+                super::ToolFailure::unavailable(
+                    "task requires the durable delegation journal",
                     None,
                 )
                 .into_tool_result()

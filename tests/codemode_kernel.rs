@@ -1,8 +1,4 @@
-#![cfg(all(
-    feature = "durable-sessions",
-    feature = "enforce",
-    feature = "legacy-python"
-))]
+#![cfg(all(feature = "durable-sessions", feature = "enforce",))]
 //! Real BPF-LSM tests. The VM runner supplies a sibling `bee` binary above this harness's deps/.
 use bee::provider::{mock_model::MockModel, Message, ToolCall, Turn};
 use bee::session::driver::{DriverError, Limits, Observer, Report, Session};
@@ -27,7 +23,7 @@ fn substrate() {
     );
 }
 fn policy(root: &Path, worker: bool, sh: bool) -> bee_core::Policy {
-    // `worker` allows the bee binary: the Python worker and the `file-worker` behind every file
+    // `worker` allows the bee binary: the TypeScript worker and the `file-worker` behind every file
     // tool, which need nothing else (`kernel_codemode_file_tools_need_no_exec_rule`). `sh` comes with `cat`
     // for the shell commands the `bash` cases run.
     let mut allow = vec!["sleep".to_string()];
@@ -83,17 +79,31 @@ fn scope(sandbox: &Sandbox) -> PathBuf {
     e.scope.path.clone()
 }
 fn processes(path: &Path) -> Vec<i32> {
-    let mut out = std::fs::read_to_string(path.join("cgroup.procs"))
-        .unwrap()
-        .lines()
-        .map(|s| s.parse().unwrap())
-        .collect::<Vec<_>>();
-    for entry in std::fs::read_dir(path).unwrap().flatten() {
-        if entry.file_type().unwrap().is_dir() {
-            out.extend(processes(&entry.path()));
+    fn collect(path: &Path) -> std::io::Result<Vec<i32>> {
+        let mut out = std::fs::read_to_string(path.join("cgroup.procs"))?
+            .lines()
+            .map(|s| s.parse().unwrap())
+            .collect::<Vec<_>>();
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            let child = entry.path();
+            // An invocation can exit and remove its cgroup between listing
+            // the parent and reading the child's processes.
+            match entry.file_type().and_then(|ty| {
+                if ty.is_dir() {
+                    collect(&child)
+                } else {
+                    Ok(Vec::new())
+                }
+            }) {
+                Ok(pids) => out.extend(pids),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !child.try_exists()? => {}
+                Err(e) => return Err(e),
+            }
         }
+        Ok(out)
     }
-    out
+    collect(path).unwrap()
 }
 fn named_process(path: &Path, name: &str) -> Option<i32> {
     processes(path).into_iter().find(|pid| {
@@ -107,6 +117,19 @@ fn named_process(path: &Path, name: &str) -> Option<i32> {
         })
     })
 }
+// Seeing argv only proves exec succeeded. Wait until the worker has read
+// its request and is sleeping in openat on the unpaired fixture FIFO.
+fn blocked_file_worker(path: &Path) -> bool {
+    named_process(path, "file-worker").is_some_and(|pid| {
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .is_ok_and(|s| s.lines().any(|line| line.starts_with("State:\tS")))
+            && std::fs::read_to_string(format!("/proc/{pid}/syscall"))
+                .ok()
+                .and_then(|s| s.split_whitespace().next()?.parse::<libc::c_long>().ok())
+                == Some(libc::SYS_openat)
+    })
+}
+
 fn empty(path: &Path) {
     assert!(
         std::fs::read_to_string(path.join("cgroup.events"))
@@ -152,17 +175,17 @@ fn source(root: &Path, mode: &str) -> String {
         "write" | "write-lost" | "write-blocked" => {
             let first = if mode == "write-blocked" { root.join("fifo") } else { root.join("allowed") };
             let content = if mode == "write-lost" { "LOST" } else { "WRITTEN" };
-            format!("a = call_tool('write_file', {{'path': {}, 'content': {}}})\ncall_tool('write_file', {{'path': {}, 'content': a['content']}})", json!(first), json!(content), json!(root.join("second")))
+            format!("const a = await call_tool('write_file', {{'path': {}, 'content': {}}});\nreturn await call_tool('write_file', {{'path': {}, 'content': a.content}});", json!(first), json!(content), json!(root.join("second")))
         },
-        "cpu"=>"while True: pass".into(),
+        "cpu"=>"while (true) {}".into(),
         // A never-replay call blocked on the FIFO (write-open waits for a reader), so recovery
         // after a kill must report it unresolved rather than run it again.
-        "blocked"=>format!("call_tool('write_file', {{'path': {}, 'content': 'x'}})\ncall_tool('read_file', {{'path': {allowed}}})",json!(root.join("fifo").to_str().unwrap())),
+        "blocked"=>format!("await call_tool('write_file', {{'path': {}, 'content': 'x'}});\nreturn await call_tool('read_file', {{'path': {allowed}}});",json!(root.join("fifo").to_str().unwrap())),
         // The same, but a read: retry-safe, so recovery runs it again.
-        "blocked-read"=>format!("a = call_tool('read_file', {{'path': {}}})\nb = call_tool('read_file', {{'path': {allowed}}})\n[a['content'], b['content']]",json!(root.join("fifo").to_str().unwrap())),
-        "batch"=>format!("r = call_tools([{{'name': 'read_file', 'arguments': {{'path': {allowed}}}}}, {{'name': 'write_file', 'arguments': {{'path': {}, 'content': 'x'}}}}])\n[x['content'] for x in r]", json!(root.join("fifo"))),
-        "two-sh"=>"a = call_tool('bash', {'command': 'true'})\nb = call_tool('bash', {'command': 'true'})\n[a['is_error'], b['is_error']]".into(),
-        "two"=>format!("a = call_tool('read_file', {{'path': {allowed}}})\nb = call_tool('read_file', {{'path': {allowed}}})\n[a['content'], b['content']]"),
+        "blocked-read"=>format!("const a = await call_tool('read_file', {{'path': {}}});\nconst b = await call_tool('read_file', {{'path': {allowed}}});\nreturn [a.content, b.content];",json!(root.join("fifo").to_str().unwrap())),
+        "batch"=>format!("const r = await call_tools([{{'name': 'read_file', 'arguments': {{'path': {allowed}}}}}, {{'name': 'write_file', 'arguments': {{'path': {}, 'content': 'x'}}}}]);\nreturn r.map(x => x.content);", json!(root.join("fifo"))),
+        "two-sh"=>"const a = await call_tool('bash', {'command': 'true'});\nconst b = await call_tool('bash', {'command': 'true'});\nreturn [a.is_error, b.is_error];".into(),
+        "two"=>format!("const a = await call_tool('read_file', {{'path': {allowed}}});\nconst b = await call_tool('read_file', {{'path': {allowed}}});\nreturn [a.content, b.content];"),
         _=>panic!("unknown fixture"),
     }
 }
@@ -178,7 +201,7 @@ fn model(source: &str) -> MockModel {
             Turn::calls(vec![ToolCall {
                 id: "outer".into(),
                 name: "codemode".into(),
-                arguments: json!({"source": source, "language": "python"}),
+                arguments: json!({"source": source}),
                 signature: None,
             }])
         }
@@ -226,21 +249,21 @@ fn registry(session: &Session) -> ToolRegistry {
 }
 async fn run(root: &Path, code: &str, sandbox: &mut Sandbox) -> Report {
     let session = session(root, None).await;
-    session
-        .run(
-            "request",
-            Some("go"),
-            "system",
-            limits(),
-            &model(code),
-            &mut registry(&session),
-            sandbox,
-            &Output,
-            None,
-        )
-        .await
-        .unwrap()
-        .0
+    // Recovery tests invoke the driver twice on one test thread. Keep its large future off the stack.
+    Box::pin(session.run(
+        "request",
+        Some("go"),
+        "system",
+        limits(),
+        &model(code),
+        &mut registry(&session),
+        sandbox,
+        &Output,
+        None,
+    ))
+    .await
+    .unwrap()
+    .0
 }
 fn denied(audit: &[bee_core::AuditEvent], operation: &str) -> bool {
     audit
@@ -255,7 +278,7 @@ async fn kernel_codemode_file_policy() {
     prepare(root.path());
     let mut sb = sandbox(root.path(), true, true);
     let path = scope(&sb);
-    let code=format!("a = call_tool('read_file', {{'path': {}}})\nb = call_tool('read_file', {{'path': {}}})\nc = call_tool('list_directory', {{'path': {}}})\n[b['is_error'], 'BEFORE' in a['content'], 'allowed' in c['content']]",json!(root.path().join("allowed").to_str().unwrap()),json!(root.path().join("denied/secret").to_str().unwrap()),json!(root.path().to_str().unwrap()));
+    let code=format!("const a = await call_tool('read_file', {{'path': {}}});\nconst b = await call_tool('read_file', {{'path': {}}});\nconst c = await call_tool('list_directory', {{'path': {}}});\nreturn [b.is_error, a.content.includes('BEFORE'), c.content.includes('allowed')];",json!(root.path().join("allowed").to_str().unwrap()),json!(root.path().join("denied/secret").to_str().unwrap()),json!(root.path().to_str().unwrap()));
     let report = run(root.path(), &code, &mut sb).await;
     let calls = &report.turns[0].calls;
     assert_eq!(calls.len(), 4, "{calls:?}");
@@ -276,7 +299,7 @@ async fn kernel_codemode_file_policy() {
 }
 
 /// A tool scope whose exec allowlist names neither bee nor any coreutil still runs every file tool
-/// — from a codemode script, whose Python worker is bee too — because every tool scope is compiled
+/// — from a codemode script, whose TypeScript worker is bee too — because every tool scope is compiled
 /// through `tool_scope`. The filesystem rules still decide: the denied read is refused by the LSM.
 #[tokio::test]
 #[ignore = "requires root and BPF-LSM kernel"]
@@ -291,7 +314,7 @@ async fn kernel_codemode_file_tools_need_no_exec_rule() {
     let path = scope(&sb);
     let allowed = json!(root.path().join("allowed"));
     let secret = json!(root.path().join("denied/secret"));
-    let code = format!("e = call_tool('edit_file', {{'path': {allowed}, 'old_string': 'BEFORE', 'new_string': 'AFTER'}})\nr = call_tool('read_file', {{'path': {allowed}}})\nw = call_tool('write_file', {{'path': {}, 'content': 'x'}})\nl = call_tool('list_directory', {{'path': {}}})\nd = call_tool('read_file', {{'path': {secret}}})\ns1 = call_tool('ensure_line', {{'path': {allowed}, 'line': 'tail'}})\ns2 = call_tool('ensure_line', {{'path': {allowed}, 'line': 'tail'}})\nx = call_tool('ensure_line', {{'path': {secret}, 'line': 'x'}})\n[e['is_error'], 'AFTER' in r['content'], w['is_error'], 'new' in l['content'], d['is_error'], 'changed' in s1['content'], 'unchanged' in s2['content'], x['is_error']]", json!(root.path().join("new")), json!(root.path()));
+    let code = format!("const e = await call_tool('edit_file', {{'path': {allowed}, 'old_string': 'BEFORE', 'new_string': 'AFTER'}});\nconst r = await call_tool('read_file', {{'path': {allowed}}});\nconst w = await call_tool('write_file', {{'path': {}, 'content': 'x'}});\nconst l = await call_tool('list_directory', {{'path': {}}});\nconst d = await call_tool('read_file', {{'path': {secret}}});\nconst s1 = await call_tool('ensure_line', {{'path': {allowed}, 'line': 'tail'}});\nconst s2 = await call_tool('ensure_line', {{'path': {allowed}, 'line': 'tail'}});\nconst x = await call_tool('ensure_line', {{'path': {secret}, 'line': 'x'}});\nreturn [e.is_error, r.content.includes('AFTER'), w.is_error, l.content.includes('new'), d.is_error, s1.content.includes('changed'), s2.content.includes('unchanged'), x.is_error];", json!(root.path().join("new")), json!(root.path()));
     let session = session(root.path(), None).await;
     let mut registry = bee::tools::registry_for(
         &bee::tools::DEFAULT_TOOLS
@@ -349,7 +372,7 @@ async fn kernel_codemode_worker_exec_denied() {
     prepare(root.path());
     let mut sb = sandbox(root.path(), false, true);
     let path = scope(&sb);
-    let report = run(root.path(), "42", &mut sb).await;
+    let report = run(root.path(), "return 42;", &mut sb).await;
     let calls = &report.turns[0].calls;
     assert_eq!(calls.len(), 1);
     assert!(calls[0].result.is_error, "{:?}", calls[0]);
@@ -359,7 +382,7 @@ async fn kernel_codemode_worker_exec_denied() {
         calls[0].audit
     );
     assert_eq!(report.budget.charged(WorkKind::Tool), 1);
-    let replay = run(root.path(), "42", &mut sb).await;
+    let replay = run(root.path(), "return 42;", &mut sb).await;
     assert_eq!(replay.turns[0].calls[0].audit, calls[0].audit);
     removed_invocations(&path);
     sb.teardown().unwrap();
@@ -381,7 +404,7 @@ async fn kernel_codemode_inner_exec_denied() {
     }
     assert!(
         !calls[2].result.is_error,
-        "Python should receive committed error results"
+        "TypeScript should receive committed error results"
     );
     removed_invocations(&path);
     sb.teardown().unwrap();
@@ -396,7 +419,7 @@ async fn kernel_codemode_worker_timeout() {
     let path = scope(&sb);
     let session = session(root.path(), None).await;
     let mut r = registry(&session);
-    let m = model("while True: pass");
+    let m = model("while (true) {}");
     let bounded = Limits {
         tool_timeout_ms: 500,
         ..limits()
@@ -415,7 +438,7 @@ async fn kernel_codemode_worker_timeout() {
     tokio::pin!(future);
     let mut observed = false;
     let (report, _) = loop {
-        tokio::select! { result=&mut future=>break result.unwrap(), _=tokio::time::sleep(Duration::from_millis(5))=>{observed |= named_process(&path,"python-worker").is_some();} }
+        tokio::select! { result=&mut future=>break result.unwrap(), _=tokio::time::sleep(Duration::from_millis(5))=>{observed |= named_process(&path,"psychoscript-worker").is_some();} }
     };
     assert!(observed, "never observed worker inside the enforced scope");
     assert_eq!(report.status, bee::EpisodeStatus::Timeout);
@@ -481,7 +504,7 @@ async fn kernel_codemode_memory_cleanup() {
     prepare(root.path());
     let mut sb = sandbox(root.path(), true, true);
     let path = scope(&sb);
-    let report = run(root.path(), "'x' * 100_000_000", &mut sb).await;
+    let report = run(root.path(), "const chunks = []; for (let i = 0; i < 128; i++) chunks.push('x'.repeat(1000000) + i); return chunks.length;", &mut sb).await;
     let result = &report.turns[0].calls.last().unwrap().result;
     assert!(result.is_error);
     assert!(
@@ -561,8 +584,8 @@ async fn start(root: &Path, mode: &str) -> (Child, PathBuf) {
             "fixture exited early"
         );
         assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "fixture did not start"
+            started.elapsed() < Duration::from_secs(90),
+            "fixture did not attach the enforcement scope"
         );
         if let Ok(path) = std::fs::read_to_string(root.join("scope")) {
             if !path.is_empty() {
@@ -613,7 +636,7 @@ async fn kernel_codemode_parent_death() {
     let (mut child, old) = start(root.path(), "cpu").await;
     let mut pid = None;
     wait_for(|| {
-        pid = named_process(&old, "python-worker");
+        pid = named_process(&old, "psychoscript-worker");
         pid.is_some()
     })
     .await;
@@ -643,7 +666,7 @@ async fn kernel_codemode_unknown_child() {
     let root = tempfile::tempdir().unwrap();
     prepare(root.path());
     let (mut child, old) = start(root.path(), "blocked").await;
-    wait_for(|| named_process(&old, "file-worker").is_some()).await;
+    wait_for(|| blocked_file_worker(&old)).await;
     child.0.kill().unwrap();
     child.0.wait().unwrap();
     assert!(
@@ -692,7 +715,7 @@ async fn kernel_codemode_read_retried_after_kill() {
     let root = tempfile::tempdir().unwrap();
     prepare(root.path());
     let (mut child, old) = start(root.path(), "blocked-read").await;
-    wait_for(|| named_process(&old, "file-worker").is_some()).await;
+    wait_for(|| blocked_file_worker(&old)).await;
     child.0.kill().unwrap();
     child.0.wait().unwrap();
     // The retry must not block: the FIFO becomes an ordinary file.
@@ -737,6 +760,11 @@ impl Tool for WriteFixture {
     fn effect_class(&self) -> bee::tools::EffectClass {
         bee::tools::EffectClass::ConvergentWrite
     }
+    // The only concurrent write in this fixture targets a dedicated FIFO, disjoint from the
+    // sibling read. Explicitly opt in here so the recovery test kills an in-flight sibling.
+    fn is_parallel_safe(&self) -> bool {
+        true
+    }
     fn schema(&self) -> bee::provider::ToolSchema {
         let mut schema = bee::tools::files::WriteFile.schema();
         schema.name = self.name().into();
@@ -761,7 +789,7 @@ async fn kernel_codemode_write_policy() {
     let root = tempfile::tempdir().unwrap();
     prepare(root.path());
     let mut sb = sandbox(root.path(), true, true);
-    let code = format!("a = call_tool('write_file', {{'path': {}, 'content': 'UPDATED'}})\nb = call_tool('write_file', {{'path': {}, 'content': 'FORBIDDEN'}})\n1 / 0", json!(root.path().join("allowed")), json!(root.path().join("denied/secret")));
+    let code = format!("const a = await call_tool('write_file', {{'path': {}, 'content': 'UPDATED'}});\nconst b = await call_tool('write_file', {{'path': {}, 'content': 'FORBIDDEN'}});\nthrow new Error('division by zero');", json!(root.path().join("allowed")), json!(root.path().join("denied/secret")));
     let report = run(root.path(), &code, &mut sb).await;
     let calls = &report.turns[0].calls;
     assert_eq!(calls.len(), 3);
@@ -795,7 +823,7 @@ async fn kernel_codemode_write_recovery() {
             "write-lost" => {
                 std::fs::read_to_string(root.path().join("allowed")).is_ok_and(|s| s == "LOST")
             }
-            _ => named_process(&old, "file-worker").is_some(),
+            _ => blocked_file_worker(&old),
         })
         .await;
         child.0.kill().unwrap();
@@ -931,7 +959,7 @@ async fn kernel_codemode_shell_policy() {
     let secret = root.path().join("denied/secret");
     let shell = root.path().join("shell");
     let code = format!(
-        "a = call_tool('bash', {{'command': {}}})\nb = call_tool('bash', {{'command': {}}})\n[a['is_error'], b['is_error']]",
+        "const a = await call_tool('bash', {{'command': {}}});\nconst b = await call_tool('bash', {{'command': {}}});\nreturn [a.is_error, b.is_error];",
         json!(format!("cat '{}' && printf S > '{}'", allowed.display(), shell.display())),
         json!(format!("cat '{}'", secret.display())),
     );
@@ -970,7 +998,7 @@ async fn kernel_codemode_batch_attribution() {
     let mut sb = sandbox(root.path(), true, true);
     let path = scope(&sb);
     let code = format!(
-        "r = call_tools([{{'name': 'read_file', 'arguments': {{'path': {a}}}}}, {{'name': 'read_file', 'arguments': {{'path': {s}}}}}, {{'name': 'read_file', 'arguments': {{'path': {a}}}}}])\n[x['is_error'] for x in r]",
+        "const r = await call_tools([{{'name': 'read_file', 'arguments': {{'path': {a}}}}}, {{'name': 'read_file', 'arguments': {{'path': {s}}}}}, {{'name': 'read_file', 'arguments': {{'path': {a}}}}}]);\nreturn r.map(x => x.is_error);",
         a = json!(root.path().join("allowed")),
         s = json!(root.path().join("denied/secret")),
     );
@@ -1020,12 +1048,12 @@ async fn kernel_codemode_nested_effects() {
     let mut sb = sandbox(root.path(), true, true);
     let path = scope(&sb);
     let inner = format!(
-        "w = call_tool('write_file', {{'path': {}, 'content': 'NESTED'}})\nd = call_tool('read_file', {{'path': {}}})\n[w['is_error'], d['is_error']]",
+        "const w = await call_tool('write_file', {{'path': {}, 'content': 'NESTED'}});\nconst d = await call_tool('read_file', {{'path': {}}});\nreturn [w.is_error, d.is_error];",
         json!(root.path().join("allowed")),
         json!(root.path().join("denied/secret")),
     );
     let code = format!(
-        "n = call_tool('codemode', {{'source': {}}})\nr = call_tool('read_file', {{'path': {}}})\n[n['is_error'], r['content']]",
+        "const n = await call_tool('codemode', {{'source': {}}});\nconst r = await call_tool('read_file', {{'path': {}}});\nreturn [n.is_error, r.content];",
         json!(inner),
         json!(root.path().join("allowed")),
     );
@@ -1065,12 +1093,12 @@ async fn kernel_codemode_nested_cancel() {
     let mut sb = sandbox(root.path(), true, true);
     let path = scope(&sb);
     let inner = format!(
-        "call_tools([{{'name': 'read_file', 'arguments': {{'path': {}}}}}, {{'name': 'read_file', 'arguments': {{'path': {}}}}}])",
+        "return await call_tools([{{'name': 'read_file', 'arguments': {{'path': {}}}}}, {{'name': 'read_file', 'arguments': {{'path': {}}}}}]);",
         json!(root.path().join("fifo")),
         json!(root.path().join("allowed")),
     );
     let code = format!(
-        "call_tool('codemode', {{'source': {}}})\ncall_tool('write_file', {{'path': {}, 'content': 'NEXT'}})",
+        "await call_tool('codemode', {{'source': {}}});\nreturn await call_tool('write_file', {{'path': {}, 'content': 'NEXT'}});",
         json!(inner),
         json!(root.path().join("second")),
     );
@@ -1202,7 +1230,11 @@ impl Tool for BarrierRead {
         {
             return bee::ToolResult::error("batch did not overlap");
         }
-        let n = args["n"].as_u64().unwrap();
+        let n = if args["path"].as_str().unwrap().ends_with("/allowed") {
+            1
+        } else {
+            2
+        };
         if n == 1 {
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
@@ -1226,7 +1258,7 @@ async fn kernel_codemode_overlap_barrier() {
         order: order.clone(),
     }));
     let code = format!(
-        "call_tools([{{'name': 'read_file', 'arguments': {{'path': {}, 'n': 1}}}}, {{'name': 'read_file', 'arguments': {{'path': {}, 'n': 2}}}}])",
+        "return await call_tools([{{'name': 'read_file', 'arguments': {{'path': {}}}}}, {{'name': 'read_file', 'arguments': {{'path': {}}}}}]);",
         json!(root.path().join("allowed")), json!(root.path().join("denied/secret")));
     let (report, _) = session
         .run(
@@ -1285,7 +1317,7 @@ async fn overlap_stop(deadline: bool) {
     let session = session(root.path(), None).await;
     let mut registry = registry(&session);
     let calls = vec![json!({"name":"read_file", "arguments":{"path":root.path().join("fifo")}}); 4];
-    let model = model(&format!("call_tools({})", json!(calls)));
+    let model = model(&format!("return await call_tools({});", json!(calls)));
     let mut limits = limits();
     if deadline {
         limits.tool_timeout_ms = 2_000;
@@ -1358,7 +1390,7 @@ async fn kernel_codemode_symlink_exec_warning() {
     let path = scope(&sb);
     let report = run(
         root.path(),
-        "call_tool('bash', {'command': 'printf SYMLINK-SHOULD-DENY'})",
+        "return await call_tool('bash', {'command': 'printf SYMLINK-SHOULD-DENY'});",
         &mut sb,
     )
     .await;

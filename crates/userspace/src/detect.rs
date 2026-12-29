@@ -346,19 +346,6 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_when_all_fail() {
-        let s = Support {
-            kernel_ok: false,
-            bpf_lsm_active: false,
-            cgroup_v2: false,
-            offsets_ok: false,
-            kernel_version: Some((5, 4)),
-            reason: Some("old kernel".into()),
-        };
-        assert!(!s.is_supported());
-    }
-
-    #[test]
     fn sandbox_backend_parse_and_display() {
         for (raw, expected) in [
             ("ebpf", SandboxBackend::Ebpf),

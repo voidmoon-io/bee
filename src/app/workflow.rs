@@ -1,13 +1,8 @@
-//! `bee workflow` — declarative typed multi-stage workflows (MOON-351).
-//!
-//! Subcommands:
-//! - `bee workflow validate <path>` — offline validation of DAG/FSM soundness, typed output
-//!   schemas, TypeScript/Python script compilation, feature/tool availability, and static policy
-//!   attenuation (`stage_policy ⊆ parent`) before any kernel scope or LLM client exists.
-//! - `bee workflow run <path>` — execute a validated workflow with zero-LLM deterministic stages,
-//!   attenuated subagent stages, bounded `foreach` fan-out, shared `Budget` + `SpendCap`, and
-//!   atomic stage checkpoints for crash/`--resume`.
+//! Dispatch and operate durable subscriptions, or validate and run typed stages.
 
+mod dispatch;
+mod operations;
+pub(super) use dispatch::read_program;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -35,8 +30,16 @@ pub struct WorkflowArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum WorkflowCmd {
+    /// Admit a pushed event or poll page and drive pending PsychoScript subscriptions.
+    Dispatch(dispatch::Dispatch),
+    /// Own the external journal and automatically run ready workflows until stopped.
+    Serve(dispatch::Serve),
+    /// Queue a push or poll page using the installed program without running tools.
+    Submit(dispatch::Submit),
+    #[command(flatten)]
+    Operations(operations::Command),
     /// Offline-validate a workflow TOML (or directory containing `workflow.toml`): DAG soundness,
-    /// deterministic scripts (TypeScript default / legacy Python), tool/feature availability, and
+    /// deterministic scripts (TypeScript), tool/feature availability, and
     /// static policy attenuation (`stage ⊆ parent`).
     Validate {
         /// Path to `workflow.toml` or a directory containing `workflow.toml`.
@@ -51,7 +54,7 @@ pub enum WorkflowCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Execute a declarative multi-stage workflow with atomic stage checkpoints.
+    /// Execute a declarative multi-stage workflow with durable stage receipts.
     Run(Box<WorkflowRunArgs>),
 }
 
@@ -72,7 +75,7 @@ pub struct WorkflowRunArgs {
     /// Explicit configuration file.
     #[arg(long)]
     pub config: Option<PathBuf>,
-    /// Override checkpoint directory (defaults to `$XDG_STATE_HOME/bee/workflows`).
+    /// Override workflow journal directory (defaults to `$XDG_STATE_HOME/bee/workflows`).
     #[arg(long)]
     pub checkpoint_dir: Option<PathBuf>,
     /// Override directory for persisted agent stage transcripts (MOON-378).
@@ -87,10 +90,10 @@ pub struct WorkflowRunArgs {
     /// Runtime inputs as a JSON object string or `@path/to/inputs.json` (MOON-379).
     #[arg(long = "input-json", value_name = "JSON|@FILE")]
     pub input_json: Option<String>,
-    /// Stable run ID for checkpointing (auto-generated if omitted).
+    /// Stable run ID for journal recovery (auto-generated if omitted).
     #[arg(long, conflicts_with = "resume")]
     pub run_id: Option<String>,
-    /// Resume an interrupted workflow run from its last committed stage checkpoint.
+    /// Resume from committed stage and item receipts in the SQLite journal.
     #[arg(long, conflicts_with = "run_id")]
     pub resume: Option<String>,
     /// Run unenforced in host mode (shorthand for `--sandbox host`).
@@ -112,30 +115,47 @@ pub struct WorkflowRunArgs {
 
 pub fn main(args: WorkflowArgs) -> ExitCode {
     match args.cmd {
+        WorkflowCmd::Operations(command) => {
+            block_on(async move { report(command.execute().await) })
+        }
         WorkflowCmd::Validate {
             workflow,
             policy,
             host,
             json,
         } => cmd_validate(&workflow, policy.as_deref(), host, json),
-        WorkflowCmd::Run(run_args) => {
-            let runtime = match tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(e) => {
-                    eprintln!("{CMD}: cannot start async runtime: {e}");
-                    return ExitCode::from(EX_SOFTWARE);
-                }
-            };
-            runtime.block_on(run_workflow_cmd(*run_args))
+        WorkflowCmd::Run(args) => block_on(run_workflow_cmd(*args)),
+        WorkflowCmd::Dispatch(args) => block_on(async move { report(args.run().await) }),
+        WorkflowCmd::Serve(args) => block_on(async move { report(args.run().await) }),
+        WorkflowCmd::Submit(args) => report(args.run()),
+    }
+}
+
+fn report(result: Result<(), impl std::fmt::Display>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{CMD}: {e}");
+            ExitCode::from(EX_DATAERR)
         }
     }
 }
 
-/// Offline static validation entry point shared by `bee workflow validate` and `bee validate --workflow`.
-pub fn cmd_validate(
+fn block_on(command: impl std::future::Future<Output = ExitCode>) -> ExitCode {
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(command),
+        Err(e) => {
+            eprintln!("{CMD}: cannot start async runtime: {e}");
+            ExitCode::from(EX_SOFTWARE)
+        }
+    }
+}
+
+/// Offline static validation entry point.
+fn cmd_validate(
     workflow: &Path,
     parent_policy: Option<&Path>,
     skip_compile: bool,
@@ -179,8 +199,8 @@ pub fn cmd_validate(
     }
 }
 
-/// Execute a workflow from `bee workflow run` or `bee run --workflow`.
-pub async fn run_workflow_cmd(args: WorkflowRunArgs) -> ExitCode {
+/// Execute a workflow from `bee workflow run`.
+async fn run_workflow_cmd(args: WorkflowRunArgs) -> ExitCode {
     let cli_sandbox = match session::merge_sandbox_flag(args.sandbox, args.host) {
         Ok(b) => b,
         Err(e) => {
@@ -444,7 +464,6 @@ pub async fn run_workflow_cmd(args: WorkflowRunArgs) -> ExitCode {
         http_scope_advisory: args.http_scope_advisory,
         trigger_context: None,
         deterministic_registry: None,
-        stop_after_stage: None,
     };
 
     let report = match run_workflow(&spec, &opts).await {

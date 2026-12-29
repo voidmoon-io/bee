@@ -1,4 +1,4 @@
-//! Forge tools from codemode: one read and one convergent write, from TypeScript and from Python.
+//! Forge tools from codemode: one read and one convergent write, from TypeScript.
 //! A fake GitHub stands in for the forge worker, so these run offline. They check that scripts get
 //! the parsed `data` the tools return, and that a repeated `gh_ensure_comment` posts exactly once.
 
@@ -167,19 +167,5 @@ return [r.changed, r.data.action];
         run(&fake, json!({ "source": source })).await,
         json!([false, "unchanged"])
     );
-    assert_eq!(*fake.posts.lock().unwrap(), 1);
-}
-
-#[cfg(feature = "legacy-python")]
-#[tokio::test]
-async fn a_python_script_reads_an_issue_and_ensures_one_comment() {
-    let fake = Arc::new(FakeGithub::default());
-    let source = "issue = call_tool('gh_read', {'ref': 'acme/widget#7'})\n\
-                  first = call_tool('gh_ensure_comment', {'ref': 'acme/widget#7', 'key': 'triage', 'body': 'From Python.'})\n\
-                  again = call_tool('gh_ensure_comment', {'ref': 'acme/widget#7', 'key': 'triage', 'body': 'From Python.'})\n\
-                  [issue['is_error'], 'Parser rejects empty input' in issue['content'], \
-                  first['is_error'], 'created' in first['content'], 'unchanged' in again['content'] or 'changed: false' in again['content']]";
-    let v = run(&fake, json!({ "source": source, "language": "python" })).await;
-    assert_eq!(v, json!([false, true, false, true, true]), "{v}");
     assert_eq!(*fake.posts.lock().unwrap(), 1);
 }

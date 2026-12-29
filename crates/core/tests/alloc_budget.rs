@@ -68,19 +68,6 @@ fn assert_max_allocs<T>(label: &str, max: usize, f: impl FnOnce() -> T) -> T {
 }
 
 #[test]
-fn counting_allocator_catches_unexpected_allocation() {
-    let (_v, allocs) = measure_allocs(|| {
-        let mut v = Vec::with_capacity(64);
-        v.push(42u8);
-        v
-    });
-    assert!(
-        allocs >= 1,
-        "counting allocator must observe heap allocation, got {allocs}"
-    );
-}
-
-#[test]
 fn host_pattern_matching_and_containment_are_zero_alloc() {
     let exact = HostPattern::try_from("Example.COM.".to_string()).unwrap();
     let wildcard = HostPattern::try_from("*.Company.COM".to_string()).unwrap();

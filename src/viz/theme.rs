@@ -41,7 +41,7 @@ pub enum Role {
 }
 
 /// A resolved theme: the six semantic roles plus an optional extended palette of named colors for
-/// charts, sprites, and the Python API.
+/// charts, sprites, and the visual API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Theme {
     pub name: String,
@@ -296,22 +296,11 @@ fn set_warning(slot: &mut Option<String>, msg: String) {
 }
 
 /// The `bee` config path: `$XDG_CONFIG_HOME/bee/config.toml`, else `$HOME/.config/bee/config.toml`.
-/// No `dirs` crate (NFR-008) — resolved from env directly.
+/// Uses the shared operator configuration root on each platform.
 pub fn config_path() -> Option<std::path::PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return Some(
-                std::path::PathBuf::from(xdg)
-                    .join("bee")
-                    .join("config.toml"),
-            );
-        }
-    }
-    let home = std::env::var_os("HOME")?;
     Some(
-        std::path::PathBuf::from(home)
-            .join(".config")
-            .join("bee")
+        bee_userspace::os::paths::Root::Config
+            .current()?
             .join("config.toml"),
     )
 }

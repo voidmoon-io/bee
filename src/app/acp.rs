@@ -23,6 +23,13 @@ const CMD: &str = "bee acp";
 
 #[derive(Args, Debug, Clone)]
 pub struct AcpArgs {
+    #[command(flatten)]
+    pub durable: super::durable::DurableArgs,
+    /// Match the visual configuration of an existing durable session.
+    #[arg(long)]
+    pub visual_level: Option<String>,
+    #[arg(long)]
+    pub no_animation: bool,
     /// Provider configuration file (overrides configuration).
     #[arg(long)]
     pub provider: Option<PathBuf>,
@@ -74,8 +81,8 @@ impl AcpArgs {
             turn_limit: None,
             timeout_secs: None,
             theme: None,
-            visual_level: None,
-            no_animation: true,
+            visual_level: self.visual_level.clone(),
+            no_animation: self.no_animation || self.durable.session_dir.is_none(),
             sandbox: if self.host {
                 Some(bee_userspace::SandboxBackend::Host)
             } else {
@@ -86,6 +93,14 @@ impl AcpArgs {
 }
 
 pub fn main(args: AcpArgs) -> ExitCode {
+    if let Err(error) = args.durable.validate() {
+        eprintln!("{CMD}: {error}");
+        return ExitCode::from(super::session::EX_USAGE);
+    }
+    if args.durable.request_id.is_some() {
+        eprintln!("{CMD}: --request-id is only supported by bee run");
+        return ExitCode::from(super::session::EX_USAGE);
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -183,12 +198,39 @@ struct Factory {
 
 #[async_trait::async_trait]
 impl SessionFactory for Factory {
-    async fn open(&self, req: OpenSession) -> Result<OpenedSession, String> {
+    fn durable_session_id(&self) -> Option<&str> {
+        self.args.durable.session_id.as_deref()
+    }
+
+    async fn open(&self, mut req: OpenSession) -> Result<OpenedSession, String> {
+        if let Some(dir) = &self.args.durable.session_dir {
+            req.cwd = req.cwd.canonicalize().map_err(|e| e.to_string())?;
+            if !dir
+                .join("session.sqlite3")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+                || std::env::current_dir()
+                    .and_then(|d| d.canonicalize())
+                    .map_err(|e| e.to_string())?
+                    != req.cwd
+            {
+                return Err(
+                    "durable load requires an existing journal in the original working directory"
+                        .into(),
+                );
+            }
+        }
         let cfg = config::resolve(&req.cwd, &self.args.flags()).map_err(|e| e.to_string())?;
         let enforcement =
             session::resolve_enforcement(cfg.policy.is_some(), cfg.policy.is_some(), cfg.sandbox)
                 .map_err(|e| e.detail)?;
         session::require_backend_support(enforcement).map_err(|e| e.detail)?;
+        #[cfg(feature = "durable-sessions")]
+        let durable = self
+            .args
+            .durable
+            .open_interactive(&cfg, enforcement)
+            .await?;
         let model = session::build(&cfg, CMD).map_err(|e| e.detail)?;
 
         let mut notices = Vec::new();
@@ -224,7 +266,8 @@ impl SessionFactory for Factory {
             security: cfg.security.clone(),
             workdir: req.cwd.clone(),
             system_prompt: system_prompt.clone(),
-            project_guidance: cfg.project_guidance.unwrap_or(true),
+            project_guidance: self.args.durable.session_dir.is_none()
+                && cfg.project_guidance.unwrap_or(true),
             strip_env,
             siem: cfg.siem.clone(),
             http_scope_advisory: self.args.http_scope_advisory,
@@ -241,6 +284,15 @@ impl SessionFactory for Factory {
             lines.lock().expect("report").push(line.to_string());
         };
         let mut built = self.build(spec, &report).await?;
+        #[cfg(feature = "durable-sessions")]
+        if let Some(session) = &durable {
+            session.bind_tools(&mut built.registry);
+            if let Some(request) = session.resume_request() {
+                notices.push(format!(
+                    "send /resume to continue or replay request {request}"
+                ));
+            }
+        }
         notices.extend(lines.into_inner().expect("report"));
 
         let context_inputs = bee::context::ContextInputs {
@@ -255,7 +307,11 @@ impl SessionFactory for Factory {
                     ctx
                 })
                 .map_err(|e| format!("invalid [context]: {e}"))?;
-        let models = model_choices(&cfg, &model.models, &context_inputs);
+        let models = if self.durable_session_id().is_some() {
+            vec![]
+        } else {
+            model_choices(&cfg, &model.models, &context_inputs)
+        };
         let stuck = cfg
             .stuck
             .resolve()
@@ -278,11 +334,20 @@ impl SessionFactory for Factory {
             .max(bee::repl::DEFAULT_DELEGATION_TIMEOUT_SECS);
         {
             let mut deps = (**built.registry.deps()).clone();
-            deps.task_hints.timeout_secs = Some(delegation_timeout_secs);
+            // Durable clients share one schema. The saved operation owns its deadline.
+            #[cfg(feature = "durable-sessions")]
+            let interactive = durable.is_none();
+            #[cfg(not(feature = "durable-sessions"))]
+            let interactive = true;
+            deps.task_hints.timeout_secs = interactive.then_some(delegation_timeout_secs);
             built.registry.set_deps(std::sync::Arc::new(deps));
         }
         // The session's id is its saved conversation's, whether it is new or being loaded.
-        let wakeups = bee::wakeup::store::WakeupStore::default_location(&req.cwd)
+        let wakeups = self
+            .durable_session_id()
+            .is_none()
+            .then(|| bee::wakeup::store::WakeupStore::default_location(&req.cwd))
+            .flatten()
             .map(bee::wakeup::Wakeups::new);
         if let Some(w) = &wakeups {
             bee::wakeup::install(&mut built.registry, w, &cfg.tools);
@@ -300,7 +365,13 @@ impl SessionFactory for Factory {
             .transpose()
             .map_err(|e| format!("invalid escalation configuration: {e}"))?;
         let config = ReplConfig {
-            system_prompt: built.system_prompt.clone(),
+            system_prompt: self.args.durable.system_prompt(&cfg, &built.system_prompt),
+            #[cfg(feature = "durable-sessions")]
+            durable,
+            #[cfg(feature = "durable-sessions")]
+            durable_timeout_secs: cfg.timeout_secs,
+            #[cfg(feature = "durable-sessions")]
+            durable_tool_call_limit: self.args.durable.tool_call_limit.unwrap_or(1024),
             agent_turn_budget: cfg.budget,
             tool_timeout_secs: cfg.tool_timeout_secs,
             delegation_timeout_secs,

@@ -236,6 +236,7 @@ mod http_attribution {
             port = http.port()
         );
         let server = McpServerConfig {
+            tool_timeout_secs: None,
             name: "probe".into(),
             transport: McpTransport::Stdio,
             command: Some("sh".into()),

@@ -311,15 +311,9 @@ fn fresh_session_id() -> String {
 
 /// `$XDG_RUNTIME_DIR/comb/<session>/`, or `<tmp>/comb-<uid>/<session>/`; mode 0700.
 fn private_dir(session_id: &str) -> Result<PathBuf, String> {
+    use bee_paths::{runtime, Runtime};
     use std::os::unix::fs::DirBuilderExt;
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .map(|p| p.join("comb"))
-        .unwrap_or_else(|| {
-            // SAFETY: getuid has no preconditions and cannot fail.
-            std::env::temp_dir().join(format!("comb-{}", unsafe { libc::getuid() }))
-        });
+    let base = runtime(Runtime::Comb).ok_or("cannot determine private runtime directory")?;
     let dir = base.join(session_id);
     std::fs::DirBuilder::new()
         .recursive(true)

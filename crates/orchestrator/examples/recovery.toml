@@ -1,0 +1,30 @@
+[[on]]
+name = "reservation"
+origin = "push"
+source = "inbox"
+topic = "reserve"
+
+[on.workflow]
+source = '''
+await tools.bash({command:"printf R >> ledger"});
+if (inputs.envelope.payload.reject) throw new Error("reservation rejected");
+return "accepted";
+'''
+tools = ["bash"]
+max_calls = 1
+max_evaluations = 2
+
+[on.recovery]
+timeout_secs = 60
+max_retries = 1
+backoff_secs = 1
+max_backoff_secs = 8
+
+[on.recovery.compensation]
+source = '''
+await tools.bash({command:"printf C >> ledger"});
+return inputs.failure.message;
+'''
+tools = ["bash"]
+max_calls = 1
+max_evaluations = 2

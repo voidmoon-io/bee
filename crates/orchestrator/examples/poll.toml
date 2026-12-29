@@ -1,0 +1,13 @@
+# Host-mode demonstration. The probe needs no tools or network access.
+[trigger]
+name = "guarded"
+schedule = "* * * * *"
+
+[probe]
+policy = "/dev/null"
+script = "return {wake:true,payload:{maintenance:true},next_state:{seen:true}};"
+tools = []
+
+[wake]
+policy = "/dev/null"
+task = "Report that maintenance has ended."

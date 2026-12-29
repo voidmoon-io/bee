@@ -8,6 +8,7 @@ rust-version.workspace = true
 description = "bee eBPF loader, scope lifecycle, and audit consumer (kernel-facing)."
 
 [dependencies]
+bee-paths.workspace = true
 bee-common = { workspace = true }
 bee-core = { workspace = true }
 thiserror = { workspace = true }

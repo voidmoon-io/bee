@@ -13,10 +13,6 @@ mod finding_ledger;
 #[cfg(feature = "source")]
 mod hunt_checkpoints;
 #[cfg(feature = "repro")]
-mod lesson_injection;
-#[cfg(feature = "repro")]
-mod lessons_ledger;
-#[cfg(feature = "repro")]
 mod pinned_reproduction;
 #[cfg(feature = "source")]
 mod pinned_source;

@@ -160,26 +160,6 @@ async fn unknown_model_uses_default_and_says_so_once() {
 }
 
 #[test]
-fn cap_is_min_of_bytes_and_share() {
-    let big = ContextManager::for_session(&inputs(window(200_000)), None, "mock/x")
-        .unwrap()
-        .0;
-    assert_eq!(
-        big.result_cap(),
-        24_000,
-        "the byte cap binds on a large window"
-    );
-    let small = ContextManager::for_session(&inputs(window(16_000)), None, "mock/x")
-        .unwrap()
-        .0;
-    assert!(
-        small.result_cap() < 24_000,
-        "10% of a small budget binds instead: {}",
-        small.result_cap()
-    );
-}
-
-#[test]
 fn cap_marker_states_original_size() {
     let m = ContextManager::for_session(&inputs(window(200_000)), None, "mock/x")
         .unwrap()

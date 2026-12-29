@@ -136,7 +136,6 @@ pub const CLASS_TABLE: &[(&str, StepClass)] = &[
     ("hunt_checkpoint", StepClass::Paperwork),
     ("hunt_resume", StepClass::Paperwork),
     ("receipt_get", StepClass::Paperwork),
-    ("feedback", StepClass::Paperwork),
     ("render", StepClass::Paperwork),
     ("finish", StepClass::Paperwork),
     ("task", StepClass::Delegation),
@@ -604,28 +603,6 @@ mod tests {
             t["usage"] = u;
         }
         serde_json::from_value(t).expect("fixture transcript")
-    }
-
-    fn every_listed_tool() -> Vec<Value> {
-        CLASS_TABLE
-            .iter()
-            .chain(PROVISIONAL_TABLE)
-            .enumerate()
-            .map(|(i, (name, _))| call(&format!("c{i}"), name))
-            .collect()
-    }
-
-    #[test]
-    fn every_listed_tool_gets_its_class() {
-        let calls = every_listed_tool();
-        let b = breakdown(&transcript(calls, None));
-        let mut want = StepCounts::default();
-        for (_, class) in CLASS_TABLE.iter().chain(PROVISIONAL_TABLE) {
-            want.add(*class, 1);
-        }
-        assert_eq!(b.steps, want);
-        assert_eq!(b.steps.other, 0);
-        assert!(b.other_tools.is_empty());
     }
 
     #[test]

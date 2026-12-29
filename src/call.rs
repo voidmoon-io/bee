@@ -25,6 +25,7 @@
 //! The REPL turns its `tool_timeout_secs` into [`TimeoutPolicy::PerCall`]; the episode passes its
 //! wall-clock deadline as [`TimeoutPolicy::Deadline`].
 
+use crate::wakeup::condition::ConditionTool;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
@@ -151,9 +152,6 @@ pub struct CallOutcome {
     pub refused_by_hook: Option<String>,
     /// The delegation this call ran (018); `result` is then its report.
     pub delegation: Option<Box<crate::transcript::DelegationRecord>>,
-    /// A delegation this call asked for and a deferring delegator left for the loop to run with
-    /// its siblings (018 US5). The loop resolves it before the result is used.
-    pub pending_delegation: Option<Box<crate::delegate::PendingDelegation>>,
 }
 
 impl CallOutcome {
@@ -215,7 +213,6 @@ fn stopped(reason: String, timed_out: bool, terminate: bool) -> CallOutcome {
         escalations: Vec::new(),
         refused_by_hook: None,
         delegation: None,
-        pending_delegation: None,
     }
 }
 
@@ -225,29 +222,23 @@ pub async fn run_call(
     registry: &mut ToolRegistry,
     esc: Option<Escalation<'_>>,
 ) -> CallOutcome {
-    run_call_with(input, sandbox, registry, esc, None).await
+    run_call_with_sink(input, sandbox, registry, esc, None, None).await
 }
 
-/// [`run_call`], for a loop that can delegate: a `task` call is fulfilled through `delegator` (018),
-/// under this call's deadline. Without one, a delegation the call asks for is refused.
-pub async fn run_call_with(
+/// A child proposal captures the authority and deadline at its exact call slot.
+/// Only the conversation interpreter can accept one.
+pub(crate) struct ChildRequest {
+    pub request: Box<crate::tools::DelegationRequest>,
+    pub policy: Option<bee_core::Policy>,
+    pub deadline: Instant,
+}
+
+pub(crate) async fn run_call_with_sink(
     input: CallInput<'_>,
     sandbox: &mut Sandbox,
     registry: &mut ToolRegistry,
     esc: Option<Escalation<'_>>,
-    delegator: Option<&crate::delegate::Delegator<'_>>,
-) -> CallOutcome {
-    run_call_with_sink(input, sandbox, registry, esc, delegator, None).await
-}
-
-/// [`run_call_with`], optionally forwarding throttled live output chunks from foreground tools
-/// (`bash`) to `sink`.
-pub async fn run_call_with_sink(
-    input: CallInput<'_>,
-    sandbox: &mut Sandbox,
-    registry: &mut ToolRegistry,
-    esc: Option<Escalation<'_>>,
-    delegator: Option<&crate::delegate::Delegator<'_>>,
+    child: Option<&mut Option<ChildRequest>>,
     sink: Option<&ToolOutputSink<'_>>,
 ) -> CallOutcome {
     // No call runs once bee's own executable is gone: its workers cannot be exec'd, and the model
@@ -282,7 +273,7 @@ pub async fn run_call_with_sink(
             sandbox,
             registry,
             esc,
-            delegator,
+            child,
             sink,
             deadline,
             &timeout_message,
@@ -562,7 +553,7 @@ async fn run_parallel_batch_from(
             Entry::Done(_) => None,
         })
         .collect();
-    let results = futures_util::future::join_all(futs).await;
+    let results = bee_orchestrator::children::join_admitted(futs).await;
 
     let mut result_iter = results.into_iter();
     for entry in &mut entries {
@@ -827,7 +818,7 @@ async fn run_call_inner(
     sandbox: &mut Sandbox,
     registry: &mut ToolRegistry,
     esc: Option<Escalation<'_>>,
-    delegator: Option<&crate::delegate::Delegator<'_>>,
+    child: Option<&mut Option<ChildRequest>>,
     sink: Option<&ToolOutputSink<'_>>,
     deadline: Instant,
     timeout_message: &str,
@@ -838,7 +829,7 @@ async fn run_call_inner(
         sandbox,
         registry,
         esc,
-        delegator,
+        child,
         sink,
         deadline,
         timeout_message,
@@ -861,7 +852,7 @@ fn run_call_inner_scoped<'a, 'e: 'a>(
     sandbox: &'a mut Sandbox,
     registry: &'a mut ToolRegistry,
     mut esc: Option<Escalation<'e>>,
-    delegator: Option<&'a crate::delegate::Delegator<'a>>,
+    child: Option<&'a mut Option<ChildRequest>>,
     sink: Option<&'a ToolOutputSink<'a>>,
     deadline: Instant,
     timeout_message: &'a str,
@@ -1129,72 +1120,27 @@ fn run_call_inner_scoped<'a, 'e: 'a>(
         outcome.proxy_audit = sandbox.drain_sidecar_audit();
         outcome.audit.extend(sandbox.drain_audit(server));
 
-        // 8. A delegation the call asked for (018): run the subagent, in its own scope, and put its
-        //    report in the call's place. The parent's own call is closed and drained by now, so nothing
-        //    the child does can land in it.
-        if let Some(req) = outcome.result.delegate.take() {
-            match delegator {
-                Some(d) if d.defer => {
-                    // The child is derived from what the session holds now, as if it ran now.
-                    outcome.pending_delegation =
-                        Some(Box::new(crate::delegate::PendingDelegation {
-                            request: req,
-                            call_id: tc.id.clone(),
-                            policy: esc.as_ref().map(|e| e.active.active().clone()),
-                        }));
-                }
-                Some(d) => {
-                    let done = crate::delegate::run(
-                        d,
-                        &req,
-                        crate::delegate::ParentView {
-                            policy: esc.as_ref().map(|e| e.active.active()),
-                            registry: &*registry,
-                            sandbox: &*sandbox,
-                            deadline,
-                            call_id: &tc.id,
-                        },
-                    )
-                    .await;
-                    // The report replaces the call's dispatched result, and with it that result's
-                    // receipt: record the report itself, so it survives elision (#201).
-                    outcome.result = registry.receipt_report(tc, done.result).await;
-                    outcome.delegation = Some(Box::new(done.record));
-                }
-                None => {
-                    outcome.result = ToolResult::error(format!(
-                    "{}: delegation is not available here (only a direct tool call can delegate)",
-                    tc.name
-                ));
-                }
+        if let Some(request) = outcome.result.delegate.take() {
+            if let Some(slot) = child {
+                *slot = Some(ChildRequest {
+                    request,
+                    policy: esc.as_ref().map(|e| e.active.active().clone()),
+                    deadline,
+                });
+                // The interpreter emits AfterToolResult once the actual report exists.
+                return;
             }
+            outcome.result = ToolResult::error(format!(
+                "{}: delegation is not available here (only a direct tool call can delegate)",
+                tc.name
+            ));
         }
-
-        if outcome.terminated.is_none() {
-            if let Some(e) = esc.as_mut() {
-                if let Err(reason) = crate::grants::escalate::lifecycle_step(
-                    e.config,
-                    e.active,
-                    StepEvent::AfterToolResult {
-                        call: tc,
-                        result: &outcome.result,
-                        audit: &outcome.audit,
-                    },
-                    sandbox,
-                    registry,
-                )
-                .await
-                {
-                    outcome.terminated = Some(reason);
-                }
-            }
-        }
+        after_tool_result(&mut esc, tc, outcome, sandbox, registry).await;
     })
 }
 
-/// The `AfterToolResult` lifecycle step for a call the session ran itself (a script or
-/// `tool_create`), unless the call already stopped the loop.
-async fn after_tool_result(
+/// Run the lifecycle step once the final result is available, including child reports.
+pub(crate) async fn after_tool_result(
     esc: &mut Option<Escalation<'_>>,
     tc: &ToolCall,
     outcome: &mut CallOutcome,
@@ -1550,23 +1496,7 @@ fn run_codemode_in_call<'a, 'e: 'a>(
                     let mut results = Vec::with_capacity(calls.len());
                     let mut i = 0usize;
                     while i < calls.len() {
-                        let remaining_budget =
-                            crate::tools::codemode::MAX_CALLS.saturating_sub(budget.calls) as usize;
-                        let par_run = if remaining_budget >= 2
-                            && is_codemode_batch_parallel_eligible(registry, &scope, &calls[i].name)
-                        {
-                            calls[i..]
-                                .iter()
-                                .take_while(|p| {
-                                    is_codemode_batch_parallel_eligible(registry, &scope, &p.name)
-                                })
-                                .count()
-                                .min(MAX_PARALLEL_TOOLS)
-                                .min(remaining_budget)
-                        } else {
-                            0
-                        };
-
+                        let par_run = scope.parallel_width(registry, &calls[i..], budget);
                         if par_run >= 2 {
                             let mut batch_calls = Vec::with_capacity(par_run);
                             for proposed in &calls[i..i + par_run] {
@@ -1663,17 +1593,6 @@ fn run_codemode_in_call<'a, 'e: 'a>(
             }
         }
     })
-}
-
-fn is_codemode_batch_parallel_eligible(
-    registry: &ToolRegistry,
-    scope: &crate::tools::codemode::Scope,
-    name: &str,
-) -> bool {
-    !registry.is_script_tool(name)
-        && !registry.is_vbash_tool(name)
-        && scope.allows(registry, name)
-        && can_parallelize_name(registry, name)
 }
 
 #[cfg(feature = "vbash")]
@@ -1835,29 +1754,7 @@ async fn run_vbash_in_call<'e>(
                 let mut results = Vec::with_capacity(calls.len());
                 let mut i = 0usize;
                 while i < calls.len() {
-                    let remaining_budget =
-                        crate::tools::codemode::MAX_CALLS.saturating_sub(budget.calls) as usize;
-                    let par_run = if remaining_budget >= 2
-                        && calls[i].name != "vbash"
-                        && calls[i].name != "codemode"
-                        && is_codemode_batch_parallel_eligible(registry, &scope, &calls[i].name)
-                    {
-                        calls[i..]
-                            .iter()
-                            .take_while(|p| {
-                                p.name != "vbash"
-                                    && p.name != "codemode"
-                                    && is_codemode_batch_parallel_eligible(
-                                        registry, &scope, &p.name,
-                                    )
-                            })
-                            .count()
-                            .min(MAX_PARALLEL_TOOLS)
-                            .min(remaining_budget)
-                    } else {
-                        0
-                    };
-
+                    let par_run = scope.parallel_width(registry, &calls[i..], budget);
                     if par_run >= 2 {
                         let mut batch_calls = Vec::with_capacity(par_run);
                         for proposed in &calls[i..i + par_run] {
@@ -2323,24 +2220,6 @@ fn _assert_send<'a>(
 ) {
     fn send<T: Send>(_: T) {}
     send(run_call(input, sandbox, registry, esc));
-}
-
-/// And with a delegator: a delegation runs a whole child loop inside the call.
-#[allow(dead_code)]
-fn _assert_send_delegating<'a>(
-    input: CallInput<'a>,
-    sandbox: &'a mut Sandbox,
-    registry: &'a mut ToolRegistry,
-    delegator: &'a crate::delegate::Delegator<'a>,
-) {
-    fn send<T: Send>(_: T) {}
-    send(run_call_with(
-        input,
-        sandbox,
-        registry,
-        None,
-        Some(delegator),
-    ));
 }
 
 #[allow(dead_code)]

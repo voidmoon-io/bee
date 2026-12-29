@@ -1,6 +1,6 @@
 # Feature Specification: bee Visual Rendering & Design Language
 
-> Runtime update: Rhai has been replaced by Monty Python. The original syntax below is historical; use [the Python API](../../docs/python-visuals.md) and the `.py` examples in this directory.
+> Bee now runs TypeScript through PsychoScript. The syntax below is historical. See the [visual API](../../docs/visuals.md) and [runnable examples](examples/).
 
 **Feature Branch**: `003-visual-render`
 

@@ -103,7 +103,6 @@ pub struct Store {
     activation: ActivationId,
     suspended: bool,
     staged_checkpoints: std::collections::BTreeSet<String>,
-    clock: crate::clock::SharedClock,
 }
 
 impl Store {
@@ -146,7 +145,8 @@ impl Store {
         }
         conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=1000; PRAGMA journal_size_limit=16777216;")?;
         let mut random = [0_u8; 16];
-        getrandom::fill(&mut random).map_err(|e| StoreError::Entropy(e.to_string()))?;
+        bee_userspace::hardening::fill_random_bytes(&mut random)
+            .map_err(|e| StoreError::Entropy(e.to_string()))?;
         let activation = ActivationId(u128::from_le_bytes(random));
         {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -200,14 +200,7 @@ impl Store {
             activation,
             suspended: false,
             staged_checkpoints: Default::default(),
-            clock: crate::clock::SystemClock::shared(),
         })
-    }
-
-    /// Replace the wall clock used for deadline checks (for deterministic tests).
-    pub fn with_clock(mut self, clock: crate::clock::SharedClock) -> Self {
-        self.clock = clock;
-        self
     }
 
     pub fn activation(&self) -> ActivationId {
@@ -249,18 +242,6 @@ impl Store {
     /// to the core; it must never release the candidate's pending effects.
     pub fn commit(&mut self, commit: &Commit) -> Result<CommitId, StoreError> {
         let result = self.commit_inner(commit, &[], &[]);
-        self.finish(result)
-    }
-
-    /// Commit a pruned snapshot and retire the admissions it no longer reports, atomically.
-    /// Retired admissions keep only their identity and digest; worker journals of pruned
-    /// operations go with them. Receipt files are never touched.
-    pub fn commit_retiring(
-        &mut self,
-        commit: &Commit,
-        retire: &[String],
-    ) -> Result<CommitId, StoreError> {
-        let result = self.commit_inner(commit, retire, &[]);
         self.finish(result)
     }
 
@@ -310,15 +291,15 @@ impl Store {
         appends: &[Append],
     ) -> Result<CommitId, StoreError> {
         self.check()?;
-        if commit.id.session != self.session || commit.snapshot.session != self.session {
+        if commit.id.session != self.session || commit.snapshot.session() != &self.session {
             return Err(StoreError::WrongSession);
         }
         if commit.id.activation != self.activation {
             return Err(StoreError::Stale);
         }
         if commit.expected_revision.checked_add(1) != Some(commit.id.revision)
-            || commit.id.revision != commit.snapshot.revision
-            || commit.snapshot.activation != Some(self.activation)
+            || commit.id.revision != commit.snapshot.revision()
+            || commit.snapshot.activation() != Some(self.activation)
         {
             return Err(StoreError::InvalidInput);
         }
@@ -559,9 +540,37 @@ fn read_snapshot(conn: &Connection, session: &SessionId) -> Result<Snapshot, Sto
     }
     let snapshot: Snapshot = serde_json::from_slice(&bytes)?;
     validate_snapshot(&snapshot).map_err(|_| StoreError::Corrupt)?;
-    if &snapshot.session != session || u64::try_from(revision).ok() != Some(snapshot.revision) {
+    if snapshot.session() != session || u64::try_from(revision).ok() != Some(snapshot.revision()) {
         return Err(StoreError::Corrupt);
     }
     checkpoints::validate_references(conn, &snapshot)?;
     Ok(snapshot)
+}
+
+/// Inspect a trusted session without acquiring the executor lease, creating
+/// a missing database, activating recovery, or publishing pending receipts.
+pub fn timeline(path: &Path, session: &SessionId) -> Result<Value, StoreError> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+    db.set_limit(
+        rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
+        (MAX_SNAPSHOT_BYTES + 4096) as i32,
+    )?;
+    db.busy_timeout(std::time::Duration::from_secs(5))?;
+    db.pragma_update(None, "trusted_schema", false)?;
+    let tx = db.unchecked_transaction()?;
+    if tx.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? != APPLICATION_ID
+        || !matches!(
+            tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+            5 | 6 | STORE_VERSION
+        )
+    {
+        return Err(StoreError::Corrupt);
+    }
+    Ok(read_snapshot(&tx, session)?.timeline())
 }

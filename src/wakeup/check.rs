@@ -6,6 +6,7 @@
 //! that nobody is there. A check never asks for consent, so one that meets a refusal fails, and the
 //! agent is woken to deal with it.
 
+use crate::wakeup::condition::ConditionTool;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,8 +27,9 @@ pub async fn run_checks(
 ) -> Vec<String> {
     let mut problems = Vec::new();
     for check in wakeups.take_checks() {
+        let mut job = None;
         let seen = match check.condition.call(&check.state, timer::now_unix()) {
-            None => look_at_job(wakeups, registry, &check.condition),
+            None => look_at_job(registry, &check.condition, &mut job),
             Some(_) if !registry.contains(check.condition.tool()) => Seen::Failed {
                 why: format!("this session has no `{}` tool", check.condition.tool()),
                 lasting: true,
@@ -61,6 +63,9 @@ pub async fn run_checks(
             }
         };
         problems.extend(wakeups.record(&check, seen).err());
+        if let Some((id, done)) = job {
+            wakeups.watch_job(id, done)
+        }
     }
     problems
 }
@@ -81,7 +86,11 @@ pub async fn settle(sandbox: &mut Sandbox) {
 }
 
 /// How the job a condition waits for stands. While it runs, bee is told when it ends.
-pub fn look_at_job(wakeups: &Arc<Wakeups>, registry: &ToolRegistry, condition: &Condition) -> Seen {
+pub(crate) fn look_at_job<'a>(
+    registry: &ToolRegistry,
+    condition: &'a Condition,
+    job: &mut Option<(&'a str, tokio::sync::watch::Receiver<bool>)>,
+) -> Seen {
     let Condition::Job { id } = condition else {
         return Seen::Failed {
             why: "not a job".into(),
@@ -91,7 +100,7 @@ pub fn look_at_job(wakeups: &Arc<Wakeups>, registry: &ToolRegistry, condition: &
     let jobs = &registry.deps().jobs;
     match (jobs.ended(id), jobs.done(id)) {
         (Ok(None), Ok(done)) => {
-            wakeups.watch_job(id, done);
+            *job = Some((id, done));
             Seen::Waiting {
                 seen: "still running".into(),
                 state: None,

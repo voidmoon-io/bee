@@ -1,5 +1,7 @@
 # Feature Specification: Durable Python Codemode
 
+> Historical design. The Python worker and prototype were removed. See the [current TypeScript implementation](implementation.md) for checkpoint compatibility and recovery.
+
 **Created**: 2026-10-31
 **Status**: Draft; Monty selected, continuation spike and durable composition/storage foundation implemented; session scheduling and tool exposure pending
 **Runtime**: Pydantic Monty, embedded through Rust in a supervised worker
@@ -91,7 +93,7 @@ Monty is selected; these gates validate its integration rather than reopen an en
 - [Snapshot contract](https://pydantic.dev/docs/monty/concepts/snapshots/): serialized continuation and restore trust requirements.
 - [Resource limits](https://pydantic.dev/docs/monty/limitations/resource_limits/): allocator and host enforcement responsibilities.
 
-Upstream documentation checked 2026-10-31. The isolated [worker spike](spike/README.md) pins and builds Monty 1.4.0 on Rust 1.96. Its continuation, interpreter limits, allocator ceiling and parent watchdog tests pass. Bee production dependencies are unchanged; its application requirement and development/CI toolchain now target Rust 1.96 to support Monty 1.4.0. Production packaging, durable storage and driver integration remain pending. Requirements above are proposed Bee behavior, not claims that Monty already provides a durable tool scheduler.
+Upstream documentation checked 2026-10-31. The isolated historical worker spike (removed) pins and builds Monty 1.4.0 on Rust 1.96. Its continuation, interpreter limits, allocator ceiling and parent watchdog tests pass. Bee production dependencies are unchanged; its application requirement and development/CI toolchain now target Rust 1.96 to support Monty 1.4.0. Production packaging, durable storage and driver integration remain pending. Requirements above are proposed Bee behavior, not claims that Monty already provides a durable tool scheduler.
 
 ## Implementation progress
 

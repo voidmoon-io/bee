@@ -131,8 +131,8 @@ The reusable chrome pieces, all built from the tokens + glyphs above:
 | **Grid** | `grid(rows, cols)` → cells hold any widget; spans union tracks | model-defined N×M dashboards ([plan](./grid-tui-plan.md)) |
 
 Render widgets — charts, gauges, tables, dot grids, sprites, grids — are authored in TypeScript by
-default ([visual scripting API](./python-visuals.md), `render_api`) and validated into a pure-serde
-`RenderSpec`; the deprecated Monty Python fallback builds the same shapes. The full component
+default ([visual scripting API](./visuals.md), `render_api`) and validated into a pure-serde
+`RenderSpec`. The full component
 pipeline and the grid system live in [the grid TUI plan](./grid-tui-plan.md).
 
 The frame has a two-row status rail (Cockpit v2): identity and model state on the first row,

@@ -22,8 +22,8 @@
 //! message it has seen and (when `delivery_id_header` is set) the sender's delivery ID, and
 //! rejects a repeat with `409`. A message is forgotten again only when it was turned away for a
 //! reason its sender is expected to retry (`429` rate limited, `503` queue full); one that
-//! authenticated but was malformed stays remembered. The memory is bounded and lives in this
-//! process only. When full, new deliveries receive 503 until space opens.
+//! authenticated but was malformed stays remembered. The journal retains bounded replay keys across
+//! restarts. When full, new deliveries receive 503 until space opens.
 //! Senders that sign a timestamp can be configured with `timestamp_header` +
 //! `signed_payload`, which also rejects captures older than `timestamp_tolerance_secs` across
 //! restarts; the replay memory of such a source always outlasts the period a signed timestamp
@@ -34,7 +34,7 @@
 //! slot. A connection that times out or breaks before a complete request head arrived counts as
 //! a failed attempt for its peer.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -53,9 +53,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{watch, Semaphore};
 
-use super::scheduler::IncomingWebhookEvent;
+use super::TriggerInbox;
+use bee_orchestrator::journal::deliveries::{Admission, Ingress, Push, ReplayKeys};
 
 /// Default maximum request body size accepted by the webhook listener (256 KiB).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 256 * 1024;
@@ -87,15 +88,15 @@ pub const DEFAULT_TIMESTAMP_TOLERANCE_SECS: u64 = 300;
 /// Longest replay window a source may configure (one day).
 const MAX_REPLAY_WINDOW_SECS: u64 = 86_400;
 /// Maximum live replay keys per source. Never evict unexpired keys.
-const REPLAY_MEMORY_MAX_KEYS: usize = 65_536;
+const REPLAY_MAX_KEYS: usize = 65_536;
 /// Most peer addresses tracked by the failed-request limiter.
 const FAILED_AUTH_MAX_TRACKED_PEERS: usize = 16_384;
 /// Longest delivery ID accepted from `delivery_id_header`.
 const MAX_DELIVERY_ID_BYTES: usize = 256;
 /// Seconds by which the replay memory of a timestamp-signed source must outlast twice the
 /// timestamp tolerance. A timestamp is acceptable for `2 * tolerance + 1` seconds (the comparison
-/// is inclusive and in whole seconds); the rest of the margin covers the wall clock, which the
-/// tolerance is measured on, being adjusted relative to the monotonic clock that ages the memory.
+/// is inclusive and in whole seconds). Both timestamp validation and durable
+/// expiry use the same wall clock.
 const REPLAY_WINDOW_MARGIN_SECS: u64 = 60;
 /// Longest bearer token, configured or presented. Every request hashes exactly this many bytes
 /// for the bearer comparison, whatever it sent and whatever source it named.
@@ -551,18 +552,16 @@ impl WebhookConfig {
                         event_prefix: src.event_prefix.clone(),
                         auth,
                         max_body_bytes,
-                        rate_limit_max_requests: src.rate_limit_max_requests as usize,
+                        rate_limit_max_requests: src.rate_limit_max_requests,
                         rate_limit_window: Duration::from_secs(src.rate_limit_window_secs),
-                        rate_window: Mutex::new(VecDeque::new()),
+
                         delivery_id_header: src
                             .delivery_id_header
                             .as_ref()
                             .map(|h| h.to_ascii_lowercase()),
-                        replay: (replay_window_secs > 0).then(|| {
-                            Mutex::new(ReplayMemory::new(
-                                Duration::from_secs(replay_window_secs),
-                                REPLAY_MEMORY_MAX_KEYS,
-                            ))
+                        replay: (replay_window_secs > 0).then_some(ReplayPolicy {
+                            window: Duration::from_secs(replay_window_secs),
+                            max_keys: REPLAY_MAX_KEYS,
                         }),
                     },
                 );
@@ -915,117 +914,10 @@ impl ResolvedAuth {
 }
 
 /// What a source remembers about a delivery it accepted.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum ReplayKey {
-    /// Digest of the signed message.
-    Digest([u8; 32]),
-    /// Sender-assigned delivery ID (unsigned).
-    DeliveryId(String),
-}
-
-/// The keys one request reserved in a [`ReplayMemory`], for giving them back.
 #[derive(Debug)]
-struct ReplayReservation {
-    seqs: Vec<u64>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ReplayError {
-    Duplicate,
-    Full,
-}
-
-/// Bounded, time-windowed memory of deliveries seen by one source.
-///
-/// `seen` and `order` always describe the same set of live keys: every key in `seen` has exactly
-/// one entry in `order`, under the sequence number `seen` holds for it, and the reverse.
-/// Capacity is therefore counted on live keys only.
-#[derive(Debug)]
-struct ReplayMemory {
+struct ReplayPolicy {
     window: Duration,
     max_keys: usize,
-    /// Live key -> sequence number of the reservation that holds it.
-    seen: HashMap<ReplayKey, u64>,
-    /// Live reservations in the order they were made, for expiry.
-    order: BTreeMap<u64, (Instant, ReplayKey)>,
-    next_seq: u64,
-    /// Latest time passed to `reserve`. Times are clamped to it so `order` is chronological even
-    /// when two requests sample the clock in one order and take the lock in the other.
-    latest: Option<Instant>,
-}
-
-impl ReplayMemory {
-    fn new(window: Duration, max_keys: usize) -> Self {
-        Self {
-            window,
-            max_keys: max_keys.max(1),
-            seen: HashMap::new(),
-            order: BTreeMap::new(),
-            next_seq: 0,
-            latest: None,
-        }
-    }
-
-    fn forget_oldest(&mut self) {
-        if let Some((_, (_, key))) = self.order.pop_first() {
-            self.seen.remove(&key);
-        }
-    }
-
-    /// Reserve a delivery atomically. Capacity pressure must never shorten the replay window.
-    fn reserve(
-        &mut self,
-        now: Instant,
-        keys: &[ReplayKey],
-    ) -> Result<ReplayReservation, ReplayError> {
-        let now = self.latest.map_or(now, |latest| latest.max(now));
-        self.latest = Some(now);
-        while let Some((_, (at, _))) = self.order.first_key_value() {
-            if now.duration_since(*at) < self.window {
-                break;
-            }
-            self.forget_oldest();
-        }
-        if keys.iter().any(|key| self.seen.contains_key(key)) {
-            return Err(ReplayError::Duplicate);
-        }
-        // A request carries at most a digest and a delivery ID.
-        let needed = keys
-            .iter()
-            .enumerate()
-            .filter(|(i, k)| !keys[..*i].contains(k))
-            .count();
-        if needed > self.max_keys.saturating_sub(self.order.len()) {
-            return Err(ReplayError::Full);
-        }
-        let mut seqs = Vec::with_capacity(needed);
-        for key in keys {
-            if self.seen.contains_key(key) {
-                // The same key twice in one request: one reservation holds it.
-                continue;
-            }
-            let seq = self.next_seq;
-            self.next_seq += 1;
-            self.seen.insert(key.clone(), seq);
-            self.order.insert(seq, (now, key.clone()));
-            seqs.push(seq);
-        }
-        debug_assert_eq!(self.seen.len(), self.order.len());
-        Ok(ReplayReservation { seqs })
-    }
-
-    /// Forget what `reservation` recorded: the delivery was turned away for a reason its sender
-    /// is expected to retry, so the retry must not be treated as a replay. Only this
-    /// reservation's own entries are removed; a key that has since expired, been evicted or been
-    /// reserved again by another request is left alone.
-    fn release(&mut self, reservation: &ReplayReservation) {
-        for seq in &reservation.seqs {
-            if let Some((_, key)) = self.order.remove(seq) {
-                self.seen.remove(&key);
-            }
-        }
-        debug_assert_eq!(self.seen.len(), self.order.len());
-    }
 }
 
 /// Peer identity for the failed-request limiter: the IPv4 address, or the /64 of an IPv6 address
@@ -1183,37 +1075,15 @@ struct ResolvedWebhookSource {
     event_prefix: Option<String>,
     auth: ResolvedAuth,
     max_body_bytes: usize,
-    rate_limit_max_requests: usize,
+    rate_limit_max_requests: u32,
     rate_limit_window: Duration,
-    rate_window: Mutex<VecDeque<Instant>>,
+
     delivery_id_header: Option<String>,
     /// `None` when replay memory is off for this source.
-    replay: Option<Mutex<ReplayMemory>>,
+    replay: Option<ReplayPolicy>,
 }
 
 impl ResolvedWebhookSource {
-    /// Admit an authenticated request against the per-source sliding-window rate limiter.
-    fn check_rate_limit(&self, now: Instant) -> bool {
-        let Ok(mut window) = self.rate_window.lock() else {
-            return false;
-        };
-        // Keep the window chronological when two requests sample the clock in one order and
-        // take the lock in the other.
-        let now = window.back().map_or(now, |&latest| latest.max(now));
-        while let Some(&front) = window.front() {
-            if now.duration_since(front) >= self.rate_limit_window {
-                window.pop_front();
-            } else {
-                break;
-            }
-        }
-        if window.len() >= self.rate_limit_max_requests {
-            return false;
-        }
-        window.push_back(now);
-        true
-    }
-
     /// Derive the logical event name for a verified request.
     fn resolve_event_name(&self, headers: &HeaderMap) -> Result<String, &'static str> {
         if let Some(hdr_name) = &self.event_header {
@@ -1270,8 +1140,7 @@ pub struct WebhookServer {
 
 struct WebhookServerState {
     config: ResolvedWebhookConfig,
-    event_route_counts: Arc<HashMap<String, usize>>,
-    event_tx: mpsc::Sender<IncomingWebhookEvent>,
+    inbox: TriggerInbox,
     /// The system clocks, except in tests.
     clock: crate::clock::SharedClock,
 }
@@ -1281,8 +1150,7 @@ impl WebhookServer {
     pub async fn bind(
         addr: SocketAddr,
         config: ResolvedWebhookConfig,
-        event_route_counts: Arc<HashMap<String, usize>>,
-        event_tx: mpsc::Sender<IncomingWebhookEvent>,
+        inbox: TriggerInbox,
     ) -> Result<Self, String> {
         let listener = TcpListener::bind(addr)
             .await
@@ -1297,8 +1165,7 @@ impl WebhookServer {
             active_connections: Arc::new(AtomicUsize::new(0)),
             state: Arc::new(WebhookServerState {
                 config,
-                event_route_counts,
-                event_tx,
+                inbox,
                 clock: crate::clock::SystemClock::shared(),
             }),
         })
@@ -1577,131 +1444,74 @@ where
         return failed(StatusCode::PAYLOAD_TOO_LARGE, "payload too large");
     }
 
-    // 7. Replay check, before validation and the rate limit so a replayed capture cannot use up
-    //    the source's window. A repeat counts as a failed request for the peer.
-    let mut reservation = None;
-    if let Some(memory) = &source.replay {
-        let mut replay_keys = vec![ReplayKey::Digest(replay_digest)];
+    // Store only digests. The body identity and the optional sender ID
+    // independently protect against replay within the source's window.
+    let keys = if let Some(policy) = &source.replay {
+        let mut keys = vec![[&[0u8][..], &sha256_array(&replay_digest)].concat()];
         if let Some(header) = &source.delivery_id_header {
-            let delivery_id = parts
+            let Some(id) = parts
                 .headers
                 .get(header.as_str())
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim)
-                .filter(|id| !id.is_empty() && id.len() <= MAX_DELIVERY_ID_BYTES);
-            let Some(delivery_id) = delivery_id else {
+                .filter(|id| !id.is_empty() && id.len() <= MAX_DELIVERY_ID_BYTES)
+            else {
                 return failed(
                     StatusCode::BAD_REQUEST,
                     "missing or invalid delivery id header",
                 );
             };
-            replay_keys.push(ReplayKey::DeliveryId(delivery_id.to_string()));
+            keys.push([&[1u8][..], &sha256_array(id.as_bytes())].concat());
         }
-        let result = memory
-            .lock()
-            .map_err(|_| ReplayError::Full)
-            .and_then(|mut memory| memory.reserve(now.instant, &replay_keys));
-        reservation = match result {
-            Ok(held) => Some(held),
-            Err(ReplayError::Duplicate) => {
-                return failed(StatusCode::CONFLICT, "duplicate delivery")
-            }
-            Err(ReplayError::Full) => {
-                return json_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    json!({"error": "replay memory unavailable; retry later"}),
-                )
-            }
-        };
-    }
-
-    match admit_authenticated(&state, source, &parts.headers, &body_bytes, now.instant) {
-        Ok(response) => response,
-        // Never valid, whoever sent it: it stays remembered, so the same signed message cannot
-        // be sent again, with the unsigned parts repaired or not.
-        Err(Rejected::Malformed(error)) => failed(StatusCode::BAD_REQUEST, error),
-        // Turned away for a reason the sender is expected to retry with the identical request:
-        // forget the delivery so the retry is not a replay.
-        Err(Rejected::Retryable(response)) => {
-            if let (Some(memory), Some(reservation)) = (&source.replay, &reservation) {
-                if let Ok(mut memory) = memory.lock() {
-                    memory.release(reservation);
-                }
-            }
-            response
-        }
-    }
-}
-
-/// Why an authenticated, non-replayed request was not queued.
-enum Rejected {
-    /// The request can never be accepted as sent (`400`).
-    Malformed(&'static str),
-    /// The request is valid but there is no room for it now (`429`, `503`).
-    Retryable(Response<Full<Bytes>>),
-}
-
-/// Validate, rate-limit and queue an authenticated, non-replayed request.
-///
-/// The order is what keeps the per-source rate limit for deliveries that can be queued:
-/// validation that costs the source nothing comes first, then a place in the queue is claimed,
-/// and only then is the rate limit charged.
-#[allow(clippy::result_large_err)]
-fn admit_authenticated(
-    state: &WebhookServerState,
-    source: &ResolvedWebhookSource,
-    headers: &HeaderMap,
-    body_bytes: &[u8],
-    now: Instant,
-) -> Result<Response<Full<Bytes>>, Rejected> {
-    // 8. Derive logical event name.
-    let event_name = source
-        .resolve_event_name(headers)
-        .map_err(Rejected::Malformed)?;
-
-    // 9. Strict JSON body parsing.
-    let payload: Value = serde_json::from_slice(body_bytes)
-        .map_err(|_| Rejected::Malformed("request body must be valid JSON"))?;
-
-    // 10. A place in the scheduler queue, claimed before the rate limit is charged so a full
-    //     queue does not cost the sender part of its window.
-    let Ok(queue_slot) = state.event_tx.try_reserve() else {
-        return Err(Rejected::Retryable(json_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({"error": "scheduler queue full or unavailable"}),
-        )));
+        Some(ReplayKeys {
+            keys,
+            window_ms: policy.window.as_millis() as i64,
+            max_keys: policy.max_keys,
+        })
+    } else {
+        None
     };
-
-    // 11. Per-source sliding-window ingress rate limit (valid authenticated requests only).
-    if !source.check_rate_limit(now) {
-        return Err(Rejected::Retryable(json_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            json!({"error": "rate limit exceeded"}),
-        )));
-    }
-
-    let matched_triggers = state
-        .event_route_counts
-        .get(&event_name)
-        .copied()
-        .unwrap_or(0);
-
-    queue_slot.send(IncomingWebhookEvent {
+    let parsed = source.resolve_event_name(&parts.headers).and_then(|name| {
+        serde_json::from_slice::<Value>(&body_bytes)
+            .map(|payload| (name, payload))
+            .map_err(|_| "request body must be valid JSON")
+    });
+    let invalid = parsed.as_ref().err().copied();
+    let (event_name, payload) = parsed.unwrap_or_default();
+    let push = Push {
         source: source.name.clone(),
         event_name: event_name.clone(),
         payload,
-        received_at: None,
-    });
-
-    Ok(json_response(
-        StatusCode::ACCEPTED,
-        json!({
-            "accepted": true,
-            "source": source.name,
-            "event": event_name,
-            "matched_triggers": matched_triggers,
-        }),
-    ))
+        pinned_unix: None,
+    };
+    let ingress = Ingress {
+        valid: invalid.is_none(),
+        replay: keys,
+        now_ms: i64::try_from(now.unix_ms).unwrap_or(i64::MAX),
+        rate_limit: source.rate_limit_max_requests,
+        rate_window_ms: i64::try_from(source.rate_limit_window.as_millis()).unwrap_or(i64::MAX),
+    };
+    let inbox = state.inbox.clone();
+    let result = tokio::task::spawn_blocking(move || inbox.admit(push, Some(&ingress))).await;
+    match result {
+        Ok(Ok((Admission::Accepted(id), matched))) => json_response(
+            StatusCode::ACCEPTED,
+            json!({"accepted":true,"source":source.name,"event":event_name,"matched_triggers":matched,"delivery":id}),
+        ),
+        Ok(Ok((Admission::Duplicate, _))) => failed(StatusCode::CONFLICT, "duplicate delivery"),
+        Ok(Ok((Admission::Malformed, _))) => failed(
+            StatusCode::BAD_REQUEST,
+            invalid.unwrap_or("malformed request"),
+        ),
+        Ok(Ok((Admission::Limited, _))) => json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"error":"rate limit exceeded"}),
+        ),
+        _ => json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error":"trigger inbox full or unavailable; retry later"}),
+        ),
+    }
 }
 
 fn json_response(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
@@ -1979,7 +1789,7 @@ mod tests {
             "timestamp_header = \"X-Ts\"\nsigned_payload = \"{timestamp}.{body}\"\ntimestamp_tolerance_secs = 900",
         ))
         .unwrap();
-        let memory = ok.sources["s"].replay.as_ref().unwrap().lock().unwrap();
+        let memory = ok.sources["s"].replay.as_ref().unwrap();
         assert_eq!(memory.window, Duration::from_secs(1860));
         // Strictly longer than the 2 * 900 + 1 seconds a timestamp can stay acceptable.
         assert!(memory.window > Duration::from_secs(2 * 900 + 1));
@@ -2005,107 +1815,6 @@ mod tests {
             hmac_sha256_parts(b"k", &[b"v0:", b"17", b":", b"{}"]),
             hmac_sha256(b"k", b"v0:17:{}")
         );
-    }
-
-    #[test]
-    fn replay_memory_is_windowed_bounded_and_releasable() {
-        let t0 = Instant::now();
-        let key = |n: u8| ReplayKey::Digest([n; 32]);
-        let mut memory = ReplayMemory::new(Duration::from_secs(10), 2);
-
-        assert!(memory.reserve(t0, &[key(1)]).is_ok());
-        assert!(memory
-            .reserve(t0 + Duration::from_secs(9), &[key(1)])
-            .is_err());
-        // A repeat of any one key refuses the whole delivery and records nothing.
-        assert!(memory.reserve(t0, &[key(2), key(1)]).is_err());
-        assert!(memory.reserve(t0, &[key(2)]).is_ok());
-        // Expired after the window.
-        let again = memory
-            .reserve(t0 + Duration::from_secs(10), &[key(1)])
-            .unwrap();
-
-        // Released keys can be reserved again straight away.
-        memory.release(&again);
-        assert!(memory
-            .reserve(t0 + Duration::from_secs(11), &[key(1)])
-            .is_ok());
-
-        let t1 = t0 + Duration::from_secs(100);
-        let mut memory = ReplayMemory::new(Duration::from_secs(10), 2);
-        memory.reserve(t1, &[key(1)]).unwrap();
-        assert_eq!(
-            memory.reserve(t1, &[key(2), key(3)]).unwrap_err(),
-            ReplayError::Full
-        );
-        assert_eq!(memory.seen.len(), 1);
-        memory.reserve(t1, &[key(2)]).unwrap();
-        assert_eq!(
-            memory.reserve(t1, &[key(3)]).unwrap_err(),
-            ReplayError::Full
-        );
-        assert_eq!(
-            memory.reserve(t1, &[key(1)]).unwrap_err(),
-            ReplayError::Duplicate
-        );
-        memory
-            .reserve(t1 + Duration::from_secs(10), &[key(3)])
-            .unwrap();
-    }
-
-    #[test]
-    fn released_reservations_do_not_evict_live_replay_keys() {
-        let t0 = Instant::now();
-        let key = |n: u16| {
-            let mut digest = [0u8; 32];
-            digest[..2].copy_from_slice(&n.to_be_bytes());
-            ReplayKey::Digest(digest)
-        };
-        let mut memory = ReplayMemory::new(Duration::from_secs(300), 4);
-
-        // One accepted delivery, then far more reserve-and-release rounds than the memory holds
-        // (requests that authenticated and were then turned away).
-        assert!(memory.reserve(t0, &[key(0)]).is_ok());
-        for n in 1..=100 {
-            let turned_away = memory.reserve(t0, &[key(n)]).unwrap();
-            memory.release(&turned_away);
-            assert_eq!(memory.order.len(), memory.seen.len());
-        }
-        assert_eq!(memory.seen.len(), 1);
-        assert!(
-            memory.reserve(t0, &[key(0)]).is_err(),
-            "the accepted delivery must still be remembered"
-        );
-    }
-
-    #[test]
-    fn release_removes_only_its_own_reservation() {
-        let t0 = Instant::now();
-        let key = ReplayKey::DeliveryId("d-1".into());
-        let mut memory = ReplayMemory::new(Duration::from_secs(10), 8);
-
-        // Request A reserves and is turned away; request B then reserves the same key and is
-        // accepted. A late or repeated release for A must not forget B's delivery.
-        let a = memory.reserve(t0, std::slice::from_ref(&key)).unwrap();
-        memory.release(&a);
-        assert!(memory.reserve(t0, std::slice::from_ref(&key)).is_ok());
-        memory.release(&a);
-        assert!(memory.reserve(t0, std::slice::from_ref(&key)).is_err());
-
-        // The same after A's reservation expired and the key was reserved afresh.
-        let mut memory = ReplayMemory::new(Duration::from_secs(10), 8);
-        let a = memory.reserve(t0, std::slice::from_ref(&key)).unwrap();
-        let later = t0 + Duration::from_secs(10);
-        assert!(memory.reserve(later, std::slice::from_ref(&key)).is_ok());
-        memory.release(&a);
-        assert!(memory.reserve(later, std::slice::from_ref(&key)).is_err());
-
-        // A time earlier than one already seen does not put the order out of sequence.
-        assert!(memory
-            .reserve(t0, &[ReplayKey::DeliveryId("d-2".into())])
-            .is_ok());
-        let instants: Vec<Instant> = memory.order.values().map(|(at, _)| *at).collect();
-        assert!(instants.windows(2).all(|pair| pair[0] <= pair[1]));
     }
 
     #[test]
@@ -2276,25 +1985,33 @@ mod tests {
     struct Harness {
         state: Arc<WebhookServerState>,
         clock: crate::clock::ManualClock,
-        events: mpsc::Receiver<IncomingWebhookEvent>,
+        _dir: tempfile::TempDir,
     }
 
     fn harness(toml_text: &str, queue: usize) -> Harness {
         let clock = crate::clock::ManualClock::at_unix_secs(1_700_000_000);
-        let (event_tx, events) = mpsc::channel(queue);
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = TriggerInbox::open(dir.path(), queue).unwrap();
         Harness {
             state: Arc::new(WebhookServerState {
                 config: resolve(toml_text).unwrap(),
-                event_route_counts: Arc::new(HashMap::new()),
-                event_tx,
+                inbox,
                 clock: clock.shared(),
             }),
             clock,
-            events,
+            _dir: dir,
         }
     }
 
     impl Harness {
+        fn take(&self) -> Push {
+            let inbox = &self.state.inbox;
+            let d = inbox.next(None).unwrap().unwrap();
+            inbox.claim(&d).unwrap();
+            inbox.finish(&d).unwrap();
+            d.event
+        }
+
         /// POST `body` to `/webhooks/<source>`; the body takes `read_secs` to arrive.
         async fn post(
             &self,
@@ -2329,7 +2046,7 @@ mod tests {
 
     #[tokio::test]
     async fn replay_capacity_returns_retryable_error_without_forgetting_deliveries() {
-        let h = harness(
+        let mut h = harness(
             r#"
             [[sources]]
             name = "s"
@@ -2342,11 +2059,14 @@ mod tests {
             "#,
             8,
         );
-        h.state.config.sources["s"]
-            .replay
-            .as_ref()
+        Arc::get_mut(&mut h.state)
             .unwrap()
-            .lock()
+            .config
+            .sources
+            .get_mut("s")
+            .unwrap()
+            .replay
+            .as_mut()
             .unwrap()
             .max_keys = 1;
         let first = r#"{"n":1}"#;
@@ -2460,7 +2180,7 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_authenticated_request_is_not_charged_and_stays_remembered() {
-        let mut h = harness(
+        let h = harness(
             r#"
             auth_failure_limit_max_requests = 0
             [[sources]]
@@ -2526,13 +2246,13 @@ mod tests {
                 "queue of one is full"
             );
         }
-        assert_eq!(h.events.try_recv().unwrap().event_name, "s.push");
+        assert_eq!(h.take().event_name, "s.push");
         assert_eq!(
             h.post("s", &headers_2, &body_2, 0).await,
             StatusCode::ACCEPTED,
             "retry after 503 is not a replay and the 503s were not charged"
         );
-        h.events.try_recv().unwrap();
+        h.take();
         for _ in 0..2 {
             assert_eq!(
                 h.post("s", &headers_3, &body_3, 0).await,

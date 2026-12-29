@@ -23,16 +23,16 @@ subsystem guides.
 
 ## Workspace
 
-Seven packages, one primary host executable ([ADR-0002](docs/adr/0002-present-bee-as-one-user-facing-application.md)),
-plus the standalone `comb` HTTP interception crate/CLI:
+One primary host executable ([ADR-0002](docs/adr/0002-present-bee-as-one-user-facing-application.md))
+backed by focused library crates, plus the standalone `comb` HTTP interception crate/CLI:
 
 ```text
 Cargo.toml           # workspace root *and* the `bee` application package
 src/                 # the harness library (episodes, tools, REPL core, TUI, workflows, render pipeline)
 src/app/             # the application layer: commands, config resolution, session construction
-workflows/           # declarative multi-stage workflow specs (e.g. refine.toml)
+workflows/           # declarative multi-stage workflow specs (e.g. audit.toml)
 crates/
-  common/  core/  userspace/  ebpf/  comb/  comb-cli/
+  common/  core/  paths/  data/  script/  orchestrator/  userspace/  ebpf/  comb/  comb-wire/  comb-cli/
 ```
 
 | Package | Role | Status |
@@ -40,9 +40,13 @@ crates/
 | `bee` (root) | The application and sole host executable, plus the harness library it drives | ✅ host-tested; kernel enforcement behind `--features enforce` |
 | `crates/common` | `#[repr(C)]` map layouts + verifier-safe matcher primitives (`no_std`) | ✅ implemented + tested |
 | `crates/core` | Policy types, TOML parsing, compiler/glob-lowering, attenuation validator, workflow spec/DAG validator, audit types | ✅ implemented + tested |
+| `crates/paths` | Cross-platform configuration, state, data, cache, and runtime path resolution ([ADR-0003](docs/adr/0003-cross-platform-config-and-data-paths.md)) | ✅ implemented + tested |
+| `crates/data` | Structured data lifting, extraction, diffing, and bounded rendering pipelines | ✅ implemented + tested |
+| `crates/script` | Embedded PsychoScript (TypeScript) compiler and visual/codemode host runtime | ✅ implemented + tested |
+| [`crates/orchestrator`](crates/orchestrator/README.md) | Session recovery, model streams, tool dispatch, trigger routing and workflow transitions | ✅ shared by headless, interactive and durable runs |
 | `crates/userspace` | Support detection, cgroup lifecycle, hardened launcher (incl. process hardening, FR-011), eBPF/Landlock/Seatbelt backends | ✅ host logic tested; ⏳ eBPF attach behind `--features enforce` |
 | `crates/ebpf` | LSM programs (`file_open`, `bprm_check_security`, `socket_connect`, path mutations, exfiltration), built as `bee-lsm` | ⏳ requires nightly bpf toolchain + BPF-LSM kernel |
-| `crates/comb` & `crates/comb-cli` | HTTP(S) interception library and standalone JSON-lines CLI: confined proxy worker, exchange store, replay, fuzz, diff (019) | ✅ host-tested; ⏳ kernel half on the VM matrix |
+| `crates/comb`, `crates/comb-wire` & `crates/comb-cli` | HTTP(S) interception library, pure wire-packet codec/mutator, and standalone CLI: confined proxy worker, exchange store, replay, fuzz, diff (019) | ✅ host-tested; ⏳ kernel half on the VM matrix |
 
 The `crates/` packages stay separate because their runtime, kernel, `no_std`, and BPF-target
 constraints earn it. The harness library does not: it has one consumer.
@@ -60,10 +64,44 @@ cargo clippy --workspace --all-targets
 The [Tear CLI models](test/tear/README.md) exercise concurrent initialization,
 provider configuration, and durable request replay against the built binary.
 CI runs them in the durable investigation recovery job.
+See the [orchestrator operations guide](docs/orchestrator-operations.md) for upgrade, backup and recovery instructions.
 
-> **MSRV note.** The `bee` application package requires Rust **1.97.1** (`rig-core` 0.47; Monty
-> 1.4 with `legacy-python`). `comb` and `comb-cli` require **1.96**. The embeddable sandbox crates — `bee-core`,
-> `bee-common`, and `bee-userspace` — keep **1.85**.
+The source build uses a pinned Git revision of PsychoScript. Before moving
+offline, run `cargo fetch --locked` with the same Cargo home, then build with
+`cargo build --locked --offline`. For an isolated build machine, run
+`cargo vendor --locked vendor > .cargo/vendor-config.toml` and transfer both outputs
+with the checkout. Build using `cargo --config .cargo/vendor-config.toml build --locked --offline`
+from the repository root. Publishing the dependent crates on crates.io requires
+a compatible registry release of PsychoScript first.
+
+Use the stable toolchain for the workspace. These minimums come from the package manifests.
+The locked dependency graph can require newer Rust. In particular, the locked `time` crate
+requires Rust 1.88 for `bee-core` and `bee-userspace`.
+
+<!-- msrv:start -->
+| Package | Declared minimum Rust |
+| --- | --- |
+| `bee` | 1.99.1 |
+| `bee-common` | 1.85 |
+| `bee-core` | 1.85 |
+| `bee-data` | 1.85 |
+| `bee-orchestrator` | 1.99.1 |
+| `bee-paths` | 1.85 |
+| `bee-script` | 1.99.1 |
+| `bee-userspace` | 1.85 |
+| `comb` | 1.96 |
+| `comb-cli` | 1.99.1 |
+| `comb-wire` | 1.85 |
+<!-- msrv:end -->
+
+CI runs the [live enforcement matrix](test/vm/README.md) on pull requests to main, pushes
+to main and version tags matching `v*`. Require a passing `enforce and concurrency type-check`
+job for the release commit. Missing KVM access, skipped cases and incomplete results fail the job.
+The portable library suite also runs on macOS and Windows.
+
+Bee reads operator skills from the [configuration directory](docs/adr/0003-cross-platform-config-and-data-paths.md)
+under `skills/`, then checks `~/.claude/skills` and project skills. Provider credit responses now
+use the cache directory. Existing caches can expire in place.
 
 Mutation testing of the scope-enforcement code (the path matcher, the policy-subset proof, host
 matching, the proxy scope, grants and delegation) is a manual job, not CI:
@@ -80,7 +118,7 @@ Try the CLI (works without a special kernel):
 ./target/debug/bee validate --policy policies/cargo-test.toml         # prove policy is runnable
 ./target/debug/bee validate --policy policies/subagent.toml \
                             --parent policies/parent.toml             # attenuation check
-./target/debug/bee validate --workflow workflows/refine.toml          # static DAG/script/policy check
+./target/debug/bee workflow validate workflows/audit.toml          # static DAG/script/policy check
 ```
 
 `bee validate` warns when an unpinned executable allow rule resolves through a
@@ -94,13 +132,11 @@ produce this warning. `bee check` checks kernel support, not policy rules.
 
 | Command | Purpose |
 |---------|---------|
-| `bee run` | Headless session: one agent episode, a batch, a concurrent batch, or a declarative workflow (`--workflow`). |
+| `bee run` | Headless session: one agent episode, a sequential batch, or a concurrent batch. |
 | `bee repl` | Full-screen interactive TUI with model-owned live panels, animated mascot, consent prompts, and optional shadow snapshots. |
 | `bee acp` | Serve the Agent Client Protocol over stdio for editor clients (T3 Code, Zed), with per-session model switching (`--features acp`). |
-| `bee workflow` | Offline-validate (`validate`) and execute (`run`) declarative typed multi-stage workflows with checkpointing and `--resume`. |
+| `bee workflow` | Run typed stages, dispatch PsychoScript events, [inspect and control durable runs](crates/orchestrator/README.md#operate-subscription-runs), and stream committed events. |
 | `bee trigger` | Validate (`validate`), evaluate (`tick`), and inspect (`status`) zero-LLM cron & event triggers. |
-| `bee refine` | Run a `$5`-capped offline self-improvement cycle: mine dev artifacts, propose one reversible edit, evaluate paired on frozen holdout, and emit a gate report (never auto-promotes). |
-| `bee harness` | Operator-side `list`, `show`, `diff`, `rollback`, and `promote` for reversible runtime harness-state revisions. |
 | `bee metrics` | Report recorded LLM usage, cost, latency, and per-episode step classes & cache re-read share (`bee metrics steps`). |
 | `bee credits` | Show prepaid API credit balances, burn pace, and spend-down recommendations across configured providers. |
 | `bee findings` | List and human-adjudicate findings in the project finding ledger (`--features findings`). |
@@ -108,7 +144,7 @@ produce this warning. `bee check` checks kernel support, not policy rules.
 | `bee http` | Export recorded Interceptor exchanges as HAR 1.2 with credentials stripped (`--features intercept`). |
 | `bee mcp` | Operator-side OAuth 2.1 `login`, `logout`, and `status` for remote MCP servers (`--features mcp`). |
 | `bee zword` | Operator-side `setup`, `status`, and inode-pinned zero-egress sandbox `policy` generator for [Zword](https://github.com/jlgore/zword) binary reverse engineering (`zword-mcp`). |
-| `bee check` / `validate` / `exec` | Diagnostics: verify backend gates, compile/attenuation-check policies/triggers/workflows, or run a single host command in a scope. |
+| `bee check` / `validate` / `exec` | Diagnostics: verify backend gates, compile/attenuation-check policies, or run a single host command in a scope. |
 
 ### The primary journeys
 
@@ -127,7 +163,7 @@ All session commands resolve the same **effective configuration** — explicit f
 `--config <file>`, then project configuration (`.bee/config.toml`), then user configuration
 (`~/.config/bee/config.toml`) — and refuse to start rather than run unenforced by accident.
 Operator-only sections (`[breaker]`, `[credits]`, `[provider.failover]`, `[provider.routing]`,
-`[provider.quota_park]`, `[telemetry]`, and widening grants) are refused in untrusted project
+`[provider.quota_park]`, and widening grants) are refused in untrusted project
 configuration. A session with no policy needs
 an explicit `--host` (or `--sandbox host`), which says out loud that tools will run as hardened
 host processes with no kernel scope. See
@@ -159,9 +195,7 @@ to start a new session.
 ### Model-owned panels, visuals & themes
 
 Visual scripts use **TypeScript via PsychoScript** by default, with bounded execution in a
-disposable `bee psychoscript-worker` process. `language: "python"` runs the deprecated Monty
-fallback only in a build with `--features legacy-python` (default-off, part of `full`); other
-builds refuse a Python script with a message naming that feature. Rhai is no longer supported. See the [visual scripting guide](docs/python-visuals.md).
+disposable `bee psychoscript-worker` process. See the [visual scripting guide](docs/visuals.md).
 
 The agent can address a rendered widget (tables, gauges, sparklines, line/bar/area/scatter charts,
 heatmaps, dot grids, log tails, sprites, and N×M `grid()` dashboards) to a named side panel with
@@ -586,19 +620,21 @@ var from sandboxed tool children, and attributes cost per route. In durable sess
 windows commit a `Parked` state (`--wait-on-park` to wait inline) and resume from the exact
 uncommitted turn once `resume_after` elapses.
 
-### Refusal-aware routing, local telemetry & calibrated refusal-risk classifier
+### Provider routing
 
-Built directly into `bee` (no feature flags required — active whenever configured in User
-configuration at `~/.config/bee/config.toml`), refusal-aware routing pairs category-specific
-reactive failover with an optional, 100% local CPU refusal-risk classifier (pure-Rust Candle
-`BAAI/bge-small-en-v1.5` + calibrated head).
+Bee supports operator-configured fallback providers. It no longer collects classifier
+training data or scores prompts locally. Existing databases and model bundles stay in place.
 
-> **100% local telemetry — zero phone-home:** `[telemetry]` never transmits anything off your
-> machine. It writes strictly to your local SQLite database
-> (`$XDG_STATE_HOME/bee/telemetry/refusals.sqlite`, mode `0600`) for one purpose only: letting you
-> train and recalibrate your own local refusal classifier off your own prompts that got refused or
-> denied by providers. Secret-bearing turns are dropped fail-closed and PII/target hosts are
-> redacted locally before anything is written.
+When upgrading, remove the `[telemetry]` and `[lessons]` sections, the provider metadata
+fields `auth_mode` and `cvp_tier`, and any `preflight_*`, `model_dir` or `scorer_timeout_ms`
+keys under `[provider.routing]`. Keep the fallback aliases you want to use.
+
+Remove calls to the retired `refine`, `feedback`, `harness` and `telemetry`
+commands from automation. Use `bee workflow validate`, `bee trigger validate`
+and `bee workflow run` for the former top-level validation and workflow flags.
+Use `bee run` for headless requests. The former `repl --no-tui` switch is gone.
+See [workflow storage and upgrades](crates/orchestrator/README.md#recovery-boundaries)
+before opening an existing state directory.
 
 ```toml
 # ~/.config/bee/config.toml (operator-only; API keys always stay in env vars, never in TOML)
@@ -613,36 +649,15 @@ path = "providers/local-qwen.toml"            # keyless local Ollama / vLLM
 
 [provider.routing]
 refusal_aliases       = ["openrouter-deepseek", "local-qwen"]
-preflight_mode        = "advisory"            # "off" | "advisory" | "route"
-preflight_threshold   = 0.70                  # calibrated 0.0–1.0 refusal probability
-preflight_min_support = "medium"              # "low" | "medium" | "high" (suppresses OOD reroutes)
-preflight_aliases     = ["local-qwen"]
 
 [provider.routing.category_aliases]
 cyber = ["local-qwen", "openrouter-deepseek"] # jump directly on Anthropic stop_details.category = "cyber"
-
-[telemetry]
-enabled             = true                    # local SQLite at $XDG_STATE_HOME/bee/telemetry/refusals.sqlite
-store_scrubbed_text = true                    # opt-in (default: false); secret-bearing turns are dropped fail-closed
 ```
 
 - **Mid-stream & HTTP refusal failover:** `FailoverModel` extracts structured `StopDetails`
   (including Anthropic `stop_details.category = "cyber"` and `cyber_verification.{type,tier}`),
   peeks early stream deltas when refusal fallbacks exist so mid-stream refusals transparently
   switch to the matching fallback route before polluting UI output or conversation history.
-- **Initialize or retrain your local classifier** via the CLI or the `refusal_classifier_init`
-  agent tool (both share the same initialization/verification pipeline):
-  ```bash
-  bee telemetry init              # initialize refusals.sqlite + train/verify local Candle bundle
-  bee telemetry init --retrain    # re-ingest new local outcomes & re-export calibrated bundle
-  bee telemetry stats             # inspect recorded turns, refusals, secret drops & reroutes
-  bee telemetry score --prompt "Verify SQLi PoC on authorized staging app"
-  bee telemetry export --out turns.jsonl
-  bee telemetry purge --yes
-  ```
-- See [`docs/refusal-routing-and-classifier.md`](docs/refusal-routing-and-classifier.md) for the
-  full provider-profile templates, fail-closed scrubbing invariants, calibration gates, and local
-  training pipeline details.
 
 ### Background bash jobs
 
@@ -668,7 +683,7 @@ reads stdin). It puts every tool call in one class:
 |---|---|
 | `target` | `http_send`, `http_replay`, `http_fuzz`, `repro_run` |
 | `analysis` | `bash`, `search`, `source_pin`, `source_read`, `ast_grep`, `symbols`, `git_log`, `web_fetch`, `scan`, `read_file`, `list_directory`, `glob`, and read-only `http_*` tools (`http_get`, `http_impact`, `http_history`, `http_sitemap`, `http_leads`, `http_scope`) |
-| `paperwork` | `record_finding`, `list_findings`, `hunt_checkpoint`, `hunt_resume`, `receipt_get`, `feedback`, `render`, `finish` |
+| `paperwork` | `record_finding`, `list_findings`, `hunt_checkpoint`, `hunt_resume`, `receipt_get`, `render`, `finish` |
 | `delegation` | `task`, `ask_model`, `consult` |
 | `other` | anything else, listed by name |
 
@@ -687,37 +702,47 @@ writes are priced separately.
 `[credits]` balances with local `events.jsonl` tail spend and prints burn pace and spend-down
 recommendations.
 
-### Cache-safe living lessons
+### Event-driven workflows
 
-With `repro`, a session can keep lessons about a source target across episodes in `.bee/lessons`
-(beside the finding ledger). A lesson is one line plus the `repro_run` report that proved it. Code
-admits it only when that report ran on a pinned snapshot, every positive fired and no control did
-(`lesson_propose`), and kills it when re-running on a newer commit gives a different decision
-(`lesson_recheck`; `lesson_contradict` marks it suspect).
+[`bee-orchestrator`](crates/orchestrator/README.md) handles model streams, ordered tool
+calls, durable session recovery, trigger admission, TOML stage transitions and PsychoScript
+effects. Rust hosts can subscribe to live headless and interactive messages, authenticated
+pushes and polled pages. Enable `durable-sessions` for committed message replay. TOML
+workflows use the SQLite journal in every Bee build. Pass `--workflows program.toml`
+to a durable `run`, `repl` or `acp` session. [Controllers](crates/orchestrator/README.md#directing-a-durable-turn)
+can answer locally, stop a proposed tool or steer a reply into another turn.
+They also cover [nested proposals and delegated agents](crates/orchestrator/README.md#nested-calls-and-delegated-agents).
+Observers consume committed messages. For external pushes and poll pages, use
+[`bee workflow serve` and `bee workflow submit`](crates/orchestrator/README.md#persistent-service)
+for automatic execution or `bee workflow dispatch` for a single pass.
+Both executors accept a [Linux enforcement policy](crates/orchestrator/README.md#enforced-external-workflows)
+with CPU, memory, process and elapsed-time limits, or explicit unconfined `--host` execution.
+See the [tested programs and delivery formats](crates/orchestrator/README.md#application-programs).
 
-Survivors are injected as a **cache-safe framed user-message prefix** — never by mutating the static
-system prompt — preserving prompt-cache prefix hits across episodes, REPL turns, compaction, and
-durable session resumes. After an episode, a separate lesson writer seeing only the episode's report
-and checkpoint receipt IDs can propose new ones:
-
-```toml
-[lessons]
-write        = true   # run the lesson writer after an episode (default false; project config may only turn it off)
-inject       = true   # inject living lessons digest into sessions on the same repository (default)
-max          = 10     # lessons injected at most
-recheck_max  = 5      # rechecks before the first turn; the rest are marked "unverified since"
-recheck_secs = 60     # time budget for those rechecks
-repository   = "."    # the source target (default: the working directory)
-```
-
-## Automation, workflows & reversible self-improvement
+Trusted hooks can block an operation before execution. Observer workflows consume
+accepted messages through the same inbox for live and durable sessions. Use the
+[activity view](crates/orchestrator/README.md#enforcement-and-observation) to
+watch conversation counts without receiving prompt text or tool results.
+[Workflow replay](crates/orchestrator/README.md#replay-and-fault-testing) checks
+committed decisions without reissuing tools. Existing workflow databases migrate
+on open and retain their previous tool receipts.
 
 ### Deterministic zero-LLM cron & event triggers (`bee trigger`)
 
+Use [wake controllers](crates/orchestrator/README.md#controlling-standalone-trigger-wakes)
+with `bee trigger tick --workflows` or `bee trigger watch --workflows` to suppress
+a proposed wake before Bee charges it or invokes a provider.
+
+[Webhook delivery](crates/orchestrator/README.md#durable-webhook-delivery) is journaled
+before `bee trigger watch` returns HTTP 202. Restart with the same state directory
+to resume pending subscribers. Check `bee trigger dlq` for interrupted or uncertain work.
+Watch runs up to four independent triggers concurrently. Set
+[`--concurrency`, `--inbox-capacity` and trigger priority](crates/orchestrator/README.md#trigger-execution-limits)
+to control parallelism and backlog size.
+
 Declarative trigger specs evaluate 5-field UTC cron schedules or event payloads using a bounded
-TypeScript probe script via PsychoScript (or deprecated legacy Monty Python via `language = "python"`
-or `.py` files) over read-only + registered MCP tools — **guaranteed at compile time to
-make zero LLM calls** unless the probe returns `wake = true` and passes per-`dedup_key` cooldown and
+TypeScript probe script via PsychoScript over read-only and registered MCP tools. The probe makes
+zero LLM calls. Bee only wakes an agent if the probe returns `wake = true` and passes per-`dedup_key` cooldown and
 sliding-window rate-limit checks. Wake payloads are wrapped in fresh 96-bit nonced
 `<untrusted-data source="trigger:<name>">` envelopes, and both probe and wake policies are statically
 attenuated against an operator ceiling:
@@ -731,15 +756,31 @@ attenuated against an operator ceiling:
 ### Declarative typed multi-stage workflows (`bee workflow`)
 
 Multi-stage TOML workflows compose **zero-LLM deterministic stages** (bounded TypeScript scripts via
-PsychoScript, deprecated legacy Monty Python via `language = "python"`, or typed bee tools) with **attenuated subagent stages**, typed JSON `output_schema` validation, bounded
+PsychoScript or typed bee tools) with **attenuated subagent stages**, typed JSON `output_schema` validation, bounded
 parallel `foreach` fan-outs, `<untrusted-data source="workflow:<stage>">` handoff framing, shared
-turn and USD budgets, and atomic checkpoints for crash/`--resume`:
+turn and USD budgets, and a durable journal for `--resume`.
 
 ```bash
-./target/debug/bee workflow validate workflows/refine.toml --policy policies/ceiling.toml
+./target/debug/bee workflow validate workflows/audit.toml --policy policies/ceiling.toml
 ./target/debug/bee workflow run workflows/my-flow.toml --policy policies/ceiling.toml --provider provider.toml
 ./target/debug/bee workflow run workflows/my-flow.toml --resume <run-id>
 ```
+
+Bee claims each stage and each `foreach` item before execution and records the result in
+`<checkpoint-dir>/.run-<run-id>/journal.sqlite3`. Resume with the same definition, inputs
+and trigger context to keep the original deadline and usage. Only one writer can run
+a given ID at a time. JSON-only checkpoints are retired. Bee leaves `<run-id>.json`
+untouched and refuses to start over under that ID. Review prior effects before starting
+a new run with a different ID.
+An interrupted claim blocks further execution. Inspect `workflow timeline --stages`
+and [reconcile the attempt](crates/orchestrator/README.md#recovery-boundaries)
+before resuming. A confirmed result advances the workflow without repeating the action.
+
+Bee pins [PsychoScript v0.22.0](https://github.com/anomalyco/psychoscript/releases/tag/v0.22.0)
+(Rust crate 0.10.3, revision `aebf7d67`). Finish suspended scripts before upgrading. Unframed
+snapshots and continuations from incompatible runtimes cannot resume. A durable session
+bound to the previous runtime can also fail its compatibility check. Review any effects
+already performed before starting a fresh run.
 
 The [review workflow proof of concept](workflows/review/README.md) compares two finding views,
 triages new IDs and produces a Markdown summary with an optional CI gate. The combined
@@ -757,33 +798,6 @@ Static validation proves DAG/FSM soundness, script syntax, tool/feature availabi
 finding-adjudication exclusion, and `stage_policy ⊆ parent` for every stage before any kernel scope
 or LLM client exists.
 
-### Reversible harness-state & `$5`-capped refinement (`bee harness`, `bee refine`)
-
-Agents can propose reversible candidate edits to non-authoritative harness artifacts (notes,
-instructions-only skills, and playbook drafts) via the `harness_state` tool. Proposals enter an
-append-only, symlink-safe ledger at `.bee/harness-state/ledger.jsonl` with unique rollback IDs and
-unified diffs; protected targets (`policy`, `hooks`, `breaker`, `chrome`, `config`, `sandbox`, `mcp`,
-or any skill frontmatter declaring capabilities) are rejected fail-closed. **Promotion to `active`
-is operator-only**:
-
-```bash
-./target/debug/bee harness list
-./target/debug/bee harness diff <revision-id>
-./target/debug/bee harness rollback <revision-id> --reason "regression on holdout"
-./target/debug/bee harness promote <revision-id> --note "verified +2 milestones"
-```
-
-`bee refine` runs the 4-stage declarative self-improvement workflow in [`workflows/refine.toml`](workflows/refine.toml)
-under a hard `$5.00` ceiling (`mine` dev artifacts only → attenuated `propose` creating one
-candidate revision → deterministic paired baseline-vs-candidate `evaluate` on the frozen
-family-disjoint `source-v2` holdout corpus → deterministic `gate_and_report` writing
-`refine-report.json` and `REPORT.md`). It **never** auto-promotes:
-
-```bash
-./target/debug/bee refine --mock --output /tmp/refine-smoke       # zero-spend offline pipeline smoke
-./target/debug/bee refine --provider provider.toml --output ./out # live $5-capped refinement cycle
-```
-
 ### MCP & on-demand codemode discovery (`--features mcp`)
 
 Remote MCP servers configured with `auth = "oauth"` use operator-side OAuth 2.1 sign-in
@@ -791,7 +805,7 @@ Remote MCP servers configured with `auth = "oauth"` use operator-side OAuth 2.1 
 stored credentials and never open browsers.
 
 Setting `codemode = true` on a `[[mcp.servers]]` entry keeps large MCP tool catalogs out of the
-top-level LLM prompt while keeping them callable inside Monty `codemode` scripts via
+top-level LLM prompt while keeping them callable inside TypeScript `codemode` scripts via
 harness-provenance `mcp_list_tools` and `mcp_describe_tool` discovery helpers, with sequential audit
 attribution and provenance taint propagation onto enclosing results. Per-server
 `tool_timeout_secs` can also override `[mcp] tool_timeout_secs` for slower analysis servers.
@@ -803,18 +817,31 @@ network egress, inode-pinned execution, and a matching `skills/zword` agent skil
 
 ## Durable sessions (opt-in)
 
-Agents can call `feedback({"category":"confusion","message":"..."})` to leave feedback about the
-harness or tools (`bug`, `confusion`, `suggestion`, `positive`; nonblank, at most 4,000 chars).
-Feedback is included in the default tool set and stored in the transcript (with receipts in durable
-sessions) without ending the run.
+The [conversation engine](crates/orchestrator/src/engine.rs) drives both live turns and recovery.
+Build with `--features durable-sessions,acp` to hand a SQLite session between clients.
+Use the same absolute `--session-dir`, `--session-id`, working directory, provider, tools,
+system prompt, visual settings and sandbox settings. Close each client before opening the next.
+Durable clients share the headless default system prompt. If a previous TUI session used a
+different prompt, supply its original text with `--system`.
 
-With `--features durable-sessions`, `run` and `repl` share a SQLite-persisted session using
-`--session-dir`, `--session-id`, and `--request-id` or `--resume`. Committed results retain their
-receipts on reopen; interrupted tools with unknown outcomes are never automatically repeated;
-attempt budgets, retry deadlines, milestone plans, and quota parks survive restart; and
-`--tool-call-limit` bounds tool attempts.
+- `bee run` accepts `--task TEXT --request-id ID` for new work and `--resume ID` for recovery.
+- `bee repl` restores committed messages and automatically continues unfinished work.
+- `bee acp` with these session flags accepts `session/load` for that ID only. Loading replays
+  history without running the pending request. Send a text prompt containing only `/resume`
+  to continue it. Start ACP with `--resume ID` to select a specific request for replay.
+  Client-supplied MCP servers and model changes are disabled for this session.
 
-Durable sessions expose `codemode`: bounded Python composes registered tools with `call_tool`,
+Committed results retain their receipts on reopen. Bee never automatically repeats an
+interrupted tool with an unknown outcome. Attempt budgets, retry deadlines, milestone plans
+and quota parks survive restart. `--tool-call-limit` bounds tool attempts.
+
+Durable submissions accept text only. The exchange API rejects images and PDFs before
+submitting or resuming work. Ordinary exchanges can still send attachments.
+
+Removing the embedded Python worker changed the durable session fingerprint. If an older session
+reports an incompatible runtime or configuration, start a fresh session.
+
+Durable TypeScript scripts compose registered tools with `call_tool`. Bee
 admits up to four calls together with `call_tools`, and can nest scripts four levels deep while
 keeping normal consent, budget, receipt, and recovery rules. See
 [durable sessions plan](docs/durable-sessions-plan.md#stage-4-implementation) and
@@ -837,7 +864,7 @@ cargo build --features astgrep,astgrep-rust              # just structural searc
 | `astgrep` + `astgrep-<lang>` | `ast_grep` | Structural search over the parse tree, so a match in a comment or string literal is not a match. One feature per grammar (`rust`, `python`, `javascript`, `typescript`, `go`, `c`, `cpp`, `java`, `ruby`). |
 | `findings` | `record_finding`, `list_findings`, `receipt_get` | Append-only finding ledger and durable evidence receipts, with impact labeled `proven` vs `asserted` from cited receipts. |
 | `source` | `source_pin`, `source_read`, `hunt_checkpoint`, `hunt_resume` | Commit-pinned source evidence and durable source-grounded investigation hypotheses across sessions. |
-| `repro` | `repro_run`, `lesson_propose`, `lesson_recheck`, `lesson_contradict` | Repeated behavior experiments with mandatory negative controls, commit comparison, and code-verified living lessons. |
+| `repro` | `repro_run` | Repeated behavior experiments with mandatory negative controls and commit comparison. |
 | `cvss` | `cvss` | Severity **computed** from a vector, never asserted by the model. |
 | `scanners` | `scan` | External scanner adapters — Opengrep for pattern rules, CodeQL (`--build-mode=none` with bundle version pin) for whole-program analysis. Implies `findings`. |
 | `gitlog` | `git_log` | Read-only repository history (`log`, `blame`) via `gix`, run as a scope-joined child so `.git` reads stay under kernel enforcement. |
@@ -998,7 +1025,7 @@ detection, cgroup resource limits) and never silently downgrade.
 * [`docs/design-system.md`](docs/design-system.md) — TUI visual language, semantic roles, mascot & motion axes
 * [`docs/tui-cockpit-v2.md`](docs/tui-cockpit-v2.md) — the Cockpit v2 frame: status rail, turn cards, dock, palette
 * [`docs/agentic-visualization-v2.md`](docs/agentic-visualization-v2.md) — live panel protocol, bindings, interaction, layout ownership
-* [`docs/python-visuals.md`](docs/python-visuals.md) — visual scripting API (TypeScript default, Python legacy) and sandbox limits
+* [`docs/visuals.md`](docs/visuals.md) — visual scripting API (TypeScript) and sandbox limits
 * [`docs/harness-library.md`](docs/harness-library.md) — harness architecture, build modes, and credential isolation
 * [`docs/hardening.md`](docs/hardening.md) — execution, subprocess, cgroup, MCP, and storage guarantees
 * [`docs/durable-sessions-plan.md`](docs/durable-sessions-plan.md) — durable SQLite session architecture and recovery

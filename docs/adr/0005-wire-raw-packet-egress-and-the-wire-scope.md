@@ -28,7 +28,7 @@ Wire is driven by a model through tools, so its authority has to be bounded the 
 All raw sockets belong to **`bee wire-worker`**, which runs in its own kernel scope (the **wire scope**) beside the tool scope. This mirrors how `bee proxy-worker` runs in the proxy scope.
 
 - Tool children never get `AF_PACKET`, `SOCK_RAW` or `CAP_NET_RAW`. **Today's seccomp filter does not guarantee this on its own.** It denies those sockets only in network-enforced mode (`SeccompFilter::for_policy(network_enforced)`, where `network_enforced` means the policy grants TCP ports). The base filter allows them, so what stops a child today is that it lacks `CAP_NET_RAW` in the host namespace. Before Wire ships, the base filter must deny `socket(AF_PACKET, *)` and `socket(AF_INET | AF_INET6, SOCK_RAW)` unconditionally, with tests for both policy modes. Wire must not rely on the capability alone.
-- The model reaches raw I/O only through the `net_*` tools and codemode (PsychoScript, and Monty under `legacy-python`). These send typed requests over the worker's control channel. Each request is scope-checked twice, by the harness and by the worker, before anything is built or sent.
+- The model reaches raw I/O only through the `net_*` tools and PsychoScript codemode. These send typed requests over the worker's control channel. Each request is scope-checked twice, by the harness and by the worker, before anything is built or sent.
 - The worker gets its own seccomp profile. It allows `socket(AF_PACKET, SOCK_RAW | SOCK_DGRAM)` and `socket(AF_INET | AF_INET6, SOCK_RAW)`, and nothing else beyond what the proxy worker already has. It still denies `io_uring` and keeps `no_new_privs`.
 
 ### 2. The lab is a network namespace that the worker cannot leave

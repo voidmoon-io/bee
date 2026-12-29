@@ -7,6 +7,8 @@
 mod durable_codemode;
 #[cfg(feature = "durable-sessions")]
 mod durable_command;
+#[cfg(all(feature = "durable-sessions", unix))]
+mod durable_delegation;
 #[cfg(feature = "durable-sessions")]
 mod durable_driver;
 mod durable_evidence;
@@ -18,3 +20,12 @@ mod durable_milestones;
 mod durable_plugins;
 #[cfg(feature = "durable-sessions")]
 mod durable_session_dir;
+
+#[cfg(all(
+    feature = "acp",
+    feature = "tui",
+    feature = "durable-sessions",
+    not(feature = "enforce"),
+    target_os = "linux"
+))]
+mod cross_client;

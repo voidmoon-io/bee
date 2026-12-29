@@ -32,7 +32,29 @@ pub struct FileObservationCache {
     inner: Arc<Mutex<HashMap<String, String>>>,
 }
 
+tokio::task_local! {
+    pub(crate) static WORKFLOW_FILES: FileObservationCache;
+}
+
 impl FileObservationCache {
+    #[cfg(feature = "durable-sessions")]
+    pub(crate) fn shared_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+    #[cfg(feature = "durable-sessions")]
+    pub(crate) fn snapshot(&self) -> std::collections::BTreeMap<String, String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+    fn current(&self) -> Self {
+        WORKFLOW_FILES
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| self.clone())
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -42,14 +64,16 @@ impl FileObservationCache {
     }
 
     pub fn record(&self, path: &str, sha256: String) {
-        self.inner
+        self.current()
+            .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(Self::key(path).to_string(), sha256);
     }
 
     pub fn get(&self, path: &str) -> Option<String> {
-        self.inner
+        self.current()
+            .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(Self::key(path))

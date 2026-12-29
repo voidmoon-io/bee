@@ -249,17 +249,10 @@ fn archive_url(tool: BloodTool, target: HostTarget) -> String {
 }
 
 fn default_bin_dir() -> Result<PathBuf, String> {
-    let root = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .map(|p| p.join(".local/share"))
-        })
+    let root = bee_userspace::os::paths::Root::Data
+        .current()
         .ok_or("no absolute data directory; pass --dir <DIR> explicitly")?;
-    Ok(root.join("bee/tools/bin"))
+    Ok(root.join("tools/bin"))
 }
 
 fn shims_dir_for(bin_dir: &Path) -> PathBuf {

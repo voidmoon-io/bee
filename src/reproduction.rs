@@ -487,7 +487,7 @@ async fn run_inner(
                     let mut audit = sandbox.drain_audit(None);
                     sandbox.retain_audit(&mut audit);
                     journal
-                        .complete(
+                        .complete_probe(
                             &key,
                             crate::session::durable::store::journal::ProbeResult {
                                 output: serde_json::to_value(&observation)

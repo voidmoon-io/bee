@@ -1,12 +1,13 @@
 name: CI
 
 # User-space crates build on STABLE (constitution Principle V / NFR-003). The eBPF `enforce` path
-# needs nightly + bpf-linker + a BPF-LSM kernel, so it can't run on stock runners — it gets a
-# separate required type-check job (see `enforce-check`).
+# uses nightly + bpf-linker, then runs on a BPF-LSM kernel inside a KVM guest.
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
 
@@ -29,6 +30,18 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
+  portable:
+    name: Portable libraries (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p bee-common -p bee-core -p bee-paths -p bee-data -p bee-script -p bee-orchestrator --lib
+
   fmt:
     name: rustfmt
     runs-on: ubuntu-latest
@@ -40,6 +53,8 @@ jobs:
           components: rustfmt
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
+      - name: Check documented Rust minimums
+        run: python3 test/check-msrv.py
 
   antislop:
     name: antislop (Rust slop check)
@@ -88,8 +103,6 @@ jobs:
         run: mbx clippy --features mcp,sec,astgrep-rust --locked --all-targets -- -D warnings
       - name: clippy (headless)
         run: mbx clippy --no-default-features --locked --all-targets -- -D warnings
-      - name: clippy (legacy Python runtime)
-        run: mbx clippy --features legacy-python --locked --all-targets -- -D warnings
       - name: clippy (acp)
         run: mbx clippy --features acp,mcp,test-support --locked --all-targets -- -D warnings
       - name: clippy (production anti-slop lints)
@@ -137,19 +150,17 @@ jobs:
         run: mbx nextest run --no-default-features --locked
       - name: test (MCP and security tools)
         run: mbx nextest run --features mcp,sec,astgrep-rust --locked
-      - name: test (legacy Python runtime)
-        # Monty is default-off; these targets cover `language = "python"` and the render tool's
-        # Python-scripted fit/sandbox cases.
+      - name: Test workflow journal and committed session events
         run: |
-          mbx nextest run --features legacy-python --locked --test legacy_python
-          mbx nextest run --features legacy-python --locked --test core \
-            -E 'test(trigger_workflows::) | test(declarative_workflows::)'
-          mbx nextest run --features legacy-python,durable-sessions --locked --test durable \
-            -E 'test(durable_codemode::)'
-      - name: test (virtual shell, SIEM and Python with full features)
-        # Feature unification changes JSON map ordering. Exercise the rendered tables
-        # and the HTTP history snapshot with interception and Python enabled together.
-        run: mbx nextest run --features full --locked --test vbash --test purple --test legacy_python
+          mbx nextest run --locked -p bee-orchestrator --features sqlite
+          mbx nextest run --locked -p bee --features durable-sessions --test durable -E 'test(durable_command::controllers_) | test(program_observes_committed_tools) | test(committed_session_events) | test(webhook_and_poll_subscriptions)'
+      - name: Test CLI, TUI and ACP recovery
+        run: mbx nextest run --locked -p bee --features durable-sessions,acp --test durable -E 'test(cross_client::) | test(durable_delegation::) | test(durable_driver::sigkill_)'
+      - name: Test durable scripts, plugins, milestones and file tools
+        run: mbx nextest run --features durable-sessions --locked --test durable --test core -E 'test(durable_codemode::) | test(durable_milestones::) | test(durable_plugins::) | test(durable_session_dir::) | test(file_tools::codemode::)'
+      - name: Test virtual shell and SIEM
+        run: |
+          mbx nextest run --features full --locked --test vbash --test purple
       - name: test (ACP agent)
         # 026: `bee acp` against a scripted ACP client; the consent cases use the scripted-audit
         # host sandbox (`test-support`).
@@ -169,6 +180,7 @@ jobs:
         run: |
           mbx nextest run --features test-support --locked --test test_support
           mbx nextest run --features intercept,test-support --locked --test test_support --test intercept
+          mbx nextest run --features intercept,test-support --locked --test core -E 'test(http_history_pane)'
 
   durable:
     name: durable investigation recovery
@@ -193,12 +205,13 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
-      - name: Tear CLI models
+      - name: Orchestrator upgrade rehearsal and Tear CLI models
         timeout-minutes: 5
         run: |
           # Ask Cargo for the same binary used by the durable integration tests.
           binary=$(cargo build --offline --locked --features durable-sessions,repro --bin bee --message-format=json \
             | jq -er 'select(.reason == "compiler-artifact" and .target.name == "bee" and .executable != null) | .executable')
+          python3 test/orchestrator-release.py --bee "$binary"
           wire=$(cargo build --offline --locked -p comb-wire --example wire_cli --message-format=json \
             | jq -er 'select(.reason == "compiler-artifact" and .target.name == "wire_cli" and .executable != null) | .executable')
           cd test/tear
@@ -207,7 +220,8 @@ jobs:
 
   enforce-check:
     name: enforce and concurrency type-check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
       - name: Install stable toolchain (outer build)
@@ -254,3 +268,29 @@ jobs:
         run: |
           mbx check --features enforce --tests --locked
           mbx check --features concurrent,mcp,sec,astgrep-rust --tests --locked
+
+      - name: Prepare live enforcement guest
+        run: |
+          sudo apt-get install -y acl genisoimage qemu-system-x86 qemu-utils
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+      - name: Run and validate the live enforcement matrix
+        timeout-minutes: 90
+        env:
+          # Keep release optimizations without whole-program LTO on hosted runners.
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: test/vm/local.sh
+      - name: Verify durable cross-client recovery under BPF LSM
+        timeout-minutes: 60
+        run: bash test/vm/local.sh durable
+      - name: Verify PsychoScript enforcement under BPF LSM
+        timeout-minutes: 60
+        run: bash test/vm/local.sh codemode
+      - name: Preserve guest diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: enforcement-guest-logs
+          path: ~/.cache/bee/kvm/run.*/*.log
+          if-no-files-found: ignore
+          retention-days: 5

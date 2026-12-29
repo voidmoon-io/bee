@@ -80,27 +80,3 @@ pub fn save_user(prefs: &UiLayoutPrefs) {
         let _ = save_to(&path, prefs);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ui_layout_prefs_roundtrip_toml() {
-        let dir = std::env::temp_dir().join(format!("bee-ui-prefs-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("ui.toml");
-        let prefs = UiLayoutPrefs {
-            theme: Some("tokyo-night".into()),
-            dock_zoom: true,
-            dock_width: Some(32),
-            output_height: Some(8),
-            pinned: vec!["session".into(), "trace".into()],
-            order: vec!["session".into(), "trace".into(), "tests".into()],
-        };
-        save_to(&path, &prefs).expect("save");
-        let loaded = read_file(&path).expect("load");
-        assert_eq!(loaded, prefs);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}

@@ -1,19 +1,9 @@
-//! The interactive exchange loop (US5): a human chats with a sandboxed coding agent in real time.
+//! Interactive conversation adapter for the TUI and ACP.
 //!
-//! The front-end is the full-screen TUI (`crate::tui`); the inline line-editor REPL that used to
-//! live here was removed (MOON-336). What remains is shared by the TUI, the durable driver and ACP:
-//! the exchange loop, the session configuration, meta-commands, and the call presentation model.
-//!
-//! Where [`crate::episode`] drives a *scripted* task to completion and stops, the REPL replaces that
-//! outer driver with an interactive loop — the user types a message, the agent responds (making any
-//! number of tool calls along the way), everything is shown, and control returns to the user for the
-//! next message. The conversation persists for the whole session.
-//!
-//! The *inner* agent-turn loop is structurally similar to the episode loop but has different
-//! semantics — text-only means "back to the user", not "episode ends"; there is no wall-clock
-//! deadline; the conversation outlives a single exchange — so it is its own code here. It reuses the
-//! same low-level building blocks: [`Model::stream`], [`ToolRegistry::execute`],
-//! [`Sandbox::drain_audit`]. `episode.rs` is deliberately left untouched.
+//! The shared conversation engine drives one exchange at a time. This adapter streams
+//! output, maintains workspace snapshots and carries the conversation across exchanges.
+//! A text reply hands control back to the user unless another message is waiting.
+//! Durable bindings use the commit-gated session driver.
 //!
 //! ## Steering
 //!
@@ -36,9 +26,10 @@ use crate::render_spec::{EffectSpec, RenderSpec};
 use crate::sandbox::Sandbox;
 use crate::tools::{ToolRegistry, ToolResult};
 use crate::transcript::{
-    EpisodeStatus, EpisodeTranscript, HarnessNote, NoteKind, RecordedCall, Timing, TranscriptTurn,
+    EpisodeStatus, EpisodeTranscript, HarnessNote, NoteKind, Timing, TranscriptTurn,
 };
 
+mod lifecycle;
 pub mod presentation;
 pub mod summary;
 
@@ -73,6 +64,8 @@ pub const DEFAULT_DELEGATION_TIMEOUT_SECS: u64 = 300;
 
 /// Configuration for an interactive REPL session.
 pub struct ReplConfig {
+    /// Optional live workflow events for ephemeral runs. Durable sessions use their journal.
+    pub workflow_feed: Option<bee_orchestrator::conversation::feed::LiveFeed>,
     #[cfg(feature = "durable-sessions")]
     pub durable: Option<Arc<crate::session::driver::Session>>,
     #[cfg(feature = "durable-sessions")]
@@ -148,10 +141,6 @@ pub struct ReplConfig {
     pub breaker: crate::breaker::BreakerConfig,
     /// Optional advisory decision judge for the circuit breaker's Check step (MOON-334).
     pub judge: Option<Arc<dyn crate::breaker::Judge>>,
-    /// Framed living lessons `[harness-digest]` user message injected at session start, after
-    /// `/clear`, and after structural context compaction — never mutating `system_prompt`
-    /// (MOON-352).
-    pub lessons_digest: Option<String>,
     /// Switchable model profiles (`"default"` plus `[providers.<alias>]`) offered by `/model`.
     pub model_profiles: Vec<ReplModelProfile>,
     /// The session's wakeups, which the front-end runs when they come due. `None`: it has none.
@@ -287,6 +276,7 @@ impl ReplEscalation {
 impl Default for ReplConfig {
     fn default() -> Self {
         ReplConfig {
+            workflow_feed: None,
             #[cfg(feature = "durable-sessions")]
             durable: None,
             #[cfg(feature = "durable-sessions")]
@@ -324,7 +314,6 @@ impl Default for ReplConfig {
             review_edits: false,
             breaker: crate::breaker::BreakerConfig::default(),
             judge: None,
-            lessons_digest: None,
             model_profiles: Vec::new(),
             wakeups: None,
             contributors: crate::context::ContributorRegistry::with_defaults(),
@@ -449,11 +438,35 @@ pub trait ReplOutput: Send + Sync {
             self.panel_update(id, spec);
         }
     }
+    /// Dispatch a tool result's visual, panel, status, and plan side-effects in canonical order.
+    fn emit_tool_effects(&self, result: &ToolResult) {
+        if let Some(spec) = &result.render_spec {
+            let fx = result.inline_effect.as_ref();
+            match &result.render_target {
+                crate::render_spec::RenderTarget::Panel { id } => self.panel_update(id, spec),
+                crate::render_spec::RenderTarget::Overlay { ttl_ms } => {
+                    self.overlay(spec, *ttl_ms, fx)
+                }
+                crate::render_spec::RenderTarget::Inline => self.render_widget(spec, fx),
+            }
+        }
+        for op in &result.panel_ops {
+            self.panel_op(op);
+        }
+        if let Some(status) = &result.status_update {
+            self.status_update(status);
+        }
+        if let Some(ev) = &result.plan_event {
+            self.plan_event(ev);
+        }
+    }
 }
 
 /// Why one user→agent exchange ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExchangeOutcome {
+    /// The driver committed an operator cancellation.
+    Cancelled,
     /// The agent produced a text-only turn and yielded control back to the user.
     Responded,
     /// The agent hit `agent_turn_budget` model calls without stopping; control was returned anyway.
@@ -519,10 +532,14 @@ pub struct ExchangeResult {
 impl ExchangeResult {
     /// The exchange the operator cancelled: its future was dropped, so nothing it did is recorded.
     pub fn cancelled() -> ExchangeResult {
+        Self::terminated("cancelled")
+    }
+
+    fn terminated(reason: &str) -> ExchangeResult {
         ExchangeResult {
             #[cfg(feature = "durable-sessions")]
             durable_budget: None,
-            outcome: ExchangeOutcome::Terminated("cancelled".into()),
+            outcome: ExchangeOutcome::Terminated(reason.into()),
             model_calls: 0,
             tool_calls: 0,
             denials: 0,
@@ -723,32 +740,23 @@ pub(crate) const HELP_TEXT: &str = "commands:\n  \
     anything else is sent to the agent. while the agent is working, what you type is queued as a \
     steering message and reaches it on its next turn.";
 
-/// Open one provider stream with bounded exponential backoff on transient (429/5xx) errors. Only the
-/// stream-open call is retried; once tokens have been rendered a mid-stream failure is surfaced, not
-/// retried. There is no wall-clock deadline — the user is waiting and can always re-send — so this
-/// simply caps the number of attempts.
-async fn stream_with_retry(
-    model: &dyn Model,
-    convo: &Conversation,
-    schemas: &[ToolSchema],
-    max_retries: u32,
-) -> Result<crate::provider::EventStream, String> {
-    crate::provider::retry::request(|| model.stream(convo, schemas), max_retries, None).await
-}
+use bee_orchestrator::conversation::request::stream_with_retry;
 
 /// Drain the steering queue into the conversation as user turns, echoing each so the user sees their
 /// nudge land. Returns the number injected.
-fn drain_steering(queue: &SteeringQueue, convo: &mut Conversation, output: &dyn ReplOutput) -> u32 {
+fn drain_steering(
+    events: &mut bee_orchestrator::conversation::feed::Exchange<'_>,
+    queue: &SteeringQueue,
+    convo: &mut Conversation,
+    output: &dyn ReplOutput,
+) -> u32 {
     let mut drained = 0;
     loop {
         let next = queue.lock().expect("steering queue").pop_front();
         match next {
             Some(text) => {
                 output.steering(&format!("↳ steering: {text}"));
-                convo.push(Message::User {
-                    text,
-                    attachments: Vec::new(),
-                });
+                events.human(convo, text, Vec::new());
                 drained += 1;
             }
             None => break,
@@ -787,28 +795,29 @@ async fn consume_stream(
         .then(|| call_start.elapsed().as_millis() as u64);
 
     let mut saw_text = false;
-    let mut reasoning_chars = 0u64;
+    use bee_orchestrator::conversation::response::{Response, Update};
+    let mut response = Response::default();
     let mut ev = first;
     let result = loop {
-        match ev {
-            Some(Ok(StreamEvent::TextDelta(delta))) => {
+        let event = match ev {
+            Some(Ok(event)) => event,
+            Some(Err(e)) => break Err(e.to_string()),
+            None => break Err("model stream ended without a final response".to_string()),
+        };
+        match response.receive(event) {
+            Ok(Update::Text(delta)) => {
                 output.assistant_delta(&delta);
                 saw_text = true;
             }
-            Some(Ok(StreamEvent::Reasoning(r))) => {
-                reasoning_chars = reasoning_chars.saturating_add(r.chars().count() as u64);
-            }
-            // Tool calls are rendered by the caller as they execute; the Done turn carries them.
-            Some(Ok(StreamEvent::ToolCall(_))) | Some(Ok(StreamEvent::Activity)) => {}
-            Some(Ok(StreamEvent::Done(turn))) => {
+            Ok(Update::Progress) => {}
+            Ok(Update::Complete(turn)) => {
                 break Ok(Streamed {
-                    turn,
+                    turn: *turn,
                     ttft_ms,
-                    reasoning_chars,
+                    reasoning_chars: response.reasoning_chars,
                 })
             }
-            Some(Err(e)) => break Err(e.to_string()),
-            None => break Err("model stream ended without a final response".to_string()),
+            Err(e) => break Err(e.to_string()),
         }
         ev = match next_within(&mut stream, idle).await {
             Ok(ev) => ev,
@@ -929,6 +938,12 @@ pub async fn run_exchange_with_attachments(
 ) -> ExchangeResult {
     #[cfg(feature = "durable-sessions")]
     if let Some(session) = &config.durable {
+        // Empty text means resume to the durable driver. Check files before admitting either form.
+        if !attachments.is_empty() {
+            let reason = "durable sessions do not support attachments";
+            output.error(reason);
+            return ExchangeResult::terminated(reason);
+        }
         return Box::pin(crate::session::driver::exchange(
             user_message,
             model,
@@ -942,34 +957,71 @@ pub async fn run_exchange_with_attachments(
         ))
         .await;
     }
-    // Phase 3 commit (MOON-350): if the operator staged an `/undo` and did not `/redo`, sending
-    // the next user prompt commits the rewind and truncates conversation history before pushing
-    // the new message.
-    if let Some(store_arc) = &config.snapshots {
-        let committed = store_arc
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .commit_staged_undo();
-        if let Ok(Some(staged)) = committed {
-            conversation.messages.truncate(staged.conversation_len);
-            lock_state(config).reset();
+    use bee_orchestrator::execution::{Command, Submission};
+    let mut input = Submission::new(
+        Command::Human,
+        config
+            .workflow_feed
+            .as_ref()
+            .map_or("interactive", |feed| feed.source()),
+    );
+    let breaker = match config.breaker.resolve() {
+        Ok(cfg) => crate::breaker::CircuitBreaker::new(cfg, user_message.to_string()),
+        Err(e) => {
+            let reason = format!("invalid [breaker]: {e}");
+            output.error(&reason);
+            return ExchangeResult::terminated(&reason);
         }
-    }
-
+    };
+    input.track(breaker.spend_cap());
+    input.workspace = sandbox
+        .policy_root()
+        .or_else(|| sandbox.cwd())
+        .map(Into::into);
+    input
+        .run(
+            Box::pin(execute_live(
+                breaker,
+                user_message,
+                attachments,
+                model,
+                conversation,
+                registry,
+                sandbox,
+                config,
+                output,
+                steering,
+                recorder,
+            )),
+            |r| {
+                !matches!(
+                    r.outcome,
+                    ExchangeOutcome::ApiError(_) | ExchangeOutcome::Terminated(_)
+                )
+            },
+        )
+        .await
+}
+#[allow(clippy::too_many_arguments)]
+async fn execute_live(
+    mut breaker: crate::breaker::CircuitBreaker,
+    user_message: &str,
+    attachments: Vec<crate::provider::Attachment>,
+    model: &dyn Model,
+    conversation: &mut Conversation,
+    registry: &mut ToolRegistry,
+    sandbox: &mut Sandbox,
+    config: &ReplConfig,
+    output: &dyn ReplOutput,
+    steering: &SteeringQueue,
+    recorder: Option<&crate::metrics::Recorder>,
+) -> ExchangeResult {
+    let mut snapshots = lifecycle::ExchangeSnapshots::begin(config, conversation);
     let conversation_len_before = conversation.messages.len();
-    let mut pre_snap_task = config.snapshots.as_ref().map(|store_arc| {
-        let handle = store_arc
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .capture_handle();
-        tokio::task::spawn_blocking(move || handle.capture_tree())
-    });
-    let mut pre_tree: Option<crate::snapshot::TreeSnapshot> = None;
+    let mut events =
+        bee_orchestrator::conversation::feed::Exchange::new(config.workflow_feed.as_ref());
 
-    conversation.push(Message::User {
-        text: user_message.to_string(),
-        attachments,
-    });
+    events.human(conversation, user_message.into(), attachments);
     // The preamble is the session's first message; this exchange's request must survive compaction
     // on its own, or the model is left answering the first message (a bad `[context]` is reported
     // where the exchange builds its context below).
@@ -982,7 +1034,7 @@ pub async fn run_exchange_with_attachments(
     let mut model_calls = 0u32;
     let mut tool_calls = 0u32;
     let mut denials = 0u32;
-    let mut usage_total: Option<Usage> = None;
+    let mut accounting = bee_orchestrator::conversation::policy::Accounting::default();
     let mut compactions: Vec<crate::transcript::CompactionEvent> = Vec::new();
 
     let mut last_stop: Option<StopReason> = None;
@@ -993,27 +1045,8 @@ pub async fn run_exchange_with_attachments(
     macro_rules! end {
         ($outcome:expr) => {{
             let outcome = $outcome;
-            if let Some(store_arc) = &config.snapshots {
-                if pre_tree.is_none() {
-                    if let Some(task) = pre_snap_task.take() {
-                        pre_tree = task.await.ok().and_then(Result::ok);
-                    }
-                }
-                if let Some(pre) = pre_tree.take() {
-                    let handle = store_arc
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .capture_handle();
-                    if let Ok(Ok(post)) =
-                        tokio::task::spawn_blocking(move || handle.capture_tree()).await
-                    {
-                        let _ = store_arc
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .record_turn(conversation_len_before, &pre, &post);
-                    }
-                }
-            }
+            events.commit();
+            snapshots.finish(conversation_len_before).await;
             if matches!(
                 outcome,
                 ExchangeOutcome::ApiError(_)
@@ -1034,7 +1067,7 @@ pub async fn run_exchange_with_attachments(
                 denials,
                 turns,
                 audit: audit_all,
-                usage: usage_total,
+                usage: accounting.total,
                 compactions,
                 last_stop,
                 reasoning_chars,
@@ -1055,17 +1088,7 @@ pub async fn run_exchange_with_attachments(
             terminate!(e);
         }
     }
-    // Inject living lessons digest at cold start (or after `/clear`) as a framed user message,
-    // keeping `conversation.system` byte-identical for prompt-cache prefix reuse (MOON-352).
-    if let Some(ref digest) = config.lessons_digest {
-        if conversation.ensure_lessons_digest(digest) {
-            output.info("lessons: injected harness digest");
-        }
-    }
-    let mut breaker = match config.breaker.resolve() {
-        Ok(cfg) => crate::breaker::CircuitBreaker::new(cfg, user_message.to_string()),
-        Err(e) => terminate!(format!("invalid [breaker]: {e}")),
-    };
+
     // Turn-scoped behavioral discipline for this logical user exchange (Phase 4).
     let mut discipline = crate::discipline::DisciplineTracker::new();
     // `agent_turn_budget == 0` disables the flat call cap so healthy work runs past 25 calls,
@@ -1090,792 +1113,558 @@ pub async fn run_exchange_with_attachments(
     } else {
         config.agent_turn_budget
     };
-    for _step in 0..max_steps {
-        if exchange_budget.as_ref().is_some_and(|b| !b.take_turn()) {
-            break;
-        }
-        if let Some(backstop) = breaker.check_backstop() {
-            let reason = backstop.describe();
-            let summary = format!(
-                "${:.2} spent across {} model call(s)",
-                breaker.spent_usd(),
-                model_calls
-            );
-            output.info(&format!("[paused: {reason}]"));
-            end!(ExchangeOutcome::Paused { reason, summary });
-        }
-        // A replaced bee binary ends the exchange before another model call is spent on tools
-        // that can no longer run (src/binary.rs). Checked here, every exchange after it is refused
-        // the same way, so the session cannot continue without a restart.
-        if let Err(replaced) = crate::binary::check() {
-            terminate!(replaced.to_string());
-        }
-        // Fold in any steering the user typed since the last model call — the agent catches it now.
-        drain_steering(steering, conversation, output);
-
-        // The top of the model turn (024): one session-wide model-turn count, then the turn start —
-        // released and expired leases narrow the scope, the MCP tools refresh if they changed.
-        let next_model_turn = {
-            let mut state = lock_state(config);
-            let t = state.model_turns;
-            state.model_turns.checked_add(1).map(|n| {
-                state.model_turns = n;
-                t
-            })
-        };
-        let Some(model_turn) = next_model_turn else {
-            terminate!("session turn counter exhausted".into());
-        };
-        {
-            let mut active = match config.escalation.as_ref() {
-                Some(esc) => Some(esc.active.lock().await),
-                None => None,
-            };
-            let report = crate::turn::turn_start(
-                model_turn,
-                config
-                    .escalation
-                    .as_ref()
-                    .map_or(&[], |e| e.config.hooks.as_slice()),
-                active.as_deref_mut(),
-                sandbox,
-                registry,
-                config.tool_refresh.as_ref(),
-            )
-            .await;
-            report_turn_start(output, &report);
-            // Already shown by `report_turn_start`.
-            if let Some(e) = report.narrow_error {
-                end!(ExchangeOutcome::Terminated(e));
-            }
-        }
-        // Ensure `compaction_submit` is on the Tool surface whenever cache-hot compaction is
-        // active so ordinary turns and compaction turns share the exact same tool-schema prefix.
-        let advertise_compaction_tool = {
-            let mut state = lock_state(config);
-            state
-                .context_for(&config.context, model.id())
-                .ok()
-                .is_some_and(|ctx| ctx.config().compaction && ctx.config().cache_hot_compaction)
-        };
-        if advertise_compaction_tool && !registry.contains(crate::context::COMPACTION_SUBMIT_TOOL) {
-            registry.insert(Box::new(crate::context::CompactionSubmitTool));
-        }
-        let schemas = registry.schemas();
-        if let Some(esc) = &config.escalation {
-            let mut active = esc.active.lock().await;
-            if let Err(e) = crate::grants::escalate::lifecycle_step(
-                &esc.config,
-                &mut active,
-                crate::hooks::StepEvent::BeforeModelCall {
-                    convo: conversation,
-                    schemas: &schemas,
-                },
-                sandbox,
-                registry,
-            )
-            .await
-            {
-                terminate!(e);
-            }
-        }
-
-        // Harness notes and request-local context contributors for this turn:
-        // durable notes stay in `conversation`, while ephemeral reminders render as transient
-        // cache-safe suffix blocks on the outbound request only.
-        let mut turn_notes: Vec<HarnessNote> = Vec::new();
-        let mut raw_notes: Vec<HarnessNote> = sandbox
-            .turn_notes()
-            .into_iter()
-            .map(|note| HarnessNote::new(NoteKind::Passive, note))
-            .collect();
-        raw_notes.extend(std::mem::take(&mut lock_state(config).pending));
-        let (durable_notes, ephemeral_notes) =
-            crate::context::contributors::partition_turn_notes(conversation, raw_notes);
-        for note in durable_notes {
-            output.info(&note.text);
-            conversation.push(Message::User {
-                text: note.text.clone(),
-                attachments: Vec::new(),
-            });
-            turn_notes.push(note);
-        }
-
-        // The context budget (025): compact if it is on and called for, and never send a request
-        // over the budget. The manager leaves the state for the await, so no lock is held across it.
-        let (ctx, session_started_date) = {
-            let mut state = lock_state(config);
-            let started = state.started_date.clone();
-            let res = match state.context_for(&config.context, model.id()) {
-                Ok(_) => Ok(state.context.take().expect("just built")),
-                Err(e) => Err(e),
-            };
-            (res, started)
-        };
-        let mut turn_delivery_diag: Option<crate::context::DeliveryDiagnostic> = None;
-        let (prepared, delivery) = match ctx {
-            Err(e) => (
-                Err(format!("invalid [context]: {e}")),
-                crate::context::ContextDelivery::default(),
-            ),
-            Ok(mut ctx) => {
-                let current_date =
-                    crate::context::contributors::iso_date_utc(OffsetDateTime::now_utc());
-                let tool_names: Vec<String> = schemas.iter().map(|s| s.name.clone()).collect();
-                let req_snapshot = crate::context::RequestSnapshot::for_turn(
-                    model_turn,
-                    &session_started_date,
-                    current_date,
-                    tool_names,
-                    ephemeral_notes,
-                )
-                .with_turn_calls(discipline.snapshot());
-                let mut turn_contributors = config.contributors.clone();
-                ctx.track_plan(&registry.deps().plan);
-                ctx.track_jobs(&registry.deps().jobs);
-                #[cfg(feature = "repro")]
-                if let Some(ledger) = &registry.deps().lessons {
-                    ctx.track_lessons_ledger(ledger);
+    use crate::orchestration::{
+        engine::{self, Effect, Event, Exit},
+        TurnFrame,
+    };
+    macro_rules! stop {
+        ($reason:expr) => {{
+            let reason: String = $reason;
+            output.error(&format!("exchange ended: {reason}"));
+            return Event::Stop(ExchangeOutcome::Terminated(reason));
+        }};
+    }
+    let handle = async |effect: Effect<TurnFrame>| {
+        match effect {
+            Effect::Model { index: _ } => {
+                if let Some(backstop) = breaker.check_backstop() {
+                    let reason = backstop.describe();
+                    let summary = format!(
+                        "${:.2} spent across {} model call(s)",
+                        breaker.spent_usd(),
+                        model_calls
+                    );
+                    output.info(&format!("[paused: {reason}]"));
+                    return Event::Stop(ExchangeOutcome::Paused { reason, summary });
                 }
-                turn_contributors.register(ctx.checkpoint_changes_contributor());
-                let delivery = turn_contributors.resolve(&req_snapshot, ctx.ratio());
-                for c in &delivery.selected {
-                    output.info(&c.instruction);
+                // A replaced bee binary ends the exchange before another model call is spent on tools
+                // that can no longer run (src/binary.rs). Checked here, every exchange after it is refused
+                // the same way, so the session cannot continue without a restart.
+                if let Err(replaced) = crate::binary::check() {
+                    stop!(replaced.to_string());
                 }
-                turn_notes.extend(delivery.harness_notes());
-                turn_delivery_diag = delivery.non_empty_diagnostic();
-                let delivery_key = crate::context::DeliveryKey {
-                    turn: model_turn,
-                    tool_count: schemas.len(),
-                    is_compaction: false,
-                };
-                ctx.capture_delivery(delivery_key.clone(), delivery);
+                // Fold in any steering the user typed since the last model call — the agent catches it now.
+                drain_steering(&mut events, steering, conversation, output);
 
-                sandbox.set_read_budget(ctx.result_cap());
-                ctx.track_plan(&registry.deps().plan);
-                ctx.track_wakeups(registry.deps().wakeups.as_ref());
-                let r = ctx
-                    .prepare_with_captured_delivery(
-                        conversation,
-                        &schemas,
-                        &delivery_key,
-                        model,
-                        Instant::now() + SUMMARY_TIMEOUT,
-                        model_turn,
-                    )
-                    .await;
-                let delivery = ctx
-                    .take_prepared_delivery(&delivery_key)
-                    .unwrap_or_default();
-                compactions.extend(report_compactions(
-                    &mut ctx,
-                    conversation,
-                    config,
-                    output,
-                    &mut turn_notes,
-                ));
-                lock_state(config).context = Some(ctx);
-                (r.map_err(|e| e.detail), delivery)
-            }
-        };
-        if let Ok(p) = &prepared {
-            if let Some(u) = p.summary_usage {
-                usage_total = Some(usage_total.map_or(u, |acc| acc + u));
-            }
-        }
-        let mut prepared = match prepared {
-            Ok(p) => p,
-            Err(detail) => {
-                output.error(&format!("context exhausted: {detail}"));
-                end!(ExchangeOutcome::ContextExhausted(detail));
-            }
-        };
-
-        let turn_start = Instant::now();
-        // Show a "working" indicator from the instant the call is dispatched — this covers the
-        // stream-open latency and the wait for the first token, which is the gap that otherwise
-        // feels dead. `consume_stream` stops it on the first event.
-        output.busy_start();
-        let mut overflow_retried = false;
-        let Streamed {
-            turn,
-            ttft_ms,
-            reasoning_chars: turn_reasoning,
-        } = loop {
-            let outbound = delivery.apply_to_conversation(conversation);
-            let attempt =
-                match stream_with_retry(model, &outbound, &schemas, config.max_retries).await {
-                    Ok(stream) => {
-                        if let Some(note) = model.take_advisory() {
-                            output.info(&note);
-                        }
-                        let idle = (config.stream_idle_secs > 0)
-                            .then(|| Duration::from_secs(config.stream_idle_secs));
-                        consume_stream(stream, output, turn_start, idle).await
-                    }
-                    Err(detail) => {
-                        output.busy_stop();
-                        Err(detail)
-                    }
-                };
-            let detail = match attempt {
-                Ok(streamed) => break streamed,
-                Err(detail) => detail,
-            };
-            let filtered = crate::provider::is_content_filter_detail(&detail);
-            if let Some(rec) = recorder {
-                rec.record(
-                    model.id(),
-                    Usage::default(),
-                    turn_start.elapsed().as_millis() as u64,
-                    None,
-                    if filtered { "content_filter" } else { "error" },
-                    "error",
-                );
-            }
-            // The estimate ran low and the provider refused the request for its length: compact
-            // hard and send the turn once more, as the episode loop does. Never twice for one turn.
-            if crate::context::is_context_overflow(&detail) && !overflow_retried {
-                overflow_retried = true;
-                // As for `prepare`: the manager leaves the state for the await.
-                let taken = lock_state(config).context.take();
-                if let Some(mut ctx) = taken {
-                    let (compacted, usage) = ctx
-                        .emergency_compact(
-                            conversation,
-                            &schemas,
-                            model,
-                            Instant::now() + SUMMARY_TIMEOUT,
-                            model_turn,
-                        )
-                        .await;
-                    compactions.extend(report_compactions(
-                        &mut ctx,
-                        conversation,
-                        config,
-                        output,
-                        &mut turn_notes,
-                    ));
-                    lock_state(config).context = Some(ctx);
-                    if let Some(u) = usage {
-                        breaker.record_spend(model.id(), &u);
-                        usage_total = Some(usage_total.map_or(u, |acc| acc + u));
-                    }
-                    if compacted {
-                        prepared.sent_bytes =
-                            crate::context::budget::estimate_bytes(conversation, &schemas)
-                                .saturating_add(delivery.suffix_bytes());
-                        output.info(
-                            "context: compacted after the provider refused the request for its length; retrying",
-                        );
-                        output.busy_start();
-                        continue;
-                    }
-                }
-            }
-            if filtered {
-                let rolled_back = model_calls == 0;
-                if rolled_back {
-                    conversation.messages.truncate(conversation_len_before);
-                }
-                output.error(&content_filter_notice(&detail, rolled_back));
-            } else {
-                output.error(&detail);
-            }
-            end!(exchange_error(detail));
-        };
-        model_calls += 1;
-        last_stop = Some(turn.stop.clone());
-        reasoning_chars = reasoning_chars.saturating_add(turn_reasoning);
-        if let Some(ctx) = lock_state(config).context.as_mut() {
-            ctx.observe(prepared.sent_bytes, turn.usage.as_ref());
-        }
-        if let Some(rec) = recorder {
-            rec.record(
-                model.id(),
-                turn.usage.unwrap_or_default(),
-                turn_start.elapsed().as_millis() as u64,
-                ttft_ms,
-                crate::metrics::stop_label(&turn.stop),
-                "ok",
-            );
-        }
-        if let Some(u) = turn.usage {
-            breaker.record_spend(model.id(), &u);
-            usage_total = Some(usage_total.map_or(u, |acc| acc + u));
-        }
-
-        let assistant_text = turn.text.clone();
-
-        // A turn with no tool calls means the agent is done responding. But if the user queued a
-        // steering message while it was finishing, don't hand control back yet — record this turn
-        // and loop so the agent responds to the nudge instead of forcing a cold re-send.
-        if turn.tool_calls.is_empty() {
-            if turn.stop.is_refusal() {
-                // Never commit a content-filter / refusal assistant turn into history — keeping a
-                // refusal in Anthropic history causes the classifier to re-trigger on every future
-                // turn. If this was the first call of the exchange (before any tools ran), also
-                // roll back the triggering user prompt so the user can rephrase or switch models.
-                let rolled_back = model_calls == 1 && tool_calls == 0;
-                if rolled_back {
-                    conversation.messages.truncate(conversation_len_before);
-                }
-                let detail = format!(
-                    "provider blocked by {} (stop={})",
-                    crate::provider::CONTENT_FILTER,
-                    stop_name(&turn.stop)
-                );
-                output.error(&content_filter_notice(&detail, rolled_back));
-                end!(ExchangeOutcome::ApiError(detail));
-            }
-            if let Some((alert, line)) =
-                reply_notice(turn.text.as_deref(), &turn.stop, turn.usage, turn_reasoning)
-            {
-                if alert {
-                    output.error(&line);
-                } else {
-                    output.info(&line);
-                }
-            }
-            // Do not push a completely empty ghost assistant turn (e.g. cut off at max_tokens
-            // during thinking or mid-tool-call) into the conversation history.
-            let has_content = turn.text.as_deref().is_some_and(|t| !t.trim().is_empty())
-                || !turn.reasoning.is_empty();
-            if has_content {
-                conversation.push(Message::Assistant {
-                    text: turn.text,
-                    tool_calls: Vec::new(),
-                    reasoning: turn.reasoning,
-                });
-            }
-            turns.push(TranscriptTurn {
-                notes: std::mem::take(&mut turn_notes),
-                context_delivery: turn_delivery_diag.take(),
-                index: turns.len() as u32,
-                assistant_text,
-                calls: Vec::new(),
-                duration_ms: turn_start.elapsed().as_millis() as u64,
-            });
-            if steering.lock().expect("steering queue").is_empty() {
-                end!(ExchangeOutcome::Responded);
-            }
-            continue;
-        }
-
-        conversation.push(Message::Assistant {
-            text: turn.text.clone(),
-            tool_calls: turn.tool_calls.clone(),
-            reasoning: turn.reasoning.clone(),
-        });
-
-        // Ensure pre-turn workspace capture completes before the first mutating tool call runs.
-        if !turn.tool_calls.is_empty() && pre_tree.is_none() {
-            if let Some(task) = pre_snap_task.take() {
-                pre_tree = task.await.ok().and_then(Result::ok);
-            }
-        }
-
-        let mut recorded: Vec<RecordedCall> = Vec::new();
-        let parent_escalation = config.escalation.as_ref().map(|e| &e.config);
-        let delegator = exchange_delegation.as_ref().map(|cfg| {
-            crate::delegate::Delegator::new(cfg, model)
-                .with_escalation(parent_escalation)
-                .with_breaker(Some(&config.breaker))
-                .with_context(config.context)
-                .with_spend(breaker.spend_cap())
-        });
-        let calls = &turn.tool_calls;
-        #[cfg(feature = "tui")]
-        let reviews = config
-            .review_edits
-            .then(crate::tools::files::review::Queue::default);
-        let mut next = 0;
-        while next < calls.len() {
-            let (seg_end, fan_out, parallel_batch) = match &delegator {
-                Some(d) if calls[next].name == "task" => {
-                    let run = calls[next..]
-                        .iter()
-                        .take_while(|c| c.name == "task")
-                        .count();
-                    let end = next + run.min(d.config.max_concurrent.max(1));
-                    (end, end - next > 1, false)
-                }
-                _ if crate::call::can_parallelize(registry, &calls[next]) => {
-                    let run = calls[next..]
-                        .iter()
-                        .take_while(|c| crate::call::can_parallelize(registry, c))
-                        .count();
-                    let end = next + run.min(crate::call::MAX_PARALLEL_TOOLS);
-                    (end, false, end - next > 1)
-                }
-                _ => (next + 1, false, false),
-            };
-
-            let mut seg: Vec<(usize, crate::call::CallOutcome)> = Vec::new();
-            if parallel_batch {
-                for tc in &calls[next..seg_end] {
-                    output.tool_call(&tc.name, &tc.arguments);
-                }
-                let mut active_guard = match config.escalation.as_ref() {
-                    Some(esc) => Some(esc.active.lock().await),
-                    None => None,
-                };
-                let escalation = match (config.escalation.as_ref(), active_guard.as_mut()) {
-                    (Some(esc), Some(active)) => Some(crate::call::Escalation {
-                        config: &esc.config,
-                        active,
-                        lease_turn: model_turn,
-                    }),
-                    _ => None,
-                };
-                let outcomes = crate::call::run_parallel_batch(
-                    crate::call::BatchInput {
-                        calls: &calls[next..seg_end],
-                        turn: model_turn,
-                        origin: crate::sandbox::CallOrigin::Tool,
-                        timeout: crate::call::TimeoutPolicy::PerCall(Duration::from_secs(
-                            config.tool_timeout_secs,
-                        )),
-                    },
-                    sandbox,
-                    registry,
-                    escalation,
-                )
-                .await;
-                drop(active_guard);
-                for (k, outcome) in outcomes.into_iter().enumerate() {
-                    seg.push((next + k, outcome));
-                }
-            } else {
-                for (at, tc) in calls.iter().enumerate().take(seg_end).skip(next) {
-                    output.tool_call(&tc.name, &tc.arguments);
-
-                    // The call, start to finish: escalation, the timed attempt, its audit, at most
-                    // one retry, the proxy and late drains (024, src/call.rs). A retry shares the
-                    // call's time limit (FR-024). The active policy is locked once for the call.
-                    let mut active_guard = match config.escalation.as_ref() {
-                        Some(esc) => Some(esc.active.lock().await),
-                        None => None,
+                let model_turn =
+                    match lifecycle::start_turn(config, sandbox, registry, output).await {
+                        Ok(turn) => turn,
+                        Err(reason) => return Event::Stop(ExchangeOutcome::Terminated(reason)),
                     };
-                    let escalation = match (config.escalation.as_ref(), active_guard.as_mut()) {
-                        (Some(esc), Some(active)) => Some(crate::call::Escalation {
-                            config: &esc.config,
-                            active,
-                            lease_turn: model_turn,
-                        }),
-                        _ => None,
-                    };
-                    let call_delegator = delegator.as_ref().map(|d| d.deferring(fan_out));
-                    // A question waits on the operator, so it outlasts the ordinary tool limit.
-                    let tool_timeout = if tc.name == "ask_user" || tc.name == "consult" {
-                        let extra = if tc.name == "consult" { 305 } else { 5 };
-                        registry
-                            .deps()
-                            .operator
-                            .as_ref()
-                            .map_or(Duration::from_secs(config.tool_timeout_secs), |op| {
-                                op.timeout().saturating_add(Duration::from_secs(extra))
-                            })
-                    } else if tc.name == "task" {
-                        Duration::from_secs(
-                            config.delegation_timeout_secs.max(config.tool_timeout_secs),
-                        )
-                    } else if tc.name == "bash" {
-                        // bash enforces its own `timeout_secs` and keeps the output; the call's
-                        // limit only has to outlast it.
-                        crate::tools::bash::outer_timeout(
-                            &tc.arguments,
-                            Duration::from_secs(config.tool_timeout_secs),
-                        )
-                    } else {
-                        Duration::from_secs(config.tool_timeout_secs)
-                    };
-                    let tool_name = tc.name.as_str();
-                    let sink = |stream: crate::tools::ToolStream, chunk: &str| {
-                        output.tool_output(tool_name, stream, chunk);
-                    };
-                    #[cfg(feature = "tui")]
-                    let review = reviews.as_ref().map(|q| q.scope(at, calls, registry));
-                    let call = crate::call::run_call_with_sink(
-                        crate::call::CallInput {
-                            call: tc,
-                            turn: model_turn,
-                            origin: crate::sandbox::CallOrigin::Tool,
-                            timeout: crate::call::TimeoutPolicy::PerCall(tool_timeout),
+                let schemas = lifecycle::turn_schemas(config, model, registry);
+                if let Some(esc) = &config.escalation {
+                    let mut active = esc.active.lock().await;
+                    if let Err(e) = crate::grants::escalate::lifecycle_step(
+                        &esc.config,
+                        &mut active,
+                        crate::hooks::StepEvent::BeforeModelCall {
+                            convo: conversation,
+                            schemas: &schemas,
                         },
                         sandbox,
                         registry,
-                        escalation,
-                        call_delegator.as_ref(),
-                        Some(&sink as &crate::tools::ToolOutputSink<'_>),
-                    );
-                    #[cfg(feature = "tui")]
-                    let outcome = match review {
-                        Some(scope) => crate::tools::files::review::SCOPE.scope(scope, call).await,
-                        None => call.await,
-                    };
-                    #[cfg(not(feature = "tui"))]
-                    let outcome = call.await;
-                    drop(active_guard);
-                    let stop = outcome.terminated.is_some()
-                        || outcome.timed_out
-                        || sandbox.check_cleanup().is_err();
-                    seg.push((at, outcome));
-                    if stop {
-                        break;
+                    )
+                    .await
+                    {
+                        stop!(e);
                     }
                 }
 
-                // Concurrent `task` fan-out: run the segment's deferred subagents together.
-                if let (true, Some(d)) = (fan_out, delegator.as_ref()) {
-                    let mut slots = Vec::new();
-                    let mut pending = Vec::new();
-                    for (k, (_, o)) in seg.iter_mut().enumerate() {
-                        if let Some(p) = o.pending_delegation.take() {
-                            slots.push(k);
-                            pending.push(*p);
+                let (mut turn_notes, ephemeral_notes) =
+                    lifecycle::turn_notes(config, sandbox, conversation, output);
+
+                // The context budget (025): compact if it is on and called for, and never send a request
+                // over the budget. The manager leaves the state for the await, so no lock is held across it.
+                let (ctx, session_started_date) = {
+                    let mut state = lock_state(config);
+                    let started = state.started_date.clone();
+                    let res = match state.context_for(&config.context, model.id()) {
+                        Ok(_) => Ok(state.context.take().expect("just built")),
+                        Err(e) => Err(e),
+                    };
+                    (res, started)
+                };
+                let mut turn_delivery_diag: Option<crate::context::DeliveryDiagnostic> = None;
+                let (prepared, delivery) = match ctx {
+                    Err(e) => (
+                        Err(format!("invalid [context]: {e}")),
+                        crate::context::ContextDelivery::default(),
+                    ),
+                    Ok(mut ctx) => {
+                        let current_date =
+                            crate::context::contributors::iso_date_utc(OffsetDateTime::now_utc());
+                        let tool_names: Vec<String> =
+                            schemas.iter().map(|s| s.name.clone()).collect();
+                        let req_snapshot = crate::context::RequestSnapshot::for_turn(
+                            model_turn,
+                            &session_started_date,
+                            current_date,
+                            tool_names,
+                            ephemeral_notes,
+                        )
+                        .with_turn_calls(discipline.snapshot());
+                        let mut turn_contributors = config.contributors.clone();
+                        ctx.track_plan(&registry.deps().plan);
+                        ctx.track_jobs(&registry.deps().jobs);
+                        turn_contributors.register(ctx.checkpoint_changes_contributor());
+                        let delivery = turn_contributors.resolve(&req_snapshot, ctx.ratio());
+                        for c in &delivery.selected {
+                            output.info(&c.instruction);
+                        }
+                        turn_notes.extend(delivery.harness_notes());
+                        turn_delivery_diag = delivery.non_empty_diagnostic();
+                        let delivery_key = crate::context::DeliveryKey {
+                            turn: model_turn,
+                            tool_count: schemas.len(),
+                            is_compaction: false,
+                        };
+                        ctx.capture_delivery(delivery_key.clone(), delivery);
+
+                        sandbox.set_read_budget(ctx.result_cap());
+                        ctx.track_plan(&registry.deps().plan);
+                        ctx.track_wakeups(registry.deps().wakeups.as_ref());
+                        let r = ctx
+                            .prepare_with_captured_delivery(
+                                conversation,
+                                &schemas,
+                                &delivery_key,
+                                model,
+                                Instant::now() + SUMMARY_TIMEOUT,
+                                model_turn,
+                            )
+                            .await;
+                        let delivery = ctx
+                            .take_prepared_delivery(&delivery_key)
+                            .unwrap_or_default();
+                        compactions.extend(report_compactions(&mut ctx, output));
+                        lock_state(config).context = Some(ctx);
+                        (r.map_err(|e| e.detail), delivery)
+                    }
+                };
+                if let Ok(p) = &prepared {
+                    accounting.observe(p.summary_usage, true);
+                }
+                let mut prepared = match prepared {
+                    Ok(p) => p,
+                    Err(detail) => {
+                        output.error(&format!("context exhausted: {detail}"));
+                        return Event::Stop(ExchangeOutcome::ContextExhausted(detail));
+                    }
+                };
+
+                let turn_start = Instant::now();
+                // Show a "working" indicator from the instant the call is dispatched — this covers the
+                // stream-open latency and the wait for the first token, which is the gap that otherwise
+                // feels dead. `consume_stream` stops it on the first event.
+                output.busy_start();
+                let mut overflow =
+                    bee_orchestrator::conversation::policy::OverflowRecovery::default();
+                let Streamed {
+                    turn,
+                    ttft_ms,
+                    reasoning_chars: turn_reasoning,
+                } = loop {
+                    let outbound = delivery.apply_to_conversation(conversation);
+                    let attempt =
+                        match stream_with_retry(model, &outbound, &schemas, config.max_retries)
+                            .await
+                        {
+                            Ok(stream) => {
+                                let idle = (config.stream_idle_secs > 0)
+                                    .then(|| Duration::from_secs(config.stream_idle_secs));
+                                consume_stream(stream, output, turn_start, idle).await
+                            }
+                            Err(detail) => {
+                                output.busy_stop();
+                                Err(detail)
+                            }
+                        };
+                    let detail = match attempt {
+                        Ok(streamed) => break streamed,
+                        Err(detail) => detail,
+                    };
+                    let filtered = crate::provider::is_content_filter_detail(&detail);
+                    bee_orchestrator::projection::model_call(
+                        recorder,
+                        model.id(),
+                        turn_start,
+                        None,
+                        Err(&detail),
+                    );
+                    // The estimate ran low and the provider refused the request for its length: compact
+                    // hard and send the turn once more, as the headless adapter does. Never twice for one turn.
+                    if overflow.compact(&detail) {
+                        // As for `prepare`: the manager leaves the state for the await.
+                        let taken = lock_state(config).context.take();
+                        if let Some(mut ctx) = taken {
+                            let (compacted, usage) = ctx
+                                .emergency_compact(
+                                    conversation,
+                                    &schemas,
+                                    model,
+                                    Instant::now() + SUMMARY_TIMEOUT,
+                                    model_turn,
+                                )
+                                .await;
+                            compactions.extend(report_compactions(&mut ctx, output));
+                            lock_state(config).context = Some(ctx);
+                            accounting.observe(usage, true);
+                            if compacted {
+                                prepared.sent_bytes =
+                                    crate::context::budget::estimate_bytes(conversation, &schemas)
+                                        .saturating_add(delivery.suffix_bytes());
+                                output.info(
+                            "context: compacted after the provider refused the request for its length; retrying",
+                        );
+                                output.busy_start();
+                                continue;
+                            }
                         }
                     }
-                    let runner = d.deferring(false);
-                    let fan_out_deadline = Instant::now()
-                        + Duration::from_secs(
-                            config.delegation_timeout_secs.max(config.tool_timeout_secs),
-                        );
-                    let done = crate::delegate::run_all(
-                        &runner,
-                        &pending,
-                        &*registry,
-                        &*sandbox,
-                        fan_out_deadline,
-                    )
-                    .await;
-                    for (k, done) in slots.into_iter().zip(done) {
-                        // Receipted like a direct delegation's report (#201).
-                        let tc = &calls[seg[k].0];
-                        seg[k].1.result = registry.receipt_report(tc, done.result).await;
-                        seg[k].1.delegation = Some(Box::new(done.record));
+                    if filtered {
+                        let rolled_back = model_calls == 0;
+                        if rolled_back {
+                            events.rollback();
+                            conversation.messages.truncate(conversation_len_before);
+                        }
+                        output.error(&content_filter_notice(&detail, rolled_back));
+                    } else {
+                        output.error(&detail);
+                    }
+                    return Event::Stop(exchange_error(detail));
+                };
+                model_calls += 1;
+                last_stop = Some(turn.stop.clone());
+                reasoning_chars = reasoning_chars.saturating_add(turn_reasoning);
+                if let Some(ctx) = lock_state(config).context.as_mut() {
+                    ctx.observe(prepared.sent_bytes, turn.usage.as_ref());
+                }
+                bee_orchestrator::projection::model_call(
+                    recorder,
+                    model.id(),
+                    turn_start,
+                    ttft_ms,
+                    Ok(&turn),
+                );
+                accounting.observe(turn.usage, false);
+                Event::Assistant(Box::new(TurnFrame {
+                    turn,
+                    schemas,
+                    turn_start,
+                    turn_notes,
+                    turn_delivery_diag,
+                    recorded: Vec::new(),
+                    model_turn,
+                    turn_reasoning,
+                    #[cfg(feature = "tui")]
+                    reviews: config
+                        .review_edits
+                        .then(crate::tools::files::review::Queue::default),
+                }))
+            }
+            Effect::Reply(frame) => {
+                let TurnFrame {
+                    turn,
+                    turn_start,
+                    mut turn_notes,
+                    mut turn_delivery_diag,
+                    turn_reasoning,
+                    ..
+                } = *frame;
+                let assistant_text = turn.text.clone();
+
+                if turn.stop.is_refusal() {
+                    // Never commit a content-filter / refusal assistant turn into history — keeping a
+                    // refusal in Anthropic history causes the classifier to re-trigger on every future
+                    // turn. If this was the first call of the exchange (before any tools ran), also
+                    // roll back the triggering user prompt so the user can rephrase or switch models.
+                    let rolled_back = model_calls == 1 && tool_calls == 0;
+                    if rolled_back {
+                        events.rollback();
+                        conversation.messages.truncate(conversation_len_before);
+                    }
+                    let detail = format!(
+                        "provider blocked by {} (stop={})",
+                        crate::provider::CONTENT_FILTER,
+                        stop_name(&turn.stop)
+                    );
+                    output.error(&content_filter_notice(&detail, rolled_back));
+                    return Event::Stop(ExchangeOutcome::ApiError(detail));
+                }
+                if let Some((alert, line)) =
+                    reply_notice(turn.text.as_deref(), &turn.stop, turn.usage, turn_reasoning)
+                {
+                    if alert {
+                        output.error(&line);
+                    } else {
+                        output.info(&line);
                     }
                 }
-            }
-            next = seg.last().map_or(seg_end, |(at, _)| at + 1);
-
-            let is_parallel_batch = seg.len() > 1;
-            if is_parallel_batch {
-                let batch_refs: Vec<(&crate::provider::ToolCall, &crate::call::CallOutcome)> =
-                    seg.iter().map(|(at, o)| (&calls[*at], o)).collect();
-                breaker.observe_batch(&batch_refs);
-            }
-
-            for (at, outcome) in seg {
-                let tc = &calls[at];
-                tool_calls += 1;
-                if let Some(warning) = sandbox.audit_warning() {
-                    output.error(&warning);
+                // Do not push a completely empty ghost assistant turn (e.g. cut off at max_tokens
+                // during thinking or mid-tool-call) into the conversation history.
+                let has_content = turn.text.as_deref().is_some_and(|t| !t.trim().is_empty())
+                    || !turn.reasoning.is_empty();
+                if has_content {
+                    events.append(
+                        conversation,
+                        Message::Assistant {
+                            text: turn.text,
+                            tool_calls: Vec::new(),
+                            reasoning: turn.reasoning,
+                        },
+                    );
                 }
-                if let Some(detail) = outcome
-                    .terminated
-                    .as_ref()
-                    .cloned()
-                    .or_else(|| sandbox.check_cleanup().err())
-                {
-                    // Close the `▸ tool` line before the exchange ends, so the call is not left
-                    // open.
+                turns.push(TranscriptTurn {
+                    notes: std::mem::take(&mut turn_notes),
+                    context_delivery: turn_delivery_diag.take(),
+                    index: turns.len() as u32,
+                    assistant_text,
+                    calls: Vec::new(),
+                    duration_ms: turn_start.elapsed().as_millis() as u64,
+                });
+                if steering.lock().expect("steering queue").is_empty() {
+                    return Event::Stop(ExchangeOutcome::Responded);
+                }
+                Event::Resume
+            }
+            Effect::Tools { mut frame, next } => {
+                let turn = &frame.turn;
+                let recorded = &mut frame.recorded;
+                let model_turn = frame.model_turn;
+                if next == 0 {
+                    events.append(
+                        conversation,
+                        Message::Assistant {
+                            text: turn.text.clone(),
+                            tool_calls: turn.tool_calls.clone(),
+                            reasoning: turn.reasoning.clone(),
+                        },
+                    );
+
+                    // Ensure pre-turn workspace capture completes before the first mutating tool call runs.
+                    snapshots.before_tools().await;
+                }
+
+                let parent_escalation = config.escalation.as_ref().map(|e| &e.config);
+                let delegator = exchange_delegation.as_ref().map(|cfg| {
+                    crate::delegate::Delegator::new(cfg, model)
+                        .with_escalation(parent_escalation)
+                        .with_breaker(Some(&config.breaker))
+                        .with_context(config.context)
+                        .with_spend(breaker.spend_cap())
+                });
+
+                let calls = &turn.tool_calls;
+                use crate::orchestration::tools::Surface;
+                let surface = Surface::Interactive {
+                    config,
+                    output,
+                    #[cfg(feature = "tui")]
+                    reviews: frame.reviews.as_ref(),
+                };
+                let Some(batch) = Box::pin(surface.dispatch(
+                    calls,
+                    next,
+                    model_turn,
+                    registry,
+                    sandbox,
+                    delegator.as_ref(),
+                    &mut breaker,
+                ))
+                .await
+                else {
+                    return Event::Stop(ExchangeOutcome::Terminated("invalid tool cursor".into()));
+                };
+                let seg = batch.outcomes;
+                let is_parallel_batch = seg.len() > 1;
+                for (at, outcome) in seg {
+                    let tc = &calls[at];
+                    tool_calls += 1;
+                    if let Some(warning) = sandbox.audit_warning() {
+                        output.error(&warning);
+                    }
+                    if let Some(detail) = outcome
+                        .terminated
+                        .as_ref()
+                        .cloned()
+                        .or_else(|| sandbox.check_cleanup().err())
+                    {
+                        // Close the `▸ tool` line before the exchange ends, so the call is not left
+                        // open.
+                        let audit: Vec<AuditEvent> = outcome
+                            .audit
+                            .iter()
+                            .chain(&outcome.proxy_audit)
+                            .cloned()
+                            .collect();
+                        output.tool_result(&outcome.result, &audit);
+                        audit_all.extend(outcome.audit_trail().cloned());
+                        recorded.push(outcome.to_recorded(tc));
+                        turns.push(frame.take_transcript(turns.len() as u32));
+                        stop!(detail);
+                    }
+                    for rec in &outcome.escalations {
+                        let subject = match &rec.trigger {
+                            crate::call::Trigger::Proactive => "capability".to_string(),
+                            crate::call::Trigger::KernelDenial { op, target } => {
+                                format!("{op} {target}")
+                            }
+                            crate::call::Trigger::ProxyRefusal { host, port } => {
+                                format!("http target {host}:{port}")
+                            }
+                            crate::call::Trigger::ProxyMethodRefusal { method, host, port } => {
+                                format!("http method {method} (refused to {host}:{port})")
+                            }
+                        };
+                        report_escalation(output, &subject, &rec.outcome);
+                    }
+
+                    denials += outcome.tool_denials() as u32;
                     let audit: Vec<AuditEvent> = outcome
                         .audit
                         .iter()
                         .chain(&outcome.proxy_audit)
                         .cloned()
                         .collect();
-                    output.tool_result(&outcome.result, &audit);
+                    let result = &outcome.result;
+                    output.tool_result(result, &audit);
+                    for ev in &outcome.proxy_events {
+                        output.proxy_event(ev);
+                    }
+                    // Surface any visualization, panel ops, status update, and plan event produced
+                    // by the tool; the model still receives only `result.content`.
+                    output.emit_tool_effects(result);
+
+                    // The model sees the capped result; the record keeps the tool's own (025 FR-022).
+                    // What its stub would say is noted now, while the call's audit is at hand (R5).
+                    let content = match lock_state(config).context.as_mut() {
+                        Some(ctx) => {
+                            ctx.note_call(
+                                &tc.id,
+                                crate::context::compact::CallNote::from_outcome(tc, &outcome),
+                            );
+                            ctx.cap_with_receipt(
+                                &result.content,
+                                result.original_len,
+                                result.receipt_id.as_deref(),
+                            )
+                        }
+                        None => result.content.clone(),
+                    };
+                    events.append(
+                        conversation,
+                        Message::ToolResult {
+                            call_id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            content,
+                            is_error: result.is_error,
+                            provenance: result.provenance.clone(),
+                            attachments: result.attachments.clone(),
+                        },
+                    );
+                    // The session's audit keeps the denial a retry replaced (FR-021).
                     audit_all.extend(outcome.audit_trail().cloned());
                     recorded.push(outcome.to_recorded(tc));
-                    turns.push(TranscriptTurn {
-                        index: turns.len() as u32,
-                        assistant_text,
-                        calls: recorded,
-                        duration_ms: turn_start.elapsed().as_millis() as u64,
-                        notes: turn_notes,
-                        context_delivery: turn_delivery_diag.take(),
-                    });
-                    terminate!(detail);
-                }
-                for rec in &outcome.escalations {
-                    let subject = match &rec.trigger {
-                        crate::call::Trigger::Proactive => "capability".to_string(),
-                        crate::call::Trigger::KernelDenial { op, target } => {
-                            format!("{op} {target}")
-                        }
-                        crate::call::Trigger::ProxyRefusal { host, port } => {
-                            format!("http target {host}:{port}")
-                        }
-                        crate::call::Trigger::ProxyMethodRefusal { method, host, port } => {
-                            format!("http method {method} (refused to {host}:{port})")
-                        }
-                    };
-                    report_escalation(output, &subject, &rec.outcome);
-                }
 
-                denials += outcome.tool_denials() as u32;
-                let audit: Vec<AuditEvent> = outcome
-                    .audit
-                    .iter()
-                    .chain(&outcome.proxy_audit)
-                    .cloned()
-                    .collect();
-                let result = &outcome.result;
-                output.tool_result(result, &audit);
-                for ev in &outcome.proxy_events {
-                    output.proxy_event(ev);
-                }
-                // If the tool produced a visualization (the `render` tool), surface it — routed by
-                // its target: inline into chat, or upserted into a named panel (008-grid-tui,
-                // FR-008). The model still receives only `result.content` (the text summary), never
-                // the art (FR-023).
-                if let Some(spec) = &result.render_spec {
-                    let fx = result.inline_effect.as_ref();
-                    match &result.render_target {
-                        // Legacy results routed panels via `render_target`; honor them for
-                        // back-compat.
-                        crate::render_spec::RenderTarget::Panel { id } => {
-                            output.panel_update(id, spec)
+                    discipline.observe(tc, &outcome);
+                    if !is_parallel_batch {
+                        breaker.observe_call(tc, &outcome);
+                    }
+                    let signal = lock_state(config)
+                        .stuck_for(config.stuck)
+                        .observe(tc, &outcome);
+                    match signal {
+                        crate::stuck::StuckSignal::None => {}
+                        crate::stuck::StuckSignal::Remind(r) => {
+                            lock_state(config).pending.push(r.into_note())
                         }
-                        // A takeover the gate admitted. `ReplOutput::overlay` defaults to drawing
-                        // it inline, which is the inline REPL's honest degrade — it scrolls, so it
-                        // has no surface to take over. The full-screen front-end overrides it.
-                        crate::render_spec::RenderTarget::Overlay { ttl_ms } => {
-                            output.overlay(spec, *ttl_ms, fx)
-                        }
-                        crate::render_spec::RenderTarget::Inline => output.render_widget(spec, fx),
-                    }
-                }
-                // Then each panel-lifecycle effect, in order (008-grid-tui, US2).
-                for op in &result.panel_ops {
-                    output.panel_op(op);
-                }
-                if let Some(status) = &result.status_update {
-                    output.status_update(status);
-                }
-                if let Some(ev) = &result.plan_event {
-                    output.plan_event(ev);
-                }
-
-                // The model sees the capped result; the record keeps the tool's own (025 FR-022).
-                // What its stub would say is noted now, while the call's audit is at hand (R5).
-                let content = match lock_state(config).context.as_mut() {
-                    Some(ctx) => {
-                        ctx.note_call(
-                            &tc.id,
-                            crate::context::compact::CallNote::from_outcome(tc, &outcome),
-                        );
-                        ctx.cap_with_receipt(
-                            &result.content,
-                            result.original_len,
-                            result.receipt_id.as_deref(),
-                        )
-                    }
-                    None => result.content.clone(),
-                };
-                conversation.push(Message::ToolResult {
-                    call_id: tc.id.clone(),
-                    name: tc.name.clone(),
-                    content,
-                    is_error: result.is_error,
-                    provenance: result.provenance.clone(),
-                    attachments: result.attachments.clone(),
-                });
-                // The session's audit keeps the denial a retry replaced (FR-021).
-                audit_all.extend(outcome.audit_trail().cloned());
-                recorded.push(outcome.to_recorded(tc));
-
-                discipline.observe(tc, &outcome);
-                if !is_parallel_batch {
-                    breaker.observe_call(tc, &outcome);
-                }
-                let signal = lock_state(config)
-                    .stuck_for(config.stuck)
-                    .observe(tc, &outcome);
-                match signal {
-                    crate::stuck::StuckSignal::None => {}
-                    crate::stuck::StuckSignal::Remind(r) => {
-                        lock_state(config).pending.push(r.into_note())
-                    }
-                    crate::stuck::StuckSignal::Stop { tool, repeats, .. } => {
-                        output.error(&format!(
+                        crate::stuck::StuckSignal::Stop { tool, repeats, .. } => {
+                            output.error(&format!(
                             "stopped: {tool} was repeated {repeats} times with the same failing \
                              result"
                         ));
-                        // The session goes on, so the conversation must stay well formed: every
-                        // call the model made gets a result, including the ones this stop kept
-                        // from running.
-                        let ran = recorded.len();
-                        for skipped in &turn.tool_calls[ran..] {
-                            if let Some(ctx) = lock_state(config).context.as_mut() {
-                                ctx.note_call(
-                                    &skipped.id,
-                                    crate::context::compact::CallNote::not_run(skipped),
+                            // The session goes on, so the conversation must stay well formed: every
+                            // call the model made gets a result, including the ones this stop kept
+                            // from running.
+                            let ran = recorded.len();
+                            for skipped in &turn.tool_calls[ran..] {
+                                if let Some(ctx) = lock_state(config).context.as_mut() {
+                                    ctx.note_call(
+                                        &skipped.id,
+                                        crate::context::compact::CallNote::not_run(skipped),
+                                    );
+                                }
+                                events.append(
+                                    conversation,
+                                    Message::ToolResult {
+                                        call_id: skipped.id.clone(),
+                                        name: skipped.name.clone(),
+                                        content: format!(
+                                        "[bee] not run: the exchange was stopped after {tool} was \
+                                     repeated {repeats} times"
+                                    ),
+                                        is_error: true,
+                                        provenance: crate::provider::Provenance::Harness,
+                                        attachments: Vec::new(),
+                                    },
                                 );
                             }
-                            conversation.push(Message::ToolResult {
-                                call_id: skipped.id.clone(),
-                                name: skipped.name.clone(),
-                                content: format!(
-                                    "[bee] not run: the exchange was stopped after {tool} was \
-                                     repeated {repeats} times"
-                                ),
-                                is_error: true,
-                                provenance: crate::provider::Provenance::Harness,
-                                attachments: Vec::new(),
-                            });
+                            turns.push(frame.take_transcript(turns.len() as u32));
+                            return Event::Stop(ExchangeOutcome::Stuck { tool, repeats });
                         }
-                        turns.push(TranscriptTurn {
-                            notes: std::mem::take(&mut turn_notes),
-                            context_delivery: turn_delivery_diag.take(),
-                            index: turns.len() as u32,
-                            assistant_text,
-                            calls: recorded,
-                            duration_ms: turn_start.elapsed().as_millis() as u64,
-                        });
-                        end!(ExchangeOutcome::Stuck { tool, repeats });
                     }
                 }
+                Event::Settled(frame)
+            }
+            Effect::Finalize(mut frame) => {
+                turns.push(frame.take_transcript(turns.len() as u32));
+                match breaker
+                    .end_of_turn(
+                        config.judge.as_deref(),
+                        recorder.map(|r| r as &dyn crate::breaker::Recorder),
+                    )
+                    .await
+                {
+                    crate::breaker::BreakerAction::Continue => {}
+                    crate::breaker::BreakerAction::Warn(note)
+                    | crate::breaker::BreakerAction::Redirect(note) => {
+                        output.info(&note.text);
+                        lock_state(config).pending.push(note);
+                    }
+                    crate::breaker::BreakerAction::Pause { reason, summary } => {
+                        output.info(&format!(
+                            "[paused by circuit breaker: {reason} — recent: {summary}]"
+                        ));
+                        return Event::Stop(ExchangeOutcome::Paused { reason, summary });
+                    }
+                }
+                if let Some(pm) = config.precompute_model.as_ref() {
+                    if let Some(ctx) = lock_state(config).context.as_mut() {
+                        ctx.maybe_precompute(
+                            conversation,
+                            &frame.schemas,
+                            pm.clone(),
+                            Instant::now() + SUMMARY_TIMEOUT,
+                            breaker.spend_cap(),
+                            recorder.cloned(),
+                        );
+                    }
+                }
+                // Loop back — feed the tool results to the model for another turn.
+                Event::Resume
             }
         }
-
-        turns.push(TranscriptTurn {
-            notes: std::mem::take(&mut turn_notes),
-            context_delivery: turn_delivery_diag.take(),
-            index: turns.len() as u32,
-            assistant_text,
-            calls: recorded,
-            duration_ms: turn_start.elapsed().as_millis() as u64,
-        });
-        match breaker.end_of_turn(config.judge.as_deref(), recorder).await {
-            crate::breaker::BreakerAction::Continue => {}
-            crate::breaker::BreakerAction::Warn(note)
-            | crate::breaker::BreakerAction::Redirect(note) => {
-                output.info(&note.text);
-                lock_state(config).pending.push(note);
-            }
-            crate::breaker::BreakerAction::Pause { reason, summary } => {
-                output.info(&format!(
-                    "[paused by circuit breaker: {reason} — recent: {summary}]"
-                ));
-                end!(ExchangeOutcome::Paused { reason, summary });
-            }
+    };
+    let result = crate::orchestration::drive_conversation!(
+        engine::Engine::new(max_steps, exchange_budget.as_ref(), None),
+        handle
+    );
+    match result {
+        Ok(outcome) => end!(outcome),
+        Err(Exit::SharedBudget | Exit::TurnLimit) => {}
+        Err(Exit::Deadline | Exit::InvalidTransition) => {
+            terminate!("invalid conversation transition".into())
         }
-        if let Some(pm) = config.precompute_model.as_ref() {
-            if let Some(ctx) = lock_state(config).context.as_mut() {
-                ctx.maybe_precompute(
-                    conversation,
-                    &schemas,
-                    pm.clone(),
-                    Instant::now() + SUMMARY_TIMEOUT,
-                    breaker.spend_cap(),
-                    recorder.cloned(),
-                );
-            }
-        }
-        // Loop back — feed the tool results to the model for another turn.
     }
 
     // Budget exhausted: the agent never produced a text-only turn. The conversation is intact; the
@@ -1902,28 +1691,14 @@ pub(crate) fn lock_state(config: &ReplConfig) -> std::sync::MutexGuard<'_, ReplS
     config.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Tell the operator about the compactions `ctx` just ran, and put the lessons digest back when one
-/// of them folded it away. Returns them for the record.
+/// Report compaction events and return them for the transcript.
 fn report_compactions(
     ctx: &mut crate::context::ContextManager,
-    conversation: &mut Conversation,
-    config: &ReplConfig,
     output: &dyn ReplOutput,
-    turn_notes: &mut Vec<HarnessNote>,
 ) -> Vec<crate::transcript::CompactionEvent> {
-    use crate::transcript::CompactionKind;
     let events = ctx.take_events();
     for e in &events {
         output.info(&crate::context::describe(e, ctx.working_tokens()));
-    }
-    let folded = events
-        .iter()
-        .any(|e| matches!(e.kind, CompactionKind::Summarized | CompactionKind::Removed));
-    if let Some(digest) = config.lessons_digest.as_ref().filter(|_| folded) {
-        if conversation.ensure_lessons_digest(digest) {
-            output.info("lessons: re-injected harness digest after compaction");
-            turn_notes.push(HarnessNote::new(NoteKind::Lessons, digest.clone()));
-        }
     }
     events
 }
@@ -2035,6 +1810,7 @@ fn reasoning_summary(usage: Option<Usage>, reasoning_chars: u64) -> Option<Strin
 #[cfg_attr(not(feature = "tui"), allow(dead_code))] // used by the TUI
 fn outcome_label(outcome: &ExchangeOutcome) -> String {
     match outcome {
+        ExchangeOutcome::Cancelled => "cancelled".to_string(),
         ExchangeOutcome::Responded => "responded".to_string(),
         ExchangeOutcome::BudgetExhausted => "turn budget exhausted".to_string(),
         ExchangeOutcome::ApiError(_) => "provider error".to_string(),
@@ -2155,7 +1931,6 @@ pub(crate) fn build_transcript(
             .reduce(|a, b| a + b),
         sandbox_backend: None,
         exit_gate_unmet: Vec::new(),
-        lessons: None,
         http_scope: None,
         scenario_id: "repl".to_string(),
         model_id: model_id.to_string(),
@@ -2248,17 +2023,13 @@ pub(crate) fn history_summary(log: &[String]) -> String {
 /// `~/.local/state/bee/repl_history`. Creates the parent directory. `None` if neither var is set.
 #[cfg(feature = "tui")]
 pub(crate) fn history_path() -> Option<std::path::PathBuf> {
-    use std::path::PathBuf;
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    let dir = base.join("bee");
+    let dir = bee_userspace::os::paths::Root::State.current()?;
     let _ = std::fs::create_dir_all(&dir);
     Some(dir.join("repl_history"))
 }
 
 /// The system prompt actually sent to the model: the configured base, plus a short primer on the
-/// `render` tool's Python drawing API **only when that tool is registered** (005-themes follow-up). The
+/// `render` tool's TypeScript drawing API **only when that tool is registered** (005-themes follow-up). The
 /// full API surface already lives in the tool's schema, so this stays brief — it just makes the agent
 /// aware visuals exist and nudges it to use them when a chart/table/status grid reads better than
 /// prose. When `render` is not among the enabled tools, the base prompt is returned unchanged so the
@@ -2288,7 +2059,7 @@ pub(crate) fn effective_system_prompt(base: &str, registry: &ToolRegistry) -> St
         "You can also draw visualizations with the `render` tool: write a short TypeScript \
          script ending in `render(widget)` to produce bar/line charts, sparklines, tables, \
          gauges, pass/fail dot grids, styled text, or sprites — the tool's schema lists the full \
-         drawing API. (Pass `language: \"python\"` only for legacy Monty scripts.) Reach for it \
+         drawing API. Reach for it \
          when a chart, table, or status grid communicates results (comparisons, trends, \
          distributions, progress, pass/fail) more clearly than plain text; keep using prose to \
          explain. Chart and text colors resolve against the user's active color theme, so prefer \
@@ -2669,12 +2440,52 @@ mod tests {
             Turn::calls(vec![bash_call("1", "echo hello-from-tool")]),
             Turn::text("Done — the tool printed a greeting."),
         ]);
-        let (res, out) = exchange(&model, &ReplConfig::default()).await;
+        let feed = bee_orchestrator::conversation::feed::LiveFeed::new("test");
+        let mut events = feed.subscribe();
+        let config = ReplConfig {
+            workflow_feed: Some(feed),
+            ..Default::default()
+        };
+        let (res, out) = exchange(&model, &config).await;
+        for (id, topic) in [
+            "human::message",
+            "assistant::message",
+            "tool::response",
+            "assistant::message",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let event = events.try_recv().unwrap();
+            assert_eq!(event.id, (id + 1).to_string());
+            assert_eq!(event.topic, topic);
+            if id == 2 {
+                assert_eq!(event.payload["call_id"], "1");
+            }
+        }
         assert_eq!(res.outcome, ExchangeOutcome::Responded);
         assert_eq!(res.tool_calls, 1);
         assert!(out.contains("CALL bash"), "output: {}", out.dump());
         assert!(out.contains("hello-from-tool"), "output: {}", out.dump());
         assert!(out.contains("Done —"), "output: {}", out.dump());
+    }
+
+    #[tokio::test]
+    async fn workflow_feed_omits_rolled_back_prompts() {
+        let feed = bee_orchestrator::conversation::feed::LiveFeed::new("test");
+        let mut events = feed.subscribe();
+        let config = ReplConfig {
+            workflow_feed: Some(feed),
+            ..Default::default()
+        };
+        let mut refused = Turn::text("refused");
+        refused.stop = StopReason::Other("refusal".into());
+        let (res, _) = exchange(&MockModel::scripted(vec![refused]), &config).await;
+        assert!(matches!(res.outcome, ExchangeOutcome::ApiError(_)));
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]
@@ -2718,27 +2529,6 @@ mod tests {
         // render absent ⇒ base is returned verbatim (don't advertise a missing tool).
         let no_render = registry_for(&["bash".into(), "read_file".into()], None);
         assert_eq!(effective_system_prompt(base, &no_render), base);
-    }
-
-    #[tokio::test]
-    async fn denial_surfaces_in_output() {
-        // In host mode this produces no real kernel denials, but it exercises the drain path: the
-        // tool runs, audit is drained (empty on host), and the result is rendered. The enforcement
-        // assertion is the VM's job.
-        let model = MockModel::scripted(vec![
-            Turn::calls(vec![ToolCall {
-                id: "1".into(),
-                name: "read_file".into(),
-                arguments: serde_json::json!({ "path": "/etc/shadow" }),
-                signature: None,
-            }]),
-            Turn::text("I attempted to read the file."),
-        ]);
-        let (res, out) = exchange(&model, &ReplConfig::default()).await;
-        assert_eq!(res.tool_calls, 1);
-        // The drain path ran and a result was rendered (denial count is 0 on the host).
-        assert_eq!(res.denials, 0);
-        assert!(out.contains("RESULT"), "output: {}", out.dump());
     }
 
     #[tokio::test]
@@ -2914,11 +2704,6 @@ mod tests {
             parse_meta_command("/bogus"),
             Some(MetaCommand::Unknown("/bogus".to_string()))
         );
-    }
-
-    #[test]
-    fn audit_summary_is_readable() {
-        assert!(audit_summary(&[]).contains("no audit events"));
     }
 
     #[test]
@@ -3359,13 +3144,6 @@ mod tests {
             .expect("result line closes the call");
         let error = dump.find("ERROR exchange ended:").expect("error line");
         assert!(call < result && result < error, "output: {dump}");
-    }
-
-    #[test]
-    fn plural_agrees() {
-        assert_eq!(plural(1, "denial"), "1 denial");
-        assert_eq!(plural(0, "denial"), "0 denials");
-        assert_eq!(plural(2, "exchange"), "2 exchanges");
     }
 
     #[tokio::test]

@@ -9,95 +9,16 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::watch::Watch;
+#[cfg(test)]
 use super::when::Schedule;
-use crate::session::history::{canonical_workdir, ensure_private_dir, sessions_dir_from};
+use crate::session::history::{canonical_workdir, ensure_private_dir};
+pub use bee_orchestrator::schedule::alarm::{number_of, State, Wakeup, SCHEMA_VERSION};
 
-const SCHEMA_VERSION: u32 = 1;
 /// Larger than any wakeup the tools can write.
 const MAX_FILE_BYTES: u64 = 512 * 1024;
 const LEASE_FILE: &str = "lease";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum State {
-    /// Waiting for `due_at`, or for its condition.
-    Active,
-    /// Ran for the last time.
-    Done,
-    Cancelled,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Wakeup {
-    pub schema_version: u32,
-    /// `w1`, `w2`, …: unique within its session.
-    pub id: String,
-    pub session_id: String,
-    /// What the agent wrote to its future self.
-    pub note: String,
-    pub schedule: Schedule,
-    /// IANA name.
-    pub timezone: String,
-    pub created_at: i64,
-    /// When its turn is due; while it waits for a condition, when that is next checked.
-    pub due_at: i64,
-    /// What it waits for, when that is not a time.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub watch: Option<Watch>,
-    /// A repeating wakeup does not run after this, and a condition is not waited for any longer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub until: Option<i64>,
-    pub state: State,
-    #[serde(default)]
-    pub runs: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_fired_at: Option<i64>,
-}
-
-impl Wakeup {
-    pub fn new(id: String, session_id: String, note: String, schedule: Schedule) -> Wakeup {
-        Wakeup {
-            schema_version: SCHEMA_VERSION,
-            id,
-            session_id,
-            note,
-            schedule,
-            timezone: "UTC".into(),
-            created_at: 0,
-            due_at: 0,
-            watch: None,
-            until: None,
-            state: State::Active,
-            runs: 0,
-            last_fired_at: None,
-        }
-    }
-
-    /// Whether it is still waiting for its condition, so that what is due is a check, not a turn.
-    pub fn watching(&self) -> bool {
-        self.watch.as_ref().is_some_and(|w| w.outcome.is_none())
-    }
-
-    pub fn number(&self) -> u32 {
-        number_of(&self.id).unwrap_or(0)
-    }
-
-    pub fn tz(&self) -> jiff::tz::TimeZone {
-        jiff::tz::TimeZone::get(&self.timezone).unwrap_or(jiff::tz::TimeZone::UTC)
-    }
-}
-
-/// `w12` → 12. Anything else is not a wakeup id, so an id never reaches a path unchecked.
-pub fn number_of(id: &str) -> Option<u32> {
-    let digits = id.strip_prefix('w')?;
-    let n: u32 = digits.parse().ok()?;
-    (n > 0 && n.to_string() == digits).then_some(n)
-}
 
 /// The wakeups of one workspace.
 #[derive(Debug, Clone)]
@@ -128,10 +49,12 @@ impl WakeupStore {
     /// The store for `workdir` in bee's state directory, beside the saved sessions. `None` when there
     /// is no home directory to keep it in.
     pub fn default_location(workdir: &Path) -> Option<WakeupStore> {
-        let xdg = std::env::var_os("XDG_STATE_HOME");
-        let home = std::env::var_os("HOME");
-        let sessions = sessions_dir_from(xdg.as_deref(), home.as_deref())?;
-        Some(Self::new(&sessions.with_file_name("wakeups"), workdir))
+        Some(Self::new(
+            &bee_userspace::os::paths::Root::State
+                .current()?
+                .join("wakeups"),
+            workdir,
+        ))
     }
 
     fn session_dir(&self, session_id: &str) -> Result<PathBuf, String> {

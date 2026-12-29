@@ -122,6 +122,24 @@ fn escalation(policy: Policy) -> LoopEscalation {
     }
 }
 
+#[derive(Default, Clone)]
+struct Reports(Arc<Mutex<Vec<(String, String)>>>);
+
+#[async_trait::async_trait]
+impl bee::hooks::LoopHook for Reports {
+    async fn on_event(&self, ev: &bee::hooks::StepEvent<'_>) -> bee::hooks::Flow {
+        if let bee::hooks::StepEvent::AfterToolResult { call, result, .. } = ev {
+            if call.name == "task" {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((call.id.clone(), result.content.clone()));
+            }
+        }
+        bee::hooks::Flow::Continue
+    }
+}
+
 struct Run {
     t: EpisodeTranscript,
     lines: Vec<String>,
@@ -154,8 +172,11 @@ async fn run_with(
     let mut sb = Sandbox::host(Vec::new());
     let lines = Arc::new(Mutex::new(Vec::<String>::new()));
     let sink = lines.clone();
+    let reports = Reports::default();
+    let mut esc = escalation(policy);
+    esc.hooks.push(Box::new(reports.clone()));
     let opts = LoopOptions {
-        escalation: Some(escalation(policy)),
+        escalation: Some(esc),
         delegation: delegation.map(|d| match &budget {
             Some(b) => d.with_budget(b.clone()),
             None => d,
@@ -175,6 +196,20 @@ async fn run_with(
     )
     .await;
     let lines = lines.lock().unwrap().clone();
+    let expected: Vec<_> = t
+        .turns
+        .iter()
+        .flat_map(|turn| &turn.calls)
+        .filter(|c| c.child.is_some())
+        .map(|c| (c.call.id.clone(), c.result.content.clone()))
+        .collect();
+    if !expected.is_empty() {
+        assert_eq!(
+            *reports.0.lock().unwrap(),
+            expected,
+            "hooks see each final child report once, in call order"
+        );
+    }
     Run { t, lines }
 }
 

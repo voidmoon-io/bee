@@ -211,11 +211,25 @@ impl Tool for AskModel {
                 .clone();
             let convo = &convo;
             async move {
-                let reply = tokio::time::timeout(ANSWER_TIMEOUT, model.complete(convo, &[])).await;
+                let reply = tokio::time::timeout(
+                    ANSWER_TIMEOUT,
+                    bee_orchestrator::execution::complete(
+                        bee_orchestrator::execution::Purpose::Secondary,
+                        model.as_ref(),
+                        convo,
+                        &[],
+                        None,
+                    ),
+                )
+                .await;
                 (alias.clone(), model.id().to_string(), reply)
             }
         });
-        let replies = futures_util::future::join_all(asks).await;
+        let replies = bee_orchestrator::execution::metered(
+            self.spend.clone(),
+            bee_orchestrator::children::join_admitted(asks.collect()),
+        )
+        .await;
 
         let mut answers = Vec::new();
         let mut per_model: Vec<(String, Vec<Idea>)> = Vec::new();
@@ -235,9 +249,6 @@ impl Tool for AskModel {
                 ),
                 Ok(Ok(turn)) => (parse_answer(turn.text.as_deref().unwrap_or("")), turn.usage),
             };
-            if let (Some(cap), Some(u)) = (&self.spend, &usage) {
-                cap.record(&model_id, u);
-            }
             answers.push(answer_json(&alias, &model_id, &answer, usage.as_ref()));
             if let Answer::Ideas { ideas, .. } = answer {
                 per_model.push((alias, ideas));

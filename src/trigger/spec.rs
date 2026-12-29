@@ -1,7 +1,7 @@
 //! Declarative trigger specification (`triggers/*.toml`, MOON-344).
 //!
 //! Policy-as-data (Constitution IV): every trigger defines its schedule or event source, a
-//! bounded read-only Monty probe script with its own policy, cooldown/rate limits, and a wake
+//! bounded read-only PsychoScript probe script with its own policy, cooldown/rate limits, and a wake
 //! target (scenario or action policy + task) executed ONLY when the deterministic probe fires.
 
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ use crate::tools::DEFAULT_TOOLS;
 
 /// Maximum inner tool calls a single probe tick may make (matches codemode ceiling).
 pub const MAX_PROBE_CALLS: u32 = 32;
-/// Maximum Monty interpreter invocations per probe tick (matches codemode ceiling).
+/// Maximum PsychoScript interpreter invocations per probe tick (matches codemode ceiling).
 pub const MAX_PROBE_RUNS: u32 = 64;
 /// Maximum wall-clock timeout (seconds) for one probe tick.
 pub const MAX_PROBE_TIMEOUT_SECS: u64 = 300;
@@ -90,6 +90,10 @@ pub struct TriggerSpec {
     pub base_dir: Option<PathBuf>,
 }
 
+fn default_priority(value: &u8) -> bool {
+    *value == 0
+}
+
 /// Identity, schedule/event routing, and cooldown/alerting controls.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,6 +101,9 @@ pub struct TriggerMeta {
     /// Stable identifier (`^[a-z0-9_-]+$`), also used as the `<untrusted-data source="trigger:<name>">` label
     /// and default state directory name.
     pub name: String,
+    /// Higher values run first when worker slots are contested.
+    #[serde(default, skip_serializing_if = "default_priority")]
+    pub priority: u8,
     #[serde(default)]
     pub description: Option<String>,
     /// 5-field UTC cron expression (or `@hourly`/`@daily`/`@weekly`/`@monthly`).
@@ -121,22 +128,20 @@ pub struct TriggerMeta {
     pub failure_alert_after: u32,
 }
 
-/// Zero-LLM deterministic Monty `codemode` probe configuration.
+/// Zero-LLM deterministic PsychoScript `codemode` probe configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProbeSpec {
     /// Policy TOML governing the probe sandbox (must be read-only and within operator ceiling).
     pub policy: PathBuf,
-    /// Inline probe script (TypeScript by default; set `language = "python"` for legacy Monty).
+    /// Inline TypeScript probe.
     /// Mutually exclusive with `script_path`.
     #[serde(default)]
     pub script: Option<String>,
-    /// Path to a probe script file (resolved relative to trigger TOML; `.py` infers Python unless
-    /// `language` is set). Mutually exclusive with `script`.
+    /// TypeScript file relative to the trigger TOML. Mutually exclusive with `script`.
     #[serde(default)]
     pub script_path: Option<PathBuf>,
-    /// Script runtime (`"ts"` / `"typescript"` default, or deprecated `"python"` / `"py"`).
-    /// When omitted, `.py` `script_path` files infer Python and everything else uses TypeScript.
+    /// Optional TypeScript language tag.
     #[serde(default)]
     pub language: Option<String>,
     /// Built-in read-only tools enabled for the probe (must be a subset of [`PROBE_ALLOWED_TOOLS`]).
@@ -151,7 +156,7 @@ pub struct ProbeSpec {
     /// Maximum tool calls inside one probe tick (1..=32).
     #[serde(default = "default_probe_max_calls")]
     pub max_calls: u32,
-    /// Maximum Monty worker invocations inside one probe tick (1..=64).
+    /// Maximum PsychoScript worker invocations inside one probe tick (1..=64).
     #[serde(default = "default_probe_max_runs")]
     pub max_runs: u32,
     /// Wall-clock timeout in seconds for one probe tick (1..=300).
@@ -232,23 +237,12 @@ impl TriggerSpec {
         }
     }
 
-    /// Resolve which bounded script runtime executes this probe (`TypeScript` by default;
-    /// explicit `language = "python"` or a `.py` `script_path` selects the deprecated Monty fallback).
+    /// Validate the probe language before execution.
     pub fn probe_language(&self) -> Result<crate::script::ScriptLanguage, String> {
-        if let Some(raw) = &self.probe.language {
-            return crate::script::ScriptLanguage::parse(Some(raw));
-        }
-        if self
-            .probe
-            .script_path
-            .as_deref()
-            .and_then(|p| p.extension())
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
-        {
-            return Ok(crate::script::ScriptLanguage::Python);
-        }
-        Ok(crate::script::ScriptLanguage::TypeScript)
+        crate::script::ScriptLanguage::for_file(
+            self.probe.language.as_deref(),
+            self.probe.script_path.as_deref(),
+        )
     }
 
     /// Load the probe's script source, confining `script_path` inside [`Self::trigger_root`]

@@ -33,7 +33,7 @@ impl ReplOutput for WidgetCapture {
 #[tokio::test]
 async fn agent_render_call_draws_widget_and_summarizes_to_model() {
     let script = r#"
-        c = bar_chart("File Sizes");
+        const c = bar_chart("File Sizes");
         c.bar("main.rs", 340);
         c.bar("lib.rs", 120);
         c.bar("tools.rs", 88);
@@ -45,7 +45,7 @@ async fn agent_render_call_draws_widget_and_summarizes_to_model() {
         Turn::calls(vec![ToolCall {
             id: "1".into(),
             name: "render".into(),
-            arguments: serde_json::json!({ "script": script, "language": "python" }),
+            arguments: serde_json::json!({ "script": script }),
             signature: None,
         }]),
         Turn::text("Rendered the chart."),

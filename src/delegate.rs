@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -41,124 +41,11 @@ use crate::transcript::{
     RefusalReason,
 };
 
-/// Delegation depth a session allows by default: its subagents do not delegate further.
-pub const DEFAULT_MAX_DEPTH: u32 = 1;
-/// Subagents a session runs at once by default (US5).
-pub const DEFAULT_MAX_CONCURRENT: u32 = 4;
-/// What no configuration may exceed: recursion and fan-out multiply scopes and spend.
-pub const HARD_MAX_DEPTH: u32 = 4;
-pub const HARD_MAX_CONCURRENT: u32 = 16;
-
-/// The `[delegation]` configuration table (018 US4): how deep and how wide a session may delegate.
-/// Every key is optional; [`DelegationLimits::resolve`] supplies defaults and the hard caps.
-#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DelegationLimits {
-    /// How many levels of subagent below the session (1: subagents do not delegate).
-    pub max_depth: Option<u32>,
-    /// How many subagents one turn may run at once.
-    pub max_concurrent: Option<u32>,
-    /// The most one subagent may spend on model calls, in USD — its own turns and its `ask_model`
-    /// calls (impact-pivot 07). An agent definition's `max-spend-usd` may only lower it. `None`: no
-    /// cap unless the agent definition sets one.
-    #[serde(default)]
-    pub max_spend_usd: Option<f64>,
-}
-
-impl DelegationLimits {
-    /// `self` with `lower` applied as a ceiling-respecting layer: a key `lower` sets may only make
-    /// the limit smaller. This is how a project configuration — untrusted input — is folded over the
-    /// operator's: it can ask for less delegation, never more.
-    pub fn narrowed_by(self, lower: DelegationLimits) -> DelegationLimits {
-        let min = |a: Option<u32>, b: Option<u32>, default: u32| match (a, b) {
-            (_, None) => a,
-            (a, Some(b)) => Some(b.min(a.unwrap_or(default))),
-        };
-        DelegationLimits {
-            max_depth: min(self.max_depth, lower.max_depth, DEFAULT_MAX_DEPTH),
-            max_concurrent: min(
-                self.max_concurrent,
-                lower.max_concurrent,
-                DEFAULT_MAX_CONCURRENT,
-            ),
-            max_spend_usd: lower_cap(self.max_spend_usd, lower.max_spend_usd),
-        }
-    }
-
-    /// Validate that configured limits are semantically well-formed (finite, non-negative spend cap).
-    pub fn validate(&self) -> Result<(), String> {
-        if let Some(cap) = self.max_spend_usd {
-            if !cap.is_finite() || cap < 0.0 {
-                return Err(format!(
-                    "[delegation] max_spend_usd must be finite and non-negative (got {cap})"
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// `(max_depth, max_concurrent)`, defaulted and clamped to the hard caps (and to at least 1).
-    pub fn resolve(self) -> (u32, usize) {
-        (
-            self.max_depth
-                .unwrap_or(DEFAULT_MAX_DEPTH)
-                .clamp(1, HARD_MAX_DEPTH),
-            self.max_concurrent
-                .unwrap_or(DEFAULT_MAX_CONCURRENT)
-                .clamp(1, HARD_MAX_CONCURRENT) as usize,
-        )
-    }
-}
-
-/// The lower of two optional spend caps; a cap is never removed by a layer that sets none or
-/// supplies an invalid (negative or non-finite) value.
-pub fn lower_cap(a: Option<f64>, b: Option<f64>) -> Option<f64> {
-    let valid = |v: Option<f64>| v.filter(|c| c.is_finite() && *c >= 0.0);
-    match (valid(a), valid(b)) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
-}
-
-/// The session's shared budget (018 FR-023, research R8): one pool of model turns and one
-/// deadline, drawn from by the session's loop and every subagent's. A child never gets a fresh
-/// allocation, so delegating cannot make a session outspend the budget it started with (SC-005).
-#[derive(Debug, Clone)]
-pub struct Budget {
-    turns: Arc<AtomicU32>,
-    /// The shared wall clock. Every loop in the tree stops at it.
-    pub deadline: Instant,
-}
-
-impl Budget {
-    pub fn new(turns: u32, deadline: Instant) -> Self {
-        Budget {
-            turns: Arc::new(AtomicU32::new(turns)),
-            deadline,
-        }
-    }
-
-    /// Spend one model turn. `false` when none are left — and then nothing is spent.
-    pub fn take_turn(&self) -> bool {
-        let mut n = self.turns.load(Ordering::SeqCst);
-        loop {
-            let Some(left) = n.checked_sub(1) else {
-                return false;
-            };
-            match self
-                .turns
-                .compare_exchange_weak(n, left, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => return true,
-                Err(now) => n = now,
-            }
-        }
-    }
-
-    pub fn turns_left(&self) -> u32 {
-        self.turns.load(Ordering::SeqCst)
-    }
-}
+pub use bee_orchestrator::budget::{lower_cap, Budget};
+pub use bee_orchestrator::budget::{
+    DelegationLimits, DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_DEPTH, HARD_MAX_CONCURRENT,
+    HARD_MAX_DEPTH,
+};
 
 /// The operator's `[accounts]` table (harness-factory 05): named credential sets, each a path the
 /// operator keeps its sign-in material under. An agent that declares `account: <name>` is denied
@@ -265,11 +152,10 @@ impl Delegation {
 /// What a loop lends the call lifecycle so it can fulfil a `task` call: the settings, and the
 /// default model a child uses when its agent definition names no `[providers.<alias>]` profile.
 pub struct Delegator<'a> {
+    #[cfg(feature = "durable-sessions")]
+    pub(crate) durable: Option<&'a crate::session::driver::delegation::Child>,
     pub config: &'a Delegation,
     pub model: &'a dyn Model,
-    /// Leave a delegation on the call's outcome instead of running it, so the loop can run several
-    /// together (US5). Set only by a loop that will resolve them.
-    pub defer: bool,
     /// The delegating loop's escalation, when it has one: a child escalates through the same
     /// operator, bounded by what the parent holds at spawn (US7).
     pub escalation: Option<&'a LoopEscalation>,
@@ -286,9 +172,10 @@ pub struct Delegator<'a> {
 impl<'a> Delegator<'a> {
     pub fn new(config: &'a Delegation, model: &'a dyn Model) -> Self {
         Delegator {
+            #[cfg(feature = "durable-sessions")]
+            durable: None,
             config,
             model,
-            defer: false,
             escalation: None,
             breaker: None,
             parent_spends: Vec::new(),
@@ -339,19 +226,6 @@ impl<'a> Delegator<'a> {
         }
         self
     }
-
-    /// This delegator, deferring (or not).
-    pub fn deferring(&self, defer: bool) -> Delegator<'a> {
-        Delegator {
-            config: self.config,
-            model: self.model,
-            defer,
-            escalation: self.escalation,
-            breaker: self.breaker,
-            parent_spends: self.parent_spends.clone(),
-            context: self.context,
-        }
-    }
 }
 
 /// Collect every distinct ancestor [`crate::spend::SpendCap`] active on the parent loop and
@@ -369,70 +243,28 @@ fn parent_spend_caps(parent: &ParentView<'_>, d: &Delegator<'_>) -> Vec<crate::s
     caps
 }
 
-/// Derive the child's [`crate::spend::SpendCap`] from all active parent caps plus the child's own
-/// `[delegation] max_spend_usd` / `agent.max_spend_usd` bound.
-fn derive_child_spend(
-    mut parent_caps: Vec<crate::spend::SpendCap>,
-    own_cap: Option<f64>,
-) -> Option<crate::spend::SpendCap> {
-    match (parent_caps.len(), own_cap) {
-        (0, None) => None,
-        (0, Some(cap)) => Some(crate::spend::SpendCap::new(cap)),
-        (1, None) => parent_caps.pop(),
-        (_, Some(cap)) => Some(crate::spend::SpendCap::child_of_all(parent_caps, cap)),
-        (_, None) => {
-            let tightest = parent_caps
-                .iter()
-                .map(crate::spend::SpendCap::cap_usd)
-                .fold(f64::INFINITY, f64::min);
-            Some(crate::spend::SpendCap::child_of_all(parent_caps, tightest))
-        }
-    }
-}
-
-/// A delegation a call asked for and left for the loop to run (US5): the request, and the
-/// delegating session's active policy when the call ran — what the child is derived from.
-#[derive(Debug, Clone)]
-pub struct PendingDelegation {
-    pub request: Box<DelegationRequest>,
-    /// The `task` call that asked for it: the delegation's id in the HTTP store (026 T051).
-    pub call_id: String,
-    pub policy: Option<bee_core::Policy>,
-}
-
-/// Run every pending delegation of one turn, at most `max_concurrent` at a time, and return each
-/// result in the order given. Every child gets its own scope, so they cannot see one another, and
-/// the supervisor routes each one's kernel events to it alone (US5 AS-1, AS-2).
-pub async fn run_all<'a>(
-    d: &'a Delegator<'a>,
-    pending: &'a [PendingDelegation],
-    registry: &'a ToolRegistry,
-    sandbox: &'a Sandbox,
-    deadline: Instant,
-) -> Vec<Delegated> {
-    use futures_util::StreamExt;
-    // Built before the first await: a closure-mapped stream held across one makes the future's
-    // `Send` bound unprovable (rustc's higher-ranked lifetime limitation).
-    let futures: Vec<DelegationFuture<'a>> = pending
-        .iter()
-        .map(|p| {
-            run(
-                d,
-                &p.request,
-                ParentView {
-                    policy: p.policy.as_ref(),
-                    registry,
-                    sandbox,
-                    deadline,
-                    call_id: &p.call_id,
-                },
-            )
-        })
-        .collect();
-    futures_util::stream::iter(futures)
-        .buffered(d.config.max_concurrent.max(1))
-        .collect()
-        .await
+fn admit_agent(
+    parent: &ParentView<'_>,
+    d: &Delegator<'_>,
+) -> Result<(Instant, Vec<crate::spend::SpendCap>), (CutShortReason, String)> {
+    use bee_orchestrator::budget::{admit_child, Exhausted};
+    let caps = parent_spend_caps(parent, d);
+    let deadline = admit_child(parent.deadline, d.config.budget.as_ref(), &caps)
+        .map_err(|why| match why {
+            Exhausted::Deadline => (
+                CutShortReason::Deadline,
+                "CUT SHORT: the session's shared deadline has already elapsed before starting the subagent.".into(),
+            ),
+            Exhausted::Turns => (
+                CutShortReason::SharedTurns,
+                "CUT SHORT: the session's shared turn budget ran out before starting the subagent.".into(),
+            ),
+            Exhausted::Spend(detail) => (
+                CutShortReason::Spend,
+                format!("CUT SHORT: parent {detail}. The task was NOT started."),
+            ),
+        })?;
+    Ok((deadline, caps))
 }
 
 /// What the delegating loop holds when the `task` call returns.
@@ -463,7 +295,24 @@ pub fn run<'a>(
     req: &'a DelegationRequest,
     parent: ParentView<'a>,
 ) -> DelegationFuture<'a> {
-    Box::pin(run_inner(d, req, parent))
+    use bee_orchestrator::{
+        children::Child,
+        execution::{child, Outcome},
+    };
+    let key = Child::Agent {
+        call_id: parent.call_id.into(),
+        depth: d.config.depth.saturating_add(1),
+    };
+    Box::pin(child(
+        key,
+        Box::pin(run_inner(d, req, parent)),
+        |done| match &done.record.outcome {
+            DelegationOutcome::Completed => Outcome::Completed,
+            DelegationOutcome::Refused { .. } => Outcome::Refused,
+            DelegationOutcome::CutShort { .. } => Outcome::Interrupted,
+            DelegationOutcome::Failed { .. } => Outcome::Failed,
+        },
+    ))
 }
 
 async fn run_inner(
@@ -472,7 +321,7 @@ async fn run_inner(
     parent: ParentView<'_>,
 ) -> Delegated {
     let cfg = d.config;
-    let depth = cfg.depth + 1;
+    let depth = cfg.depth.saturating_add(1);
     let refuse = |reason: RefusalReason| refused(&req.agent, depth, reason);
 
     let Some(agent) = cfg.agents.agent(&req.agent) else {
@@ -540,6 +389,28 @@ async fn run_inner(
                 ),
             });
         }
+    }
+    #[cfg(feature = "durable-sessions")]
+    if d.durable.is_some()
+        && (matches!(agent.runtime, crate::skills::AgentRuntime::Acp { .. })
+            || agent.isolation == AgentIsolation::Worktree
+            || agent.model.is_some()
+            || agent.max_spend_usd.is_some()
+            || cfg.max_spend_usd.is_some()
+            || req.test_cap.is_some()
+            || {
+                #[cfg(feature = "source")]
+                {
+                    parent.registry.deps().test_cap.is_some()
+                }
+                #[cfg(not(feature = "source"))]
+                {
+                    false
+                }
+            }
+            || parent.registry.deps().spend.is_some())
+    {
+        return refuse(RefusalReason::Unavailable{detail:"durable delegation requires a native same-model agent without worktree isolation or volatile spend/test caps".into()});
     }
     // 026: an external harness is a different child — not a loop of bee's.
     if let crate::skills::AgentRuntime::Acp { .. } = &agent.runtime {
@@ -621,27 +492,10 @@ async fn run_inner(
             )
         }
     };
-    let deadline = match &cfg.budget {
-        Some(b) => parent.deadline.min(b.deadline),
-        None => parent.deadline,
+    let (deadline, parent_caps) = match admit_agent(&parent, d) {
+        Ok(limits) => limits,
+        Err((reason, detail)) => return cut_short(&req.agent, depth, reason, &detail),
     };
-    if Instant::now() >= deadline {
-        return cut_short(
-            &req.agent,
-            depth,
-            CutShortReason::Deadline,
-            "CUT SHORT: the session's shared deadline has already elapsed before starting the subagent.",
-        );
-    }
-    let parent_caps = parent_spend_caps(&parent, d);
-    if let Some(detail) = parent_caps.iter().find_map(|s| s.exhausted()) {
-        return cut_short(
-            &req.agent,
-            depth,
-            CutShortReason::Spend,
-            &format!("CUT SHORT: parent {detail}. The task was NOT started."),
-        );
-    }
     let worktree = match agent.isolation {
         AgentIsolation::Inherit => None,
         AgentIsolation::Worktree => match PreparedWorktree::create(parent.sandbox) {
@@ -665,7 +519,7 @@ async fn run_inner(
     // (including the parent's circuit-breaker dollar backstop) so recursive delegation can never
     // multiply spend beyond an ancestor's ceiling.
     let own_cap = lower_cap(cfg.max_spend_usd, agent.max_spend_usd);
-    let spend = derive_child_spend(parent_caps, own_cap);
+    let spend = crate::spend::SpendCap::derive(parent_caps, own_cap);
     let mut deps = (**parent.registry.deps())
         .clone()
         .with_policy(&child_policy);
@@ -973,7 +827,30 @@ async fn run_inner(
         flush_grace: Some(std::time::Duration::from_secs(15)),
         ..LoopOptions::default()
     };
-    let transcript = run_loop(child_model, &scenario, &mut registry, &mut sandbox, &opts).await;
+    let transcript = {
+        #[cfg(feature = "durable-sessions")]
+        if let Some(child) = d.durable {
+            Box::pin(child.run(child_model, &scenario, &mut registry, &mut sandbox, &opts)).await
+        } else {
+            Box::pin(run_loop(
+                child_model,
+                &scenario,
+                &mut registry,
+                &mut sandbox,
+                &opts,
+            ))
+            .await
+        }
+        #[cfg(not(feature = "durable-sessions"))]
+        Box::pin(run_loop(
+            child_model,
+            &scenario,
+            &mut registry,
+            &mut sandbox,
+            &opts,
+        ))
+        .await
+    };
     registry.deps().jobs.shutdown().await;
 
     // The worker stops before its proxy / wire scope goes, as a session's does.
@@ -1560,7 +1437,7 @@ fn append_worktree_note(content: &mut String, kept_worktree: Option<&str>) {
 /// store that is not there is not denied (see [`bee_core::Policy::derive_harness`]).
 #[cfg(all(feature = "acp", feature = "intercept", feature = "enforce"))]
 fn present_stores() -> Vec<&'static str> {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let home = bee_userspace::os::paths::home();
     bee_core::compiler::HARNESS_STORES
         .iter()
         .copied()
@@ -1647,27 +1524,10 @@ async fn harness(
             Ok(v) => v,
             Err(reason) => return refuse(reason),
         };
-        let deadline = match &cfg.budget {
-            Some(b) => parent.deadline.min(b.deadline),
-            None => parent.deadline,
+        let (deadline, _) = match admit_agent(&parent, d) {
+            Ok(limits) => limits,
+            Err((reason, detail)) => return cut_short(&req.agent, depth, reason, &detail),
         };
-        if Instant::now() >= deadline {
-            return cut_short(
-                &req.agent,
-                depth,
-                CutShortReason::Deadline,
-                "CUT SHORT: the session's shared deadline has already elapsed before starting the subagent.",
-            );
-        }
-        let parent_caps = parent_spend_caps(&parent, d);
-        if let Some(detail) = parent_caps.iter().find_map(|s| s.exhausted()) {
-            return cut_short(
-                &req.agent,
-                depth,
-                CutShortReason::Spend,
-                &format!("CUT SHORT: parent {detail}. The task was NOT started."),
-            );
-        }
         let worktree = match agent.isolation {
             AgentIsolation::Inherit => None,
             AgentIsolation::Worktree => match PreparedWorktree::create(parent.sandbox) {
@@ -2160,7 +2020,7 @@ fn child_resolver(root: Option<&Path>) -> Result<bee_userspace::SystemResolver, 
 }
 
 /// How a child's loop ended, and the report's first line.
-fn judge(t: &EpisodeTranscript, turn_limit: u32) -> (DelegationOutcome, String) {
+pub(crate) fn judge(t: &EpisodeTranscript, turn_limit: u32) -> (DelegationOutcome, String) {
     let n = t.turns.len();
     let turns = format!("{n} turn{}", if n == 1 { "" } else { "s" });
     match &t.status {
@@ -2240,7 +2100,7 @@ fn judge(t: &EpisodeTranscript, turn_limit: u32) -> (DelegationOutcome, String) 
 /// The report body: the finish summary, else the child's last words, else a compact partial tool
 /// trail if the child actually ran tools before being cut short, else a plain statement that it
 /// produced nothing — never mistakable for "found nothing".
-fn report_body(t: &EpisodeTranscript) -> String {
+pub(crate) fn report_body(t: &EpisodeTranscript) -> String {
     if let EpisodeStatus::Finished { summary, .. } = &t.status {
         if !summary.trim().is_empty() {
             return summary.clone();

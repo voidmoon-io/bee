@@ -133,10 +133,11 @@ pub struct Problem {
 
 /// The operator's plugin directory: `$XDG_CONFIG_HOME/bee/plugins`, else `~/.config/bee/plugins`.
 pub fn user_dir() -> Option<PathBuf> {
-    match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        Some(x) => Some(PathBuf::from(x).join("bee/plugins")),
-        None => std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/bee/plugins")),
-    }
+    Some(
+        bee_userspace::os::paths::Root::Config
+            .current()?
+            .join("plugins"),
+    )
 }
 
 /// Whether sessions load plugins: on unless `BEE_PLUGINS` is `0`, `off` or `false`.

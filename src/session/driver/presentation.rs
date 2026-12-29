@@ -4,25 +4,7 @@ use crate::transcript::{EpisodeTranscript, Timing};
 
 pub(super) fn tool(output: &dyn ReplOutput, result: &ToolResult, audit: &[bee_core::AuditEvent]) {
     output.tool_result(result, audit);
-    if let Some(spec) = &result.render_spec {
-        let fx = result.inline_effect.as_ref();
-        match &result.render_target {
-            crate::render_spec::RenderTarget::Panel { id } => output.panel_update(id, spec),
-            crate::render_spec::RenderTarget::Overlay { ttl_ms } => {
-                output.overlay(spec, *ttl_ms, fx)
-            }
-            crate::render_spec::RenderTarget::Inline => output.render_widget(spec, fx),
-        }
-    }
-    for op in &result.panel_ops {
-        output.panel_op(op);
-    }
-    if let Some(status) = &result.status_update {
-        output.status_update(status);
-    }
-    if let Some(ev) = &result.plan_event {
-        output.plan_event(ev);
-    }
+    output.emit_tool_effects(result);
 }
 /// A codemode script or one of its calls started (023). Grouped events carry a stable identity
 /// so front ends can place nested calls under their script and update rows in place.
@@ -62,25 +44,7 @@ pub(super) fn grouped(
         call: call.clone(),
         outcome,
     });
-    if let Some(spec) = &result.render_spec {
-        let fx = result.inline_effect.as_ref();
-        match &result.render_target {
-            crate::render_spec::RenderTarget::Panel { id } => output.panel_update(id, spec),
-            crate::render_spec::RenderTarget::Overlay { ttl_ms } => {
-                output.overlay(spec, *ttl_ms, fx)
-            }
-            crate::render_spec::RenderTarget::Inline => output.render_widget(spec, fx),
-        }
-    }
-    for op in &result.panel_ops {
-        output.panel_op(op);
-    }
-    if let Some(status) = &result.status_update {
-        output.status_update(status);
-    }
-    if let Some(ev) = &result.plan_event {
-        output.plan_event(ev);
-    }
+    output.emit_tool_effects(result);
 }
 
 impl Driver {
@@ -102,7 +66,7 @@ impl Driver {
     }
 }
 
-struct Progress<'a>(&'a crate::episode::LoopOptions);
+pub(super) struct Progress<'a>(pub(super) &'a crate::episode::LoopOptions);
 impl ReplOutput for Progress<'_> {
     fn tool_event(&self, event: &crate::repl::presentation::CallEvent) {
         self.info(&event.text());
@@ -134,7 +98,7 @@ pub struct RunBinding {
     pub tool_call_limit: u32,
 }
 
-fn episode_error_status(error: &DriverError) -> EpisodeStatus {
+pub(super) fn episode_error_status(error: &DriverError) -> EpisodeStatus {
     match error {
         DriverError::Parked {
             resume_after_ms,
@@ -186,6 +150,7 @@ pub async fn run_episode(
     options: &crate::episode::LoopOptions,
     binding: &RunBinding,
 ) -> EpisodeTranscript {
+    registry.durable_delegation = options.delegation.clone();
     let finish_offered =
         scenario.mode == crate::scenario::ScoringMode::Standard && registry.contains("finish");
     let limits = Limits {
@@ -257,7 +222,6 @@ pub async fn run_episode(
                 summary_usage: None,
                 sandbox_backend: Some(sandbox.backend().as_str().to_string()),
                 exit_gate_unmet: Vec::new(),
-                lessons: None,
                 http_scope: None,
                 scenario_id: scenario.id.clone(),
                 model_id: model.id().into(),
@@ -286,7 +250,7 @@ fn timestamp(ms: u64) -> String {
         })
         .unwrap_or_default()
 }
-fn transcript(
+pub(super) fn transcript(
     report: Report,
     id: &str,
     model: &str,
@@ -306,7 +270,6 @@ fn transcript(
         summary_usage: None,
         sandbox_backend: Some(sandbox.backend().as_str().to_string()),
         exit_gate_unmet: Vec::new(),
-        lessons: None,
         http_scope: None,
         scenario_id: id.into(),
         model_id: model.into(),
@@ -336,6 +299,7 @@ pub async fn exchange(
     steering: &SteeringQueue,
     session: &Session,
 ) -> ExchangeResult {
+    registry.durable_delegation = config.delegation.clone();
     let request =
         if config.context.config != Default::default() || config.stuck != Default::default() {
             Err(DriverError::Refused(
@@ -343,8 +307,7 @@ pub async fn exchange(
             ))
         } else if user_message.is_empty() {
             session
-                .resume_request()
-                .map(str::to_owned)
+                .resume_target()
                 .ok_or_else(|| DriverError::Refused("no pending submission".into()))
         } else {
             request_id()
@@ -426,7 +389,9 @@ pub async fn exchange(
                 EpisodeStatus::Completed
                 | EpisodeStatus::NoToolCalls
                 | EpisodeStatus::Finished { .. } => ExchangeOutcome::Responded,
+                EpisodeStatus::Terminated { .. } if report.cancelled => ExchangeOutcome::Cancelled,
                 EpisodeStatus::Timeout => ExchangeOutcome::BudgetExhausted,
+                EpisodeStatus::ApiError { detail } => ExchangeOutcome::ApiError(detail.clone()),
                 EpisodeStatus::ContextExhausted { detail } => {
                     ExchangeOutcome::ContextExhausted(detail.clone())
                 }
@@ -788,6 +753,36 @@ mod finish_tests {
             crate::episode::durable_exit_code(&transcript.status),
             crate::episode::EXIT_INCOMPLETE
         );
+
+        drop(session);
+        let reopened = Session::open(
+            dir.path().join("session"),
+            SessionId("overflow-ep".into()),
+            "compat".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            reopened.resume_request().is_none(),
+            "terminal rejection must settle"
+        );
+        let mut reg = make_registry(&reopened, Arc::new(AtomicUsize::new(0)));
+        let next = run_episode(
+            &MockModel::scripted(vec![Turn::text("next")]).with_id("mock/overflow"),
+            &scenario(),
+            &mut reg,
+            &mut Sandbox::host(Vec::new()),
+            &LoopOptions::default(),
+            &RunBinding {
+                session: reopened,
+                request_id: "ov-2".into(),
+                resume: false,
+                tool_call_limit: 32,
+            },
+        )
+        .await;
+        assert!(!next.turns.is_empty(), "{:?}", next.status);
 
         let repl_dir = tempfile::tempdir().unwrap();
         let repl_session = Session::open(

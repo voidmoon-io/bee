@@ -2,11 +2,13 @@
 resolver = "2"
 members = [
     "crates/common",
+    "crates/paths",
     "crates/core",
     "crates/comb",
     "crates/comb-cli",
     "crates/comb-wire",
     "crates/script",
+    "crates/orchestrator",
     "crates/data",
     "crates/userspace",
 ]
@@ -32,6 +34,7 @@ rust-version = "1.85"
 [workspace.dependencies]
 # Shared POD map layouts (no_std) live here; both user-space and eBPF depend on it.
 bee-common = { path = "crates/common" }
+bee-paths = { path = "crates/paths" }
 bee-core = { path = "crates/core" }
 bee-data = { path = "crates/data" }
 comb = { path = "crates/comb" }
@@ -116,7 +119,7 @@ repository.workspace = true
 # file is registered.
 autotests = false
 # NOT `rust-version.workspace = true` (which is 1.85, kept for the embeddable core crates).
-# psychoscript 0.8 requires Rust 1.99.1, above rig-core 0.47.1's 1.97.1, Monty 1.7's 1.98, and
+# psychoscript 0.10 requires Rust 1.99.1, above rig-core 0.47.1's 1.97.1, and
 # ast-grep's 1.88. Cargo cannot express a per-feature floor, so embedders of
 # bee-core/bee-common/bee-userspace keep 1.85 while operators building this binary need 1.99.1.
 rust-version = "1.99.1"
@@ -141,18 +144,14 @@ workspace = true
 default = ["tui"]
 # Official hosted System One decision APIs.
 decisions = []
-# Deprecated Monty Python runtime (`bee python-worker`) for `language = "python"` codemode, render,
-# trigger and workflow scripts, and for resuming `monty-*` durable checkpoints. Default-off: without
-# it the binary has no Monty dependency and keeps the system allocator; a Python script is refused
-# with a message naming this feature.
-legacy-python = ["dep:monty", "dep:monty-types", "dep:monty-alloc"]
 # Scoped read-only HTTP fetch tool (`bee fetch-worker`).
 fetch = []
 # Operator-enabled external CLI second-opinion tool (`consult`).
 consult = []
-# Local durable session storage; the pure decision core has no SQLite dependency.
-durable-store = ["dep:getrandom"]
-durable-sessions = ["durable-store", "findings"]
+# Local durable session storage (SQLite is now unconditional via `bee-orchestrator/sqlite`;
+# `durable-store` is retained as a compatibility no-op feature).
+durable-store = []
+durable-sessions = ["durable-store", "findings", "dep:stacker"]
 # Real kernel enforcement. Pulls bee-userspace's eBPF-LSM path (nightly bpf toolchain + BPF-LSM
 # kernel to build/attach). WITHOUT this feature the harness runs tools as hardened, credential-
 # stripped host processes with NO scope — enough for offline (MockModel) tests and live-provider
@@ -264,7 +263,7 @@ vbash = [
     "tokio/io-std",
 ]
 
-# Convenience umbrella for a full host-stable operator build (everything except nightly/eBPF
+# Convenience umbrella for a full host-stable operator build (excludes nightly/eBPF
 # `enforce` and test-only features).
 full = [
     "tui",
@@ -288,7 +287,6 @@ full = [
     "wire",
     "purple",
     "vbash",
-    "legacy-python",
 ]
 
 # Test-only (019 T048): compiles the proxy worker's `debug.connect`/`debug.read` control frames, which
@@ -304,8 +302,8 @@ vm-test = ["intercept", "comb/vm-test"]
 test-support = []
 
 [dependencies]
+rustix = { version = "1", features = ["fs"] }
 rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled", "limits"] }
-getrandom = { version = "0.3", optional = true }
 tempfile = "3"
 bee-core = { workspace = true }
 bee-data = { workspace = true }
@@ -334,15 +332,12 @@ bstr = "1"
 
 # Bounded script runtimes (application package only — MUST NOT propagate to bee-core/bee-common,
 # NFR-002/SC-019). PsychoScript (erasable TypeScript / JavaScript bytecode VM) is the primary
-# codemode runtime (`bee psychoscript-worker`) and is in every build. Monty Python
-# (`bee python-worker`) is the deprecated fallback, compiled only with `legacy-python`.
+# codemode runtime (`bee psychoscript-worker`) and is in every build.
 # `ratatui` with no default features gives headless Buffer/widgets/layout without crossterm or any
 # terminal backend (research D2/D3).
 bee-script = { path = "crates/script" }
+bee-orchestrator = { path = "crates/orchestrator", features = ["sqlite"] }
 bashkit = { version = "0.24.0", default-features = false, features = ["jq"], optional = true }
-monty = { version = "=1.7.0", optional = true }
-monty-types = { version = "=1.7.0", optional = true }
-monty-alloc = { version = "=1.7.0", features = ["exit-code"], optional = true }
 ratatui = { version = "0.30", default-features = false }
 ghostty-vt = { version = "=0.9.0", default-features = false, optional = true }
 
@@ -435,15 +430,8 @@ cvss = { version = "2.2", optional = true }
 # between releases — so an id built on it would silently fork every ledger on upgrade. SHA-256,
 # truncated to 16 bytes for a legible id, does promise it.
 sha2 = "0.10"
+stacker = { version = "0.1", optional = true }
 
-# Local calibrated refusal-risk CPU inference (application package only — MUST NOT propagate to
-# bee-core/bee-common, guarded by tests/core_deps_guard.rs). `tokenizers` uses the pure-Rust
-# `unstable_wasm` regex backend so `onig_sys` C build scripts never enter the graph.
-tokenizers = { version = "0.20", default-features = false, features = ["unstable_wasm"] }
-memmap2 = "0.9"
-candle-core = "0.8"
-candle-nn = "0.8"
-candle-transformers = "0.8"
 
 # HTTP(S) interception (019-http-intercept, application package only — MUST NOT propagate to
 # bee-core/bee-common, SC-009; guarded by tests/core_deps_guard.rs). Optional and behind the
@@ -495,6 +483,11 @@ required-features = ["intercept"]
 # Consolidated integration test binaries, grouped by feature gate so default `cargo test` links
 # a single host binary (`core`) and feature-specific runs link only the matching suite(s).
 # Every `tests/*.rs` file is verified registered by `core::all_integration_test_files_are_registered`.
+# Viewport tests mutate process-global state. Keep them isolated from the other render tests.
+[[test]]
+name = "visual_contract"
+path = "tests/visual_contract.rs"
+
 [[test]]
 name = "core"
 path = "tests/suite_core.rs"
@@ -544,11 +537,6 @@ name = "vbash"
 path = "tests/suite_vbash.rs"
 required-features = ["vbash"]
 
-[[test]]
-name = "legacy_python"
-path = "tests/suite_legacy_python.rs"
-required-features = ["legacy-python"]
-
 # VM-only kernel recovery / codemode binaries (extracted by path in test/vm/durable.sh and
 # test/vm/codemode.sh; never compiled on host builds because `enforce` is opt-in).
 [[test]]
@@ -559,7 +547,7 @@ required-features = ["durable-sessions", "enforce"]
 [[test]]
 name = "codemode_kernel"
 path = "tests/codemode_kernel.rs"
-required-features = ["durable-sessions", "enforce", "legacy-python"]
+required-features = ["durable-sessions", "enforce"]
 
 # 019 SC-007. Gated in the VM matrix (`http-latency`), compiled-only on host CI.
 [[bench]]

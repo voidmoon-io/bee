@@ -257,32 +257,10 @@ fn default_config_dir() -> Result<PathBuf, String> {
 }
 
 fn default_data_dir() -> Result<PathBuf, String> {
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-    {
-        return Ok(xdg.join("bee").join("zword"));
-    }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .ok_or_else(|| {
-            "cannot locate Bee data directory (set XDG_DATA_HOME or HOME, or pass --store)"
-                .to_string()
-        })?;
-    #[cfg(target_os = "macos")]
-    {
-        Ok(home
-            .join("Library")
-            .join("Application Support")
-            .join("bee")
-            .join("data")
-            .join("zword"))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Ok(home.join(".local").join("share").join("bee").join("zword"))
-    }
+    let root = bee_userspace::os::paths::Root::Data
+        .current()
+        .ok_or("cannot locate Bee data directory; pass --store")?;
+    Ok(root.join("zword"))
 }
 
 fn default_mcp_config_path(cwd: &Path, flags: &Flags) -> Result<(PathBuf, bool), String> {
@@ -967,13 +945,7 @@ fn inspect_binary(explicit: Option<&Path>, fallback_name: &str) -> BinaryInfo {
 }
 
 fn installed_skill_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    let path = home
-        .join(".claude")
-        .join("skills")
-        .join("zword")
-        .join("SKILL.md");
-    Some(path)
+    Some(bee::SkillRegistry::user_root()?.join("zword/SKILL.md"))
 }
 
 fn cmd_status(

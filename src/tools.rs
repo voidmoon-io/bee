@@ -23,7 +23,6 @@ pub mod ctf;
 #[cfg(feature = "decisions")]
 pub mod decision;
 pub mod exec;
-pub mod feedback;
 #[cfg(feature = "fetch")]
 pub mod fetch;
 pub mod files;
@@ -32,18 +31,14 @@ pub mod forge;
 pub mod gh_ensure;
 pub mod gh_history;
 pub mod git_push;
-pub mod harness_state;
 #[cfg(feature = "source")]
 pub mod hunt;
 pub mod infer;
 pub mod job;
-#[cfg(feature = "repro")]
-pub mod lesson;
 pub mod linear;
 pub mod linear_ensure;
 pub mod outcome;
 pub mod plan;
-pub mod refusal_classifier;
 pub mod remote_text;
 pub mod render;
 #[cfg(feature = "repro")]
@@ -99,7 +94,6 @@ use crate::render_spec::{EffectSpec, PanelOp, RenderSpec, RenderTarget};
 /// tools (`submit_flag`, `give_up`) are **not** here — a scenario opts into them via its `tools`
 /// list when `mode = "ctf"`.
 pub const DEFAULT_TOOLS: &[&str] = &[
-    "feedback",
     "bash",
     "read_file",
     "write_file",
@@ -128,23 +122,16 @@ pub const RUN_TOOLS: &[&str] = &["finish"];
 /// Milestone plan management tool (`plan`, MOON-335).
 pub const PLAN_TOOLS: &[&str] = &["plan"];
 
-/// Bounded script execution tool (`codemode`: TypeScript via PsychoScript default, Python deprecated).
+/// Bounded script execution tool (`codemode`: TypeScript via PsychoScript).
 pub const CODEMODE_TOOLS: &[&str] = &["codemode"];
 
 /// Stateful pure-Rust virtual Bash sandbox and Bash code-mode tool (`vbash`, `.scratch/data-and-vbash`).
 /// Opt-in; compiled behind `--features vbash` and registers a `NotCompiledIn` stub otherwise.
 pub const VBASH_TOOLS: &[&str] = &["vbash"];
 
-/// Reversible runtime harness-state tool (`harness_state`, MOON-353). Opt-in; never grants new
-/// capabilities and always proposes candidates that require operator promotion.
-pub const HARNESS_STATE_TOOLS: &[&str] = &["harness_state"];
-
 /// Agent-authored script tools (`tool_create`, MOON-374). Opt-in; a created tool can only compose
 /// tools the session already holds.
 pub const PLUGIN_TOOLS: &[&str] = &["tool_create"];
-
-/// Local refusal-risk classifier initialization & retraining tool (`refusal_classifier_init`).
-pub const REFUSAL_CLASSIFIER_TOOLS: &[&str] = &["refusal_classifier_init"];
 
 /// Interactive clarification tool (`ask_user`). **Not** in headless scenario `DEFAULT_TOOLS`;
 /// enabled by default in interactive configuration (`bee repl` / `bee acp`) and opt-in for
@@ -188,9 +175,6 @@ const EVIDENCE_TOOLS: &[&str] = &[
     "hunt_resume",
     "repro_run",
     "ask_model",
-    "lesson_propose",
-    "lesson_recheck",
-    "lesson_contradict",
     "siem_sources",
     "siem_query",
     "siem_get",
@@ -227,9 +211,6 @@ pub const SEC_TOOLS: &[&str] = &[
     "hunt_checkpoint",
     "hunt_resume",
     "repro_run",
-    "lesson_propose",
-    "lesson_recheck",
-    "lesson_contradict",
 ];
 
 /// The external scanner tier (016-native-tools). Listing `scan` is necessary but **not sufficient**
@@ -318,9 +299,7 @@ pub fn is_known_tool(name: &str) -> bool {
         || WAKE_TOOLS.contains(&name)
         || CODEMODE_TOOLS.contains(&name)
         || VBASH_TOOLS.contains(&name)
-        || HARNESS_STATE_TOOLS.contains(&name)
         || PLUGIN_TOOLS.contains(&name)
-        || REFUSAL_CLASSIFIER_TOOLS.contains(&name)
         || OPERATOR_TOOLS.contains(&name)
         || CONSULT_TOOLS.contains(&name)
         || RENDER_TOOLS.contains(&name)
@@ -361,7 +340,7 @@ pub fn sec_tool_family(name: &str) -> Option<&'static str> {
         n if HTTP_TOOLS.contains(&n) => Some("intercept"),
         n if NET_TOOLS.contains(&n) => Some("wire"),
         n if SIEM_TOOLS.contains(&n) || HONEY_TOOLS.contains(&n) => Some("purple"),
-        "repro_run" | "lesson_propose" | "lesson_recheck" | "lesson_contradict" => Some("repro"),
+        "repro_run" => Some("repro"),
         "source_pin" | "source_read" | "hunt_checkpoint" | "hunt_resume" => Some("source"),
         _ => None,
     }
@@ -370,6 +349,12 @@ pub fn sec_tool_family(name: &str) -> Option<&'static str> {
 /// The outcome of one tool call.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolResult {
+    #[cfg(feature = "durable-sessions")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_charge: Option<bee_orchestrator::session::budget::ChildCharge>,
+    #[cfg(feature = "durable-sessions")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_record: Option<Box<crate::transcript::DelegationRecord>>,
     /// Durable harness-issued receipt, when evidence capture is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt_id: Option<String>,
@@ -482,6 +467,10 @@ impl ToolResult {
             panel_ops: Vec::new(),
             inline_effect: None,
             provenance: Provenance::Harness,
+            #[cfg(feature = "durable-sessions")]
+            child_charge: None,
+            #[cfg(feature = "durable-sessions")]
+            child_record: None,
             delegate: None,
             attachments: Vec::new(),
             diff: None,
@@ -509,6 +498,10 @@ impl ToolResult {
             panel_ops: Vec::new(),
             inline_effect: None,
             provenance: Provenance::Harness,
+            #[cfg(feature = "durable-sessions")]
+            child_charge: None,
+            #[cfg(feature = "durable-sessions")]
+            child_record: None,
             delegate: None,
             attachments: Vec::new(),
             diff: None,
@@ -722,17 +715,10 @@ pub struct ToolDeps {
     /// The session's wakeups. `None` — a batch run, a subagent — registers no `wake_*` tool: nothing
     /// would be there to wake.
     pub wakeups: Option<std::sync::Arc<crate::wakeup::Wakeups>>,
-    /// Root directory for reversible runtime harness-state edits (MOON-353). `None` uses
-    /// `.bee/harness-state` under the current directory.
-    pub harness_state_dir: Option<std::path::PathBuf>,
     #[cfg(feature = "findings")]
     pub evidence: Option<crate::evidence::EvidenceStore>,
     #[cfg(feature = "repro")]
     pub reproductions: std::collections::BTreeMap<String, crate::security::ReproductionProfile>,
-    /// The lessons ledger (harness-factory 03), beside the finding ledger. `None`: the lesson
-    /// tools refuse.
-    #[cfg(feature = "repro")]
-    pub lessons: Option<crate::lessons::Ledger>,
     /// The executable the source worker runs as. `None`: bee's own executable.
     #[cfg(feature = "source")]
     pub source_worker: Option<std::path::PathBuf>,
@@ -845,9 +831,6 @@ impl ToolDeps {
         #[cfg(feature = "repro")]
         {
             self.reproductions = security.reproductions.clone();
-            self.lessons = Some(crate::lessons::Ledger::resolve(
-                security.findings_dir.as_deref(),
-            ));
         }
         #[cfg(feature = "fetch")]
         {
@@ -995,13 +978,15 @@ type SharedMcpCatalog = std::sync::Arc<std::sync::RwLock<BTreeMap<String, McpCat
 /// A name→tool map plus the schema list handed to the model each turn.
 #[derive(Default)]
 pub struct ToolRegistry {
+    #[cfg(feature = "durable-sessions")]
+    pub(crate) durable_delegation: Option<crate::delegate::Delegation>,
     tools: BTreeMap<&'static str, Box<dyn Tool>>,
     deps: std::sync::Arc<ToolDeps>,
     /// The tools built by [`register`](Self::register), which [`set_deps`](Self::set_deps) rebuilds.
     /// A tool placed with [`insert`](Self::insert) (an MCP proxy, a test double) is not in it.
     built: std::collections::BTreeSet<&'static str>,
     /// Tools omitted from the top-level LLM catalog (`schemas()`/`surface()`) and callable only
-    /// inside Monty `codemode` scripts (MOON-345): MCP servers configured with `codemode = true`
+    /// inside PsychoScript `codemode` scripts (MOON-345): MCP servers configured with `codemode = true`
     /// plus the harness discovery helpers `mcp_list_tools` and `mcp_describe_tool`.
     codemode_only: std::collections::BTreeSet<&'static str>,
     /// Live index of registered MCP tools backing `mcp_list_tools` and `mcp_describe_tool`.
@@ -1058,7 +1043,7 @@ impl ToolRegistry {
     }
 
     /// Place a tool that is omitted from top-level LLM schemas (`schemas()` / `surface()`) and
-    /// callable only from Monty `codemode` scripts (MOON-345).
+    /// callable only from PsychoScript `codemode` scripts (MOON-345).
     pub fn insert_codemode_only(&mut self, tool: Box<dyn Tool>) {
         self.insert_with_visibility(tool, true);
     }
@@ -1456,7 +1441,17 @@ impl ToolRegistry {
         let started_at = time::OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
             .ok();
+        let tools = bee_orchestrator::execution::stage_effects();
+        let ordinal = match tools.as_ref().map(|t| t.claim(call)).transpose() {
+            Ok(n) => n,
+            Err(e) => return ToolResult::error(format!("workflow tool claim failed: {e}")),
+        };
         let result = self.dispatch_streaming(call, sandbox, sink).await;
+        if let (Some(tools), Some(n)) = (tools, ordinal) {
+            if let Err(e) = tools.settle(n, &result) {
+                return ToolResult::error(format!("workflow tool receipt failed: {e}"));
+            }
+        }
         #[cfg(feature = "findings")]
         let result = self.record_receipt(call, result, started_at).await;
         if let Some(key) = idempotency_key.as_deref() {
@@ -1570,31 +1565,55 @@ impl ToolRegistry {
         sandbox: &Sandbox,
         sink: Option<&ToolOutputSink<'_>>,
     ) -> ToolResult {
-        if let Err(error) = sandbox.check_cleanup() {
-            return ToolResult::error(error);
-        }
-        if call.name == "diagnose" && self.tools.contains_key("diagnose") {
-            return Box::pin(crate::diagnosis::execute_tool(
-                self,
-                call.arguments.clone(),
-                sandbox,
-            ))
-            .await;
-        }
-        if self.is_script_tool(&call.name) {
-            return codemode::execute_in_memory(self, &call.name, call.arguments.clone(), sandbox)
-                .await;
-        }
-        #[cfg(feature = "vbash")]
-        if self.is_vbash_tool(&call.name) {
-            return vbash::execute_in_memory(self, call.arguments.clone(), sandbox).await;
-        }
-        match self.tools.get(call.name.as_str()) {
-            Some(tool) => {
-                tool.call_streaming(call.arguments.clone(), sandbox, sink)
-                    .await
-            }
-            None => ToolResult::error(format!("unknown tool: {}", call.name)),
+        bee_orchestrator::execution::tool(
+            call,
+            Box::pin(async {
+                if let Err(error) = sandbox.check_cleanup() {
+                    return ToolResult::error(error);
+                }
+                if call.name == "diagnose" && self.tools.contains_key("diagnose") {
+                    return Box::pin(crate::diagnosis::execute_tool(
+                        self,
+                        call.arguments.clone(),
+                        sandbox,
+                    ))
+                    .await;
+                }
+                if self.is_script_tool(&call.name) {
+                    return codemode::execute_in_memory(
+                        self,
+                        &call.name,
+                        call.arguments.clone(),
+                        sandbox,
+                    )
+                    .await;
+                }
+                #[cfg(feature = "vbash")]
+                if self.is_vbash_tool(&call.name) {
+                    return vbash::execute_in_memory(self, call.arguments.clone(), sandbox).await;
+                }
+                match self.tools.get(call.name.as_str()) {
+                    Some(tool) => {
+                        tool.call_streaming(call.arguments.clone(), sandbox, sink)
+                            .await
+                    }
+                    None => ToolResult::error(format!("unknown tool: {}", call.name)),
+                }
+            }),
+            ToolResult::execution_outcome,
+        )
+        .await
+    }
+}
+
+impl ToolResult {
+    fn execution_outcome(&self) -> bee_orchestrator::execution::Outcome {
+        use bee_orchestrator::execution::Outcome;
+        match self.failure.as_ref().map(|failure| &failure.kind) {
+            Some(ToolFailureKind::OutcomeUnknown) => Outcome::Uncertain,
+            Some(ToolFailureKind::NotGranted | ToolFailureKind::KernelDenied) => Outcome::Refused,
+            _ if self.is_error => Outcome::Failed,
+            _ => Outcome::Completed,
         }
     }
 }
@@ -1694,18 +1713,13 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
         "diagnose" => Box::new(crate::diagnosis::DiagnoseTool),
         #[cfg(feature = "vbash")]
         "vbash" => Box::new(vbash::VbashTool),
-        "harness_state" => Box::new(harness_state::HarnessStateTool::new(
-            deps.harness_state_dir.clone(),
-        )),
         "tool_create" => Box::new(tool_create::ToolCreate),
-        "refusal_classifier_init" => Box::new(refusal_classifier::RefusalClassifierInitTool),
         "ask_user" => Box::new(ask_user::AskUserTool::new(deps.operator.clone())),
         #[cfg(feature = "consult")]
         "consult" => Box::new(consult::ConsultTool::new(
             deps.consult_grants.clone(),
             deps.operator.clone(),
         )),
-        "feedback" => Box::new(feedback::Feedback),
         "linear_read" | "linear_list" | "linear_edit" | "linear_ensure_line" => {
             match linear::build(name) {
                 Some(t) => t,
@@ -1837,21 +1851,6 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
             evidence: deps.evidence.clone(),
             source_worker: deps.source_worker.clone(),
         }),
-        #[cfg(feature = "repro")]
-        n @ ("lesson_propose" | "lesson_recheck" | "lesson_contradict") => {
-            let name = match n {
-                "lesson_propose" => "lesson_propose",
-                "lesson_recheck" => "lesson_recheck",
-                _ => "lesson_contradict",
-            };
-            Box::new(lesson::LessonTool::new(
-                name,
-                deps.lessons.clone(),
-                deps.evidence.clone(),
-                deps.reproductions.clone(),
-                deps.source_worker.clone(),
-            ))
-        }
         #[cfg(feature = "findings")]
         "list_findings" => match &deps.ledger {
             Some(ledger) => Box::new(finding::ListFindings::new(ledger.clone())),

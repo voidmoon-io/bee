@@ -24,7 +24,12 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
-bin=${BEE_BIN:-}
+mode=${1:-matrix}
+case "$mode" in
+    matrix) bin=${BEE_BIN:-} ;;
+    durable|codemode) bin='' ;;
+    *) echo 'usage: local.sh [matrix|durable|codemode]' >&2; exit 2 ;;
+esac
 if [[ -z $bin ]]; then
     # Newer host libm versions can bind atan2f to GLIBC_2.43, absent on Noble.
     # Limit the extra linker search path to the guest's math library.
@@ -35,10 +40,17 @@ if [[ -z $bin ]]; then
         mkdir -p "$cache/lib"
         mv "$tmp/noble/usr/lib/x86_64-linux-gnu/libm.so.6" "$cache/lib/libm.so"
     fi
-    PATH="$cache/bin:$HOME/.cargo/bin:/usr/bin:/bin:$PATH" CARGO_PROFILE_DEV_DEBUG=0 \
-        cargo rustc --target-dir "$cache/build" --locked --bin bee \
-        --release --features concurrent,sec,vm-test,acp,wire -- -L "native=$cache/lib"
-    bin=$cache/build/release/bee
+    if [[ $mode != matrix ]]; then
+        PATH="$cache/bin:$HOME/.cargo/bin:/usr/bin:/bin:$PATH" CARGO_PROFILE_DEV_DEBUG=0 \
+            CARGO_TARGET_DIR="$cache/build" LIBRARY_PATH="$cache/lib" \
+            bash "$here/build-kernel.sh" "$tmp" "${mode}_kernel"
+        bin=$tmp/bee
+    else
+        PATH="$cache/bin:$HOME/.cargo/bin:/usr/bin:/bin:$PATH" CARGO_PROFILE_DEV_DEBUG=0 \
+            cargo rustc --target-dir "$cache/build" --locked --bin bee \
+            --release --features concurrent,sec,vm-test,acp,wire -- -L "native=$cache/lib"
+        bin=$cache/build/release/bee
+    fi
 fi
 [[ -x $bin ]] || { echo "Missing executable $bin" >&2; exit 1; }
 image=$cache/noble-20261215.img
@@ -92,8 +104,23 @@ done
 "$ready" || { echo "Guest not ready; see $run/console.log" >&2; exit 1; }
 guest 'set -e; uname -r; sudo cat /sys/kernel/security/lsm; echo; command -v nc; command -v curl; command -v python3; command -v openssl'
 guest 'cat >bee && chmod 755 bee && ./bee --version' < "$bin"
+if [[ $mode == durable ]]; then
+    guest 'cat >durable_kernel && chmod 755 durable_kernel' < "$tmp/durable_kernel"
+    guest 'cat >remote-durable.sh' < "$here/remote-durable.sh"
+    guest 'sudo timeout 45m bash /home/ubuntu/remote-durable.sh' 2>&1 | tee "$run/results.log"
+    exit 0
+fi
+if [[ $mode == codemode ]]; then
+    guest 'mkdir -p deps && cat >deps/codemode_kernel && chmod 755 deps/codemode_kernel' < "$tmp/codemode_kernel"
+    tar -C "$here" -cf - codemode-cases.txt remote-codemode.sh | guest 'tar xf -'
+    status=0
+    guest 'sudo timeout 50m bash /home/ubuntu/remote-codemode.sh /home/ubuntu' >"$run/results.log" 2>"$run/stderr.log" || status=$?
+    python3 "$here/validate_results.py" --manifest "$here/codemode-cases.txt" --guest-status "$status" <"$run/results.log"
+    exit 0
+fi
 tar -C "$here" -cf - cases.txt remote-matrix.sh wire-session.py | guest 'tar xf -'
 status=0
-guest 'sudo timeout 20m bash /home/ubuntu/remote-matrix.sh' >"$run/results.log" 2>"$run/stderr.log" || status=$?
+# Leave headroom for nested virtualization on hosted runners.
+guest 'sudo timeout 35m bash /home/ubuntu/remote-matrix.sh' >"$run/results.log" 2>"$run/stderr.log" || status=$?
 grep -E '^RESULT\|[^|]+\|(FAIL|SKIP)\||^SUMMARY' "$run/results.log" || true
 python3 "$here/validate_results.py" --guest-status "$status" <"$run/results.log"

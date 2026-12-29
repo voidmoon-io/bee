@@ -34,4 +34,4 @@ Each run writes the following to `--output`:
 The runner exits 0 only when every case passes. No credential is printed or written to disk.
 
 The codemode side of the same tools runs offline in `cargo test --test core forge_codemode::`. Those
-tests use a fake GitHub and cover TypeScript and Python (`--features legacy-python`).
+tests use a fake GitHub and cover TypeScript.

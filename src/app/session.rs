@@ -93,40 +93,8 @@ pub fn build(cfg: &EffectiveConfig, command: &str) -> Result<Session, SessionErr
 
     let is_mock = cfg.provider.provider == bee::config::ProviderType::Mock;
     let session_id = bee::session::history::generate_session_id(command);
-    // Never pollute the operator's real local refusal telemetry DB or pay Candle load cost on
-    // scripted offline `mock` runs (tests, demos, `bee refine --mock`).
-    let telemetry = (!is_mock)
-        .then(|| {
-            bee::telemetry::TelemetryRecorder::from_config(&cfg.telemetry, &session_id, command)
-        })
-        .flatten();
-    let scorer = if !is_mock && cfg.routing.preflight_mode != bee::config::PreflightMode::Off {
-        let model_dir = cfg
-            .routing
-            .model_dir
-            .clone()
-            .or_else(bee::telemetry::default_model_dir);
-        match model_dir {
-            Some(dir) => match bee::telemetry::load_local_scorer(&dir) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    eprintln!(
-                        "{command}: note: pre-flight refusal classifier unavailable ({e}); continuing fail-open"
-                    );
-                    None
-                }
-            },
-            None => None,
-        }
-    } else {
-        None
-    };
-
     let needs_router = !cfg.failover.aliases.is_empty()
-        || (!is_mock
-            && (!cfg.routing.referenced_aliases().is_empty()
-                || cfg.routing.preflight_mode != bee::config::PreflightMode::Off
-                || telemetry.is_some()));
+        || (!is_mock && !cfg.routing.referenced_aliases().is_empty());
 
     let model: Box<dyn Model> = if !needs_router {
         primary_model
@@ -135,11 +103,7 @@ pub fn build(cfg: &EffectiveConfig, command: &str) -> Result<Session, SessionErr
             "primary",
             std::sync::Arc::from(primary_model),
         )
-        .with_window(cfg.provider.context_window, cfg.provider.max_tokens)
-        .with_auth(
-            cfg.provider.effective_auth_mode(),
-            cfg.provider.cvp_tier.clone(),
-        );
+        .with_window(cfg.provider.context_window, cfg.provider.max_tokens);
         let mut named_routes = std::collections::BTreeMap::new();
         for (alias, profile_model) in &models.profiles {
             let pcfg = cfg.providers.get(alias);
@@ -149,11 +113,6 @@ pub fn build(cfg: &EffectiveConfig, command: &str) -> Result<Session, SessionErr
                     .with_window(
                         pcfg.and_then(|c| c.context_window),
                         pcfg.and_then(|c| c.max_tokens),
-                    )
-                    .with_auth(
-                        pcfg.map(bee::config::ProviderConfig::effective_auth_mode)
-                            .unwrap_or(bee::config::ProviderAuthMode::Unknown),
-                        pcfg.and_then(|c| c.cvp_tier.clone()),
                     ),
             );
         }
@@ -175,9 +134,7 @@ pub fn build(cfg: &EffectiveConfig, command: &str) -> Result<Session, SessionErr
                 cfg.failover.clone(),
             )
             .with_metrics(metrics)
-            .with_routing(cfg.routing.clone(), named_routes)
-            .with_telemetry(telemetry)
-            .with_scorer(scorer),
+            .with_routing(cfg.routing.clone(), named_routes),
         )
     };
 

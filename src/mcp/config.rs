@@ -89,7 +89,7 @@ pub struct McpServerConfig {
     #[serde(default)]
     pub denied_tools: Option<Vec<String>>,
     /// When true, this server's tools are omitted from the top-level LLM tool catalog and exposed
-    /// only through Monty `codemode` (discoverable via `mcp_list_tools` / `mcp_describe_tool`),
+    /// only through PsychoScript `codemode` (discoverable via `mcp_list_tools` / `mcp_describe_tool`),
     /// avoiding prompt token bloat for large MCP servers (MOON-345).
     #[serde(default)]
     pub codemode: bool,

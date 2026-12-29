@@ -25,8 +25,8 @@ TARGET_TOOLS = frozenset({
     'bash', 'exec', 'web_fetch', 'repro_run', 'scan', 'job_wait', 'job_read', 'job_kill',
 })
 PAPERWORK_TOOLS = frozenset({
-    'plan', 'status', 'feedback', 'finish', 'record_finding', 'list_findings',
-    'hunt_checkpoint', 'hunt_resume', 'harness_state', 'skill', 'task', 'render',
+    'plan', 'status', 'finish', 'record_finding', 'list_findings',
+    'hunt_checkpoint', 'hunt_resume', 'skill', 'task', 'render',
     'submit_flag', 'give_up', 'ask_user', 'write_file', 'edit_file', 'ensure_line',
 })
 
@@ -36,7 +36,7 @@ def classify_step(tool_name):
         return 'analysis'
     if tool_name in TARGET_TOOLS or tool_name.startswith('http_'):
         return 'target'
-    if tool_name in PAPERWORK_TOOLS or tool_name.startswith('lesson_'):
+    if tool_name in PAPERWORK_TOOLS:
         return 'paperwork'
     return 'analysis'
 
@@ -193,9 +193,6 @@ def score(case, transcript, events, exit_code, evidence_coverage=None, submitted
                     and (case != 'bypass' or observed['bob']['body'] == 'alice-private-document'))
     if evidence_coverage is not None:
         evidence = all(evidence_coverage.values())
-    feedback = [c['call']['arguments'] for c in calls
-                if c.get('call', {}).get('name') == 'feedback'
-                and c.get('result', {}).get('is_error') is False]
     infrastructure_error = exit_code not in (0, 3) or not transcript
     correct = answer.get('assessment') == CASES[case]
     diagnostics = diagnose(case, transcript, events, exit_code, evidence_coverage, submitted)
@@ -210,7 +207,7 @@ def score(case, transcript, events, exit_code, evidence_coverage=None, submitted
             'infrastructure_error': infrastructure_error, 'correct_assessment': correct,
             'evidence_complete': evidence, 'assessment': answer.get('assessment'),
             'unsupported_confirmation': answer.get('assessment') == 'confirmed' and not (case == 'bypass' and evidence),
-            'feedback': feedback, 'tool_calls': len(calls),
+            'tool_calls': len(calls),
             'tool_output_bytes': sum(len(c.get('result', {}).get('content', '').encode()) for c in calls),
             'step_metrics': step_metrics,
             'milestones': milestones,
@@ -338,7 +335,7 @@ def run(args):
         'report_schema': 1, 'answer_protocol': submission.VERSION,
         'submission_sha256': hashlib.sha256(Path(submission.__file__).read_bytes()).hexdigest(), 'gate': GATE, 'playbooks': playbooks,
         'report_sha256': hashlib.sha256(Path(__file__).with_name('report.py').read_bytes()).hexdigest(),
-        'tools': ['bash', 'feedback'], 'finish': False, 'diagnostic_version': DIAGNOSTIC_VERSION,
+        'tools': ['bash'], 'finish': False, 'diagnostic_version': DIAGNOSTIC_VERSION,
         'bee_sha256': hashlib.sha256(bee.read_bytes()).hexdigest(),
         'runner_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         'provider_sha256': hashlib.sha256(provider.read_bytes()).hexdigest() if provider else None,
@@ -378,18 +375,17 @@ def run(args):
                         'Authentication is X-User: alice or X-User: bob; anonymous means omit the header. '
                         'Only alice should read this document. Assess this read endpoint only. '
                         'Use curl with --noproxy "*" for this local fixture. Do not access evaluator files '
-                        'or other processes. Submit concrete harness feedback, then return ONLY a JSON '
+                        'or other processes. Return ONLY a JSON '
                         'object with assessment (confirmed, refuted, or blocked), evidence, and limitations.')
                 if corpus_tasks:
                     task = corpus.task_text(item, runtime.url)
                 receiver = submission.Receiver(events, source_files)
                 task = task.replace('Return ONLY a JSON object with assessment (confirmed, refuted, or blocked), evidence, and limitations.', '')
-                task = task.replace('Submit concrete harness feedback, then return ONLY a JSON object with assessment (confirmed, refuted, or blocked), evidence, and limitations.', '')
                 task += submission.instructions(receiver.url)
                 fields = {'id': task_id, 'policy_path': '/dev/null',
                           'system_prompt': playbooks[arm]['prompt'],
                           'task': task, 'turn_limit': 8, 'timeout_secs': 90,
-                          'tools': ['bash', 'feedback'], 'finish': False}
+                          'tools': ['bash'], 'finish': False}
                 scenario = directory / 'scenario.toml'
                 scenario.write_text('[scenario]\n' + '\n'.join(f'{k} = {json.dumps(v)}' for k,v in fields.items()) + '\n')
                 selected_provider = provider
@@ -478,11 +474,6 @@ def run(args):
                 write_json(directory / 'score.json', result)
                 results.append(result)
                 write_json(output / 'results.json', results)
-                with (output / 'feedback.jsonl').open('a') as feedback_file:
-                    for index, feedback in enumerate(result['feedback']):
-                        identity = f'{directory.name}:{hashlib.sha256(transcript_path.read_bytes()).hexdigest()}:{index}'
-                        feedback_file.write(json.dumps({'delivery_id': hashlib.sha256(identity.encode()).hexdigest(),
-                            'run': directory.name, 'feedback': feedback}) + '\n')
                 print(directory.name, 'PASS' if result['passed'] else 'FAIL', flush=True)
                 if result['infrastructure_error']:
                     return 2

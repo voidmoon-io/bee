@@ -1,4 +1,4 @@
-//! The `render` tool's fail-closed Python boundary (003-visual-render, US6, FR-020/FR-021): resource
+//! The `render` tool's fail-closed TypeScript boundary (003-visual-render, US6, FR-020/FR-021): resource
 //! limits and deny-by-default (SC-009/SC-010) plus the no-render / multiple-render edge cases. These
 //! validate the sandbox *before* trusting it — Constitution I.
 
@@ -13,25 +13,22 @@ fn host() -> Sandbox {
 
 async fn run(script: &str) -> bee::tools::ToolResult {
     let tool = RenderTool::new();
-    tool.call(
-        serde_json::json!({ "script": script, "language": "python" }),
-        &host(),
-    )
-    .await
+    tool.call(serde_json::json!({ "script": script }), &host())
+        .await
 }
 
 #[tokio::test]
 async fn loop_hits_execution_deadline() {
     // SC-009: an infinite loop is terminated by the interpreter's time budget, fast.
     let start = std::time::Instant::now();
-    let r = run(r#"while True: pass"#).await;
+    let r = run(r#"while (true) {}"#).await;
     assert!(
         start.elapsed().as_millis() < 3000,
         "should terminate quickly"
     );
     assert!(r.is_error, "expected error result");
     assert!(
-        r.content.to_lowercase().contains("time limit"),
+        r.content.to_lowercase().contains("timed out"),
         "message should mention the time limit: {}",
         r.content
     );
@@ -44,8 +41,8 @@ async fn unregistered_function_is_denied() {
     let r = run("no_such_drawing_fn();").await;
     assert!(r.is_error);
     assert!(
-        r.content.to_lowercase().contains("not found"),
-        "expected 'not found': {}",
+        r.content.to_lowercase().contains("unknown identifier"),
+        "expected 'unknown identifier': {}",
         r.content
     );
 }
@@ -53,21 +50,25 @@ async fn unregistered_function_is_denied() {
 #[tokio::test]
 async fn no_io_module_available() {
     // SC-010: importing a module resolves nothing (no module resolver registered).
-    let r = run("import \"std\" as m; m::foo();").await;
-    assert!(r.is_error, "import must fail: {}", r.content);
+    let r = run(r#"import { readFile } from "node:fs"; readFile("x");"#).await;
+    assert!(
+        r.is_error && r.content.contains("Cannot import"),
+        "{}",
+        r.content
+    );
 }
 
 #[tokio::test]
 async fn script_with_no_render_is_an_error() {
-    let r = run(r#"x = 1 + 2;"#).await;
+    let r = run(r#"const x = 1 + 2;"#).await;
     assert!(r.is_error);
     assert!(r.content.contains("no visualization"), "got: {}", r.content);
 }
 
 #[tokio::test]
 async fn last_render_wins_with_discard_note() {
-    let script = r#"a = bar_chart("first"); a.bar("x", 1); render(a);
-b = bar_chart("second"); b.bar("y", 2); render(b);"#;
+    let script = r#"const a = bar_chart("first"); a.bar("x", 1); render(a);
+const b = bar_chart("second"); b.bar("y", 2); render(b);"#;
     let r = run(script).await;
     assert!(!r.is_error, "got: {}", r.content);
     match r.render_spec {
@@ -83,7 +84,7 @@ b = bar_chart("second"); b.bar("y", 2); render(b);"#;
 
 #[tokio::test]
 async fn bar_chart_builds_expected_spec() {
-    let script = r#"c = bar_chart("Sizes");
+    let script = r#"const c = bar_chart("Sizes");
 c.bar("a", 10); c.bar("b", 20); c.bar("c", 30);
 render(c);"#;
     let r = run(script).await;
@@ -104,7 +105,7 @@ render(c);"#;
 
 #[tokio::test]
 async fn sprite_over_32_is_rejected() {
-    let r = run(r#"p = palette(); s = sprite(40, 40, p); render(s);"#).await;
+    let r = run(r#"const p = palette(); const s = sprite(40, 40, p); render(s);"#).await;
     assert!(r.is_error, "40×40 must be rejected: {}", r.content);
     assert!(r.content.contains("dimensions"), "got: {}", r.content);
 }
@@ -112,11 +113,11 @@ async fn sprite_over_32_is_rejected() {
 #[tokio::test]
 async fn oversized_palette_is_rejected() {
     // 33 distinct entries exceeds the 32-entry cap.
-    let script = r##"p = palette();
-keys = ["a","b","c","d","e","f","g","h","i","j","k","l","m","n","o","p","q",
-            "r","s","t","u","v","w","x","y","z","A","B","C","D","E","F","G"];  # 33 distinct
-for k in keys: p.set(k, "#010203");
-s = sprite(2, 2, p); render(s);"##;
+    let script = r##"const p = palette();
+const keys = ["a","b","c","d","e","f","g","h","i","j","k","l","m","n","o","p","q",
+            "r","s","t","u","v","w","x","y","z","A","B","C","D","E","F","G"];  // 33 distinct
+for (const k of keys) p.set(k, "#010203");
+const s = sprite(2, 2, p); render(s);"##;
     let r = run(script).await;
     assert!(
         r.is_error,
@@ -128,7 +129,9 @@ s = sprite(2, 2, p); render(s);"##;
 
 #[tokio::test]
 async fn bad_hex_color_is_rejected() {
-    let r = run(r##"p = palette(); p.set("K", "#zzzz"); s = sprite(2, 2, p); render(s);"##).await;
+    let r =
+        run(r##"const p = palette(); p.set("K", "#zzzz"); const s = sprite(2, 2, p); render(s);"##)
+            .await;
     assert!(r.is_error, "bad hex must be rejected: {}", r.content);
     assert!(
         r.content.to_lowercase().contains("color"),
@@ -139,12 +142,12 @@ async fn bad_hex_color_is_rejected() {
 
 #[tokio::test]
 async fn too_many_frames_is_rejected() {
-    let script = r##"p = palette(); p.set("K", "#101010");
-a = animation(150);
+    let script = r##"const p = palette(); p.set("K", "#101010");
+const a = animation(150);
 
-for i in range(0, 17):
-    s = sprite(2, 2, p); a.add(s);
-
+for (let i = 0; i < 17; i++) {
+    const s = sprite(2, 2, p); a.add(s);
+}
 render(a);"##;
     let r = run(script).await;
     assert!(r.is_error, "17 frames must be rejected: {}", r.content);
@@ -153,8 +156,8 @@ render(a);"##;
 
 #[tokio::test]
 async fn mismatched_frame_dims_is_rejected() {
-    let script = r#"p = palette();
-a = animation(150);
+    let script = r#"const p = palette();
+const a = animation(150);
 a.add(sprite(4, 4, p));
 a.add(sprite(8, 8, p));
 render(a);"#;
@@ -170,8 +173,8 @@ render(a);"#;
 #[tokio::test]
 async fn interval_is_clamped_not_an_error() {
     // A too-fast interval is clamped to 50ms, not rejected.
-    let script = r##"p = palette(); p.set("K", "#101010");
-a = animation(5);     # below the 50ms floor
+    let script = r##"const p = palette(); p.set("K", "#101010");
+const a = animation(5);     // below the 50ms floor
 a.add(sprite(2, 2, p));
 render(a);"##;
     let r = run(script).await;
@@ -186,7 +189,7 @@ render(a);"##;
 
 #[tokio::test]
 async fn bee_functions_are_callable() {
-    // SC-018: bee_sprite() and bee_animation() build valid specs from a Python script.
+    // SC-018: bee_sprite() and bee_animation() build valid specs from a TypeScript script.
     let s = run("render(bee_sprite());").await;
     assert!(!s.is_error, "bee_sprite: {}", s.content);
     match s.render_spec {
@@ -215,7 +218,7 @@ async fn bee_functions_are_callable() {
 #[tokio::test]
 async fn transparent_sprite_summary_notes_it() {
     // M1: a fully-transparent sprite's summary says so.
-    let r = run(r#"p = palette(); s = sprite(4, 4, p); render(s);"#).await;
+    let r = run(r#"const p = palette(); const s = sprite(4, 4, p); render(s);"#).await;
     assert!(!r.is_error, "got: {}", r.content);
     assert!(
         r.content.contains("fully transparent"),
@@ -228,7 +231,7 @@ async fn transparent_sprite_summary_notes_it() {
 async fn nesting_over_four_is_rejected() {
     // 5 levels of vsplit exceeds the depth-4 structural cap (grid-tui raised it from 3 to make a
     // grid-of-splits legal; contracts/rhai-api.md).
-    let script = r#"l1 = vsplit(); l2 = vsplit(); l3 = vsplit(); l4 = vsplit(); l5 = vsplit();
+    let script = r#"const l1 = vsplit(); const l2 = vsplit(); const l3 = vsplit(); const l4 = vsplit(); const l5 = vsplit();
 l5.add(text("x")); l4.add(l5); l3.add(l4); l2.add(l3); l1.add(l2);
 render(l1);"#;
     let r = run(script).await;

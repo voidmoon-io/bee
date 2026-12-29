@@ -104,11 +104,11 @@ impl CallEvent {
         );
         if self.call.name == "codemode" {
             if let Some(source) = self.call.arguments.get("source").and_then(|v| v.as_str()) {
-                let lang = match crate::script::ScriptLanguage::parse(
-                    self.call.arguments.get("language").and_then(|v| v.as_str()),
-                ) {
-                    Ok(crate::script::ScriptLanguage::Python) => "Python",
-                    _ => "TypeScript",
+                let lang = self.call.arguments.get("language").and_then(|v| v.as_str());
+                let lang = if matches!(lang, Some("python" | "py")) {
+                    "Python"
+                } else {
+                    "TypeScript"
                 };
                 text.push_str(&format!("\n{lang}:\n{source}"));
             }

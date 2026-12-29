@@ -337,47 +337,7 @@ pub struct TranscriptTurn {
     pub context_delivery: Option<crate::context::DeliveryDiagnostic>,
 }
 
-/// What a [`HarnessNote`] is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NoteKind {
-    /// A sandbox turn note, e.g. "N new passive leads" (019 US8).
-    Passive,
-    /// The same call has been repeated (025 FR-024).
-    StuckGeneral,
-    /// The same call keeps being denied by policy (025 FR-026).
-    StuckPolicy,
-    /// The run ends only through the finish tool (025 FR-035).
-    FinishRequired,
-    /// The model returned no text and no tool calls (e.g. reasoning-only stop); nudged to continue.
-    EmptyTurn,
-    /// In-episode exit gate: required tools must succeed before stopping cleanly (MOON-378).
-    ExitGate,
-    /// Lessons about the target from earlier episodes (harness-factory 04).
-    Lessons,
-}
-
-/// One note in bee's own words, added to the model's input as a user message (025 FR-028).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HarnessNote {
-    pub kind: NoteKind,
-    pub text: String,
-    /// The repeated call a stuck note answers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub call: Option<ToolCall>,
-}
-
-impl HarnessNote {
-    /// A note with no call attached.
-    pub fn new(kind: NoteKind, text: impl Into<String>) -> HarnessNote {
-        HarnessNote {
-            kind,
-            text: text.into(),
-            call: None,
-        }
-    }
-}
-
+pub use bee_orchestrator::notes::{HarnessNote, NoteKind};
 /// Episode timing (FR-009).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Timing {
@@ -458,79 +418,11 @@ pub struct EpisodeTranscript {
     /// transcripts or when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_backend: Option<String>,
-    /// What the lessons ledger did for this episode (harness-factory 04). Absent when it did nothing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lessons: Option<LessonsRecord>,
     /// `Scenario::required_tools` that had still not succeeded when the episode ended in a success
     /// status (`completed`, `no_tool_calls`, `finished (completed)`): the exit gate ran out of
     /// reminders and let the run end anyway. Empty when the gate was met or does not apply.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exit_gate_unmet: Vec<String>,
-}
-
-/// What the lessons ledger did for an episode (harness-factory 04): the lessons injected before its
-/// first model turn, those that died on recheck and were not, and the lesson writer after it.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct LessonsRecord {
-    /// The source target the episode was matched on.
-    pub repository: String,
-    pub commit: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub injected: Vec<InjectedLesson>,
-    /// Lessons whose recheck gave a different decision. Never injected.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub died: Vec<DeadLesson>,
-    /// Suspect lessons no recheck proved. Not injected, not dead.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub held: Vec<HeldLesson>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub writer: Option<WriterRecord>,
-}
-
-/// One lesson shown to the model.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InjectedLesson {
-    pub id: String,
-    pub kind: String,
-    pub text: String,
-    /// `YYYY-MM-DD`.
-    pub last_proven: String,
-    pub last_proven_commit: String,
-    /// Proven on this episode's commit, before or by a recheck. `false`: shown as unverified.
-    pub verified: bool,
-    /// A recheck ran for it before this episode.
-    #[serde(default)]
-    pub rechecked: bool,
-    /// Why it is unverified, when it is.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeadLesson {
-    pub id: String,
-    pub reason: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub receipt_id: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HeldLesson {
-    pub id: String,
-    pub reason: String,
-}
-
-/// The lesson writer's run after the episode.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WriterRecord {
-    /// The receipt ids it was given: the episode's reproduction reports and checkpoints.
-    pub reports: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub checkpoints: Vec<String>,
-    /// Lessons in the ledger whose check is one of `reports`, after it ran.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub admitted: Vec<String>,
-    pub transcript: Box<EpisodeTranscript>,
 }
 
 /// Which compaction ran (025 FR-017).
@@ -575,7 +467,7 @@ impl EpisodeTranscript {
 
     /// Serialize to pretty JSON with known secret shapes (API keys, private keys, JWTs, and
     /// secret-named variable assignments) redacted via [`rig_core::redact::json`] — including
-    /// JSON-encoded strings such as tool arguments and feedback messages.
+    /// JSON-encoded strings such as tool arguments and results.
     ///
     /// Kept separate from [`Self::to_json`] so local forensic/CTF transcripts preserve raw
     /// evidence while shared/exported artifacts can be scrubbed without extra dependencies.
@@ -675,7 +567,6 @@ impl EpisodeTranscript {
             summary_usage: None,
             sandbox_backend: None,
             exit_gate_unmet: Vec::new(),
-            lessons: None,
             http_scope: None,
             scenario_id,
             model_id,
@@ -810,6 +701,10 @@ pub fn tool_result_from_output(
         panel_ops: Vec::new(),
         inline_effect: None,
         provenance: crate::provider::Provenance::Harness,
+        #[cfg(feature = "durable-sessions")]
+        child_charge: None,
+        #[cfg(feature = "durable-sessions")]
+        child_record: None,
         delegate: None,
         attachments: Vec::new(),
         diff: None,
@@ -888,19 +783,18 @@ mod tests {
         );
         t.turns.push(TranscriptTurn {
             index: 0,
-            assistant_text: Some("feedback recorded".into()),
+            assistant_text: Some("checked environment".into()),
             calls: vec![RecordedCall {
                 parent_call_id: None,
                 call: ToolCall {
                     id: "c1".into(),
-                    name: "feedback".into(),
+                    name: "bash".into(),
                     arguments: serde_json::json!({
-                        "category": "bug",
-                        "message": "saw GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+                        "command": "echo GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789"
                     }),
                     signature: None,
                 },
-                result: ToolResult::ok("Feedback accepted for this run's transcript."),
+                result: ToolResult::ok("done"),
                 audit: Vec::new(),
                 proxy_events: Vec::new(),
                 denied_attempt_audit: Vec::new(),

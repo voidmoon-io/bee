@@ -1,23 +1,23 @@
-//! The bee-owned multi-turn loop (research H2) and the `run_episode` entry point.
+//! Headless conversation adapter and episode entry points.
 //!
-//! The loop — not Rig — owns turn/time limits (FR-007), per-tool-call audit correlation (FR-008),
-//! truncation (FR-015), malformed-arg handling (FR-016), retry/backoff (FR-017), and the terminal
-//! status. [`run_loop`] is the pure loop over a ready [`Sandbox`] (host-testable with `MockModel`);
-//! [`run_episode`] builds the sandbox (a real bee scope under `--features enforce`), materializes
-//! the workdir, runs the loop, and tears down.
+//! [`run_loop`] interprets the shared conversation engine's effects in a ready [`Sandbox`].
+//! It applies scenario policy, tracks tool evidence, enforces finish and exit gates, and
+//! produces the episode transcript. [`run_episode`] also prepares the workdir and sandbox
+//! and tears them down after execution. Durable bindings use the commit-gated session driver.
 
 use std::time::Instant;
 
 use time::OffsetDateTime;
 
-use crate::metrics::{stop_label, Recorder};
-use crate::provider::{Conversation, Message, Model, Turn, Usage};
+use crate::metrics::Recorder;
+use crate::provider::{Conversation, Message, Model};
 use crate::sandbox::{self, Sandbox};
 use crate::scenario::{Scenario, ScoringMode, WorkdirSetup};
 use crate::tools::ToolRegistry;
 use crate::transcript::{
     EpisodeStatus, EpisodeTranscript, HarnessNote, NoteKind, RecordedCall, Timing, TranscriptTurn,
 };
+use bee_orchestrator::projection::model_call;
 
 /// A sink for human-readable live progress lines (research-agnostic; the CLI wires it to stderr).
 /// The loop owns the formatting; the sink just renders. `None` ⇒ silent (the default).
@@ -25,6 +25,8 @@ pub type ProgressSink = Box<dyn Fn(&str) + Send + Sync>;
 
 /// Loop tuning knobs.
 pub struct LoopOptions {
+    /// Optional live workflow events for ephemeral runs. Durable sessions use their journal.
+    pub workflow_feed: Option<bee_orchestrator::conversation::feed::LiveFeed>,
     #[cfg(feature = "durable-sessions")]
     pub durable: Option<crate::session::driver::RunBinding>,
     /// Max retries for transient (429/5xx) provider errors before `api_error` (FR-017).
@@ -55,9 +57,6 @@ pub struct LoopOptions {
     /// The delegation's spend cap (impact-pivot 07): the loop stops before a turn once it is
     /// reached, and every model call it makes is charged to it. `None`: no cap.
     pub spend: Option<crate::spend::SpendCap>,
-    /// Harness notes for the first model call, ahead of anything the loop queues itself
-    /// (harness-factory 04: the lessons injected for this target).
-    pub notes: Vec<HarnessNote>,
     /// Optional shared model handle used to spawn background precomputed compaction when
     /// `[context] precompute = true` (MOON-347).
     pub precompute_model: Option<std::sync::Arc<dyn Model>>,
@@ -77,6 +76,7 @@ pub struct LoopOptions {
 impl Default for LoopOptions {
     fn default() -> Self {
         LoopOptions {
+            workflow_feed: None,
             #[cfg(feature = "durable-sessions")]
             durable: None,
             max_retries: 5,
@@ -89,7 +89,6 @@ impl Default for LoopOptions {
             delegation: None,
             budget: None,
             spend: None,
-            notes: Vec::new(),
             precompute_model: None,
             breaker: crate::breaker::BreakerConfig::default(),
             judge: None,
@@ -107,6 +106,16 @@ fn emit(opts: &LoopOptions, msg: impl AsRef<str>) {
 
 /// First meaningful line of `s`, clipped to `max` chars — for compact progress lines. Skips blank
 /// lines and the `[stderr]` section marker `run_child` inserts, so a denial shows its actual message.
+pub(crate) fn announce(opts: &LoopOptions, call: &crate::provider::ToolCall) {
+    emit(
+        opts,
+        format!(
+            "  call {} {}",
+            call.name,
+            preview(&call.arguments.to_string(), 100)
+        ),
+    );
+}
 fn preview(s: &str, max: usize) -> String {
     let first = s
         .lines()
@@ -225,38 +234,7 @@ fn rfc3339(t: OffsetDateTime) -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
-/// One provider round-trip with bounded exponential backoff on transient errors (FR-017). Never
-/// sleeps past `deadline`. Returns a human-readable detail string on terminal failure.
-pub(crate) async fn complete_with_retry(
-    model: &dyn Model,
-    convo: &Conversation,
-    schemas: &[crate::provider::ToolSchema],
-    max_retries: u32,
-    deadline: Instant,
-) -> Result<Turn, String> {
-    crate::provider::retry::request(
-        || model.complete(convo, schemas),
-        max_retries,
-        Some(deadline),
-    )
-    .await
-}
-
-pub(crate) async fn complete_with_retry_choice(
-    model: &dyn Model,
-    convo: &Conversation,
-    schemas: &[crate::provider::ToolSchema],
-    choice: Option<&crate::provider::ToolChoice>,
-    max_retries: u32,
-    deadline: Instant,
-) -> Result<Turn, String> {
-    crate::provider::retry::request(
-        || model.complete_with_choice(convo, schemas, choice),
-        max_retries,
-        Some(deadline),
-    )
-    .await
-}
+use bee_orchestrator::conversation::request::complete_with_retry;
 
 /// Run the loop over a ready sandbox. The sandbox is `&mut` so audit can be drained between calls.
 pub async fn run_loop(
@@ -268,20 +246,53 @@ pub async fn run_loop(
 ) -> EpisodeTranscript {
     #[cfg(feature = "durable-sessions")]
     if let Some(binding) = &opts.durable {
-        // The durable driver has no delegation path; refuse rather than let a `task` call reach
-        // its executor (018, tasks T054).
-        if registry.contains("task") {
-            return infra_error(
-                scenario,
-                model,
-                "durable sessions do not support the task tool yet".into(),
-            );
-        }
         return Box::pin(crate::session::driver::run_episode(
             model, scenario, registry, sandbox, opts, binding,
         ))
         .await;
     }
+    use bee_orchestrator::execution::{Command, Submission};
+    let mut input = Submission::new(
+        Command::Human,
+        opts.workflow_feed
+            .as_ref()
+            .map_or(scenario.id.as_str(), |feed| feed.source()),
+    );
+    input.track(opts.spend.clone());
+    let breaker = match opts.breaker.resolve() {
+        Ok(cfg) => crate::breaker::CircuitBreaker::new(cfg, scenario.task.clone()),
+        Err(e) => return infra_error(scenario, model, format!("invalid [breaker]: {e}")),
+    };
+    input.track(breaker.spend_cap());
+    input.workspace = sandbox
+        .policy_root()
+        .or_else(|| sandbox.cwd())
+        .map(Into::into);
+    input
+        .run(
+            Box::pin(execute_live(
+                breaker, model, scenario, registry, sandbox, opts,
+            )),
+            |r| {
+                !matches!(
+                    r.status,
+                    EpisodeStatus::InfraError { .. }
+                        | EpisodeStatus::ApiError { .. }
+                        | EpisodeStatus::Terminated { .. }
+                )
+            },
+        )
+        .await
+}
+#[allow(clippy::too_many_arguments)]
+async fn execute_live(
+    mut breaker: crate::breaker::CircuitBreaker,
+    model: &dyn Model,
+    scenario: &Scenario,
+    registry: &mut ToolRegistry,
+    sandbox: &mut Sandbox,
+    opts: &LoopOptions,
+) -> EpisodeTranscript {
     let started_at = OffsetDateTime::now_utc();
     let session_started_date = crate::context::contributors::iso_date_utc(started_at);
     let start = Instant::now();
@@ -301,7 +312,14 @@ pub async fn run_loop(
         ),
     );
 
-    let mut convo = Conversation::new(&scenario.system_prompt, &scenario.task);
+    let mut convo = Conversation {
+        system: scenario.system_prompt.clone(),
+        messages: Vec::new(),
+    };
+    let mut events =
+        bee_orchestrator::conversation::feed::Exchange::new(opts.workflow_feed.as_ref());
+    events.human(&mut convo, scenario.task.clone(), Vec::new());
+    events.commit();
 
     // The context budget (025): never send a request over it, and cap each result the model sees.
     let mut ctx = match crate::context::ContextManager::for_session(
@@ -319,25 +337,14 @@ pub async fn run_loop(
     };
     ctx.track_plan(&registry.deps().plan);
     ctx.track_jobs(&registry.deps().jobs);
-    #[cfg(feature = "repro")]
-    if let Some(ledger) = &registry.deps().lessons {
-        ctx.track_lessons_ledger(ledger);
-    }
     let mut contributors = opts.contributors.clone();
     contributors.register(ctx.checkpoint_changes_contributor());
     let advertise_compaction_tool = ctx.config().compaction && ctx.config().cache_hot_compaction;
     // 025 US3: a standard run whose surface has `finish` must end through it. The surface decides,
     // so a loop driven with a hand-built registry keeps its old ending unless it registers `finish`.
     let finish_offered = scenario.mode == ScoringMode::Standard && registry.contains("finish");
-    // Whether the one reminder to call `finish` has been sent (FR-035).
-    let mut finish_reminded = false;
-    // Empty responses (no text and no tool calls, e.g. reasoning-only stops) get bounded recovery
-    // retries before burning `finish_reminded` or ending the run.
-    let mut empty_turn_retries: u32 = 0;
-    // MOON-378: in-episode exit gate tracking which `scenario.required_tools` have succeeded.
-    let mut succeeded_tools: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut exit_gate_reminders: u32 = 0;
-
+    let mut gate = ReplyGate::default();
+    let mut succeeded_tools = std::collections::BTreeSet::new();
     // Stuck detection (025 US2): every call is observed, in order, across turns.
     let mut stuck = match opts.stuck.merge(scenario.stuck).resolve() {
         Ok(cfg) => crate::stuck::StreakTracker::new(cfg).with_finish_offered(finish_offered),
@@ -347,10 +354,7 @@ pub async fn run_loop(
     // denied-target probes.
     let mut discipline = crate::discipline::DisciplineTracker::new();
     // Progress circuit breaker & dollar backstop (MOON-334).
-    let mut breaker = match opts.breaker.resolve() {
-        Ok(cfg) => crate::breaker::CircuitBreaker::new(cfg, scenario.task.clone()),
-        Err(e) => return infra_error(scenario, model, format!("invalid [breaker]: {e}")),
-    };
+
     // What a `task` call is fulfilled with (018): the session's agents, this model, and the
     // parent's escalation/hooks, circuit breaker, and spend caps so delegated loops never outspend
     // or bypass parent governance.
@@ -367,21 +371,12 @@ pub async fn run_loop(
     });
     // bee's notes for the next model call (025 FR-028), queued by stuck detection and the finish
     // reminder and recorded on the turn they precede.
-    let mut pending: Vec<HarnessNote> = opts.notes.clone();
-    // Remember any lessons digest so structural compaction (`Summarized`/`Removed`) can re-inject
-    // it at the cold boundary without mutating the static system prompt (MOON-352).
-    let lessons_digest: Option<String> = opts
-        .notes
-        .iter()
-        .find(|n| n.kind == NoteKind::Lessons)
-        .map(|n| n.text.clone());
-
+    let mut pending: Vec<HarnessNote> = Vec::new();
     let mut turns: Vec<TranscriptTurn> = Vec::new();
     let mut audit_trail = Vec::new();
-    let mut usage_total: Option<Usage> = None;
+    let mut accounting = bee_orchestrator::conversation::policy::Accounting::default();
     let mut any_tool_called = false;
     let mut compactions: Vec<crate::transcript::CompactionEvent> = Vec::new();
-    let mut summary_usage: Option<Usage> = None;
 
     // Dynamic capability grants (007-dynamic-grants): the mutable active policy, present only when
     // escalation is configured. Starts at `base`, bounded by `ceiling`.
@@ -412,831 +407,633 @@ pub async fn run_loop(
         ScoringMode::Standard => EpisodeStatus::Timeout,
     };
 
-    'outer: for index in 0..scenario.turn_limit {
-        let turn_start = Instant::now();
-        if Instant::now() >= deadline {
-            status = EpisodeStatus::Timeout;
-            break;
-        }
-        // 018 FR-023: every model turn in a delegating session — its own and its subagents' —
-        // comes out of one shared pool.
-        if opts.budget.as_ref().is_some_and(|b| !b.take_turn()) {
-            status = EpisodeStatus::BudgetExhausted;
-            break;
-        }
-        // impact-pivot 07: a delegation's spend cap stops the loop before another model call.
-        if let Some(detail) = opts.spend.as_ref().and_then(|c| c.exhausted()) {
-            status = EpisodeStatus::SpendCapReached { detail };
-            break;
-        }
+    use crate::orchestration::{
+        engine::{self, Effect, Event, Exit},
+        TurnFrame,
+    };
+    let handle = async |effect: Effect<TurnFrame>| {
+        match effect {
+            Effect::Model { index } => {
+                let turn_start = Instant::now();
+                // impact-pivot 07: a delegation's spend cap stops the loop before another model call.
+                if let Some(detail) = opts.spend.as_ref().and_then(|c| c.exhausted()) {
+                    status = EpisodeStatus::SpendCapReached { detail };
+                    return Event::Stop(());
+                }
 
-        // A replaced bee binary ends the run before another model call is spent on tools that
-        // can no longer run (src/binary.rs).
-        if let Err(replaced) = crate::binary::check() {
-            status = EpisodeStatus::Terminated {
-                detail: replaced.to_string(),
-            };
-            break;
-        }
-        // The top of the model turn (024): hooks may release leases, leases whose lifetime ran out
-        // expire, the scope narrows if either happened, and the MCP tools refresh if they changed.
-        // Then a fresh schema snapshot for this turn.
-        let report = tokio::time::timeout_at(
-            deadline.into(),
-            crate::turn::turn_start(
-                index,
-                opts.escalation.as_ref().map_or(&[], |e| e.hooks.as_slice()),
-                active_policy.as_mut(),
-                sandbox,
-                registry,
-                opts.tool_refresh.as_ref(),
-            ),
-        )
-        .await;
-        let report = match report {
-            Ok(r) => r,
-            Err(_) => {
-                status = EpisodeStatus::Timeout;
-                break;
-            }
-        };
-        emit_turn_start(opts, &report);
-        if let Some(detail) = report.narrow_error {
-            status = EpisodeStatus::Terminated { detail };
-            break;
-        }
-        if advertise_compaction_tool && !registry.contains(crate::context::COMPACTION_SUBMIT_TOOL) {
-            registry.insert(Box::new(crate::context::CompactionSubmitTool));
-        }
-        let schemas = registry.schemas();
-        if let (Some(config), Some(active)) = (opts.escalation.as_ref(), active_policy.as_mut()) {
-            let step = crate::grants::escalate::lifecycle_step(
-                config,
-                active,
-                crate::hooks::StepEvent::BeforeModelCall {
-                    convo: &convo,
-                    schemas: &schemas,
-                },
-                sandbox,
-                registry,
-            );
-            match tokio::time::timeout_at(deadline.into(), step).await {
-                Ok(Ok(())) => (),
-                Ok(Err(detail)) => {
+                // A replaced bee binary ends the run before another model call is spent on tools that
+                // can no longer run (src/binary.rs).
+                if let Err(replaced) = crate::binary::check() {
+                    status = EpisodeStatus::Terminated {
+                        detail: replaced.to_string(),
+                    };
+                    return Event::Stop(());
+                }
+                // The top of the model turn (024): hooks may release leases, leases whose lifetime ran out
+                // expire, the scope narrows if either happened, and the MCP tools refresh if they changed.
+                // Then a fresh schema snapshot for this turn.
+                let report = tokio::time::timeout_at(
+                    deadline.into(),
+                    crate::turn::turn_start(
+                        index,
+                        opts.escalation.as_ref().map_or(&[], |e| e.hooks.as_slice()),
+                        active_policy.as_mut(),
+                        sandbox,
+                        registry,
+                        opts.tool_refresh.as_ref(),
+                    ),
+                )
+                .await;
+                let report = match report {
+                    Ok(r) => r,
+                    Err(_) => {
+                        status = EpisodeStatus::Timeout;
+                        return Event::Stop(());
+                    }
+                };
+                emit_turn_start(opts, &report);
+                if let Some(detail) = report.narrow_error {
                     status = EpisodeStatus::Terminated { detail };
-                    break;
+                    return Event::Stop(());
                 }
-                Err(_) => {
-                    status = EpisodeStatus::Timeout;
-                    break;
+                if advertise_compaction_tool
+                    && !registry.contains(crate::context::COMPACTION_SUBMIT_TOOL)
+                {
+                    registry.insert(Box::new(crate::context::CompactionSubmitTool));
                 }
-            }
-        }
+                let schemas = registry.schemas();
+                if let (Some(config), Some(active)) =
+                    (opts.escalation.as_ref(), active_policy.as_mut())
+                {
+                    let step = crate::grants::escalate::lifecycle_step(
+                        config,
+                        active,
+                        crate::hooks::StepEvent::BeforeModelCall {
+                            convo: &convo,
+                            schemas: &schemas,
+                        },
+                        sandbox,
+                        registry,
+                    );
+                    match tokio::time::timeout_at(deadline.into(), step).await {
+                        Ok(Ok(())) => (),
+                        Ok(Err(detail)) => {
+                            status = EpisodeStatus::Terminated { detail };
+                            return Event::Stop(());
+                        }
+                        Err(_) => {
+                            status = EpisodeStatus::Timeout;
+                            return Event::Stop(());
+                        }
+                    }
+                }
 
-        // Harness notes and request-local context contributors for this turn:
-        // durable notes (lessons digest, or role-alternation nudges after a tool-less assistant
-        // turn) enter `convo.messages`, while ephemeral reminders (passive leads, stuck/breaker
-        // warnings, date rollover, custom contributors) render as transient cache-safe suffix
-        // blocks on the outbound request only.
-        let mut turn_notes: Vec<HarnessNote> = Vec::new();
-        let mut raw_notes: Vec<HarnessNote> = sandbox
-            .turn_notes()
-            .into_iter()
-            .map(|note| HarnessNote::new(NoteKind::Passive, note))
-            .collect();
-        raw_notes.extend(std::mem::take(&mut pending));
-        let (durable_notes, ephemeral_notes) =
-            crate::context::contributors::partition_turn_notes(&convo, raw_notes);
-        for note in durable_notes {
-            emit(opts, format!("  {}", note.text));
-            convo.push(Message::User {
-                text: note.text.clone(),
-                attachments: Vec::new(),
-            });
-            turn_notes.push(note);
-        }
+                // Harness notes and request-local context contributors for this turn:
+                // durable notes (role-alternation nudges after a tool-less assistant
+                // turn) enter `convo.messages`, while ephemeral reminders (passive leads, stuck/breaker
+                // warnings, date rollover, custom contributors) render as transient cache-safe suffix
+                // blocks on the outbound request only.
+                let mut turn_notes: Vec<HarnessNote> = Vec::new();
+                let mut raw_notes: Vec<HarnessNote> = sandbox
+                    .turn_notes()
+                    .into_iter()
+                    .map(|note| HarnessNote::new(NoteKind::Passive, note))
+                    .collect();
+                raw_notes.extend(std::mem::take(&mut pending));
+                let (durable_notes, ephemeral_notes) =
+                    crate::context::contributors::partition_turn_notes(&convo, raw_notes);
+                for note in durable_notes {
+                    emit(opts, format!("  {}", note.text));
+                    convo.push(Message::User {
+                        text: note.text.clone(),
+                        attachments: Vec::new(),
+                    });
+                    turn_notes.push(note);
+                }
 
-        let current_date = crate::context::contributors::iso_date_utc(OffsetDateTime::now_utc());
-        let tool_names: Vec<String> = schemas.iter().map(|s| s.name.clone()).collect();
-        let req_snapshot = crate::context::RequestSnapshot::for_turn(
-            index,
-            &session_started_date,
-            current_date,
-            tool_names,
-            ephemeral_notes,
-        )
-        .with_turn_calls(discipline.snapshot());
-        let delivery = contributors.resolve(&req_snapshot, ctx.ratio());
-        for c in &delivery.selected {
-            emit(opts, format!("  {}", c.instruction));
-        }
-        turn_notes.extend(delivery.harness_notes());
-        let mut turn_delivery_diag = delivery.non_empty_diagnostic();
-        let delivery_key = crate::context::DeliveryKey {
-            turn: index,
-            tool_count: schemas.len(),
-            is_compaction: false,
-        };
-        ctx.capture_delivery(delivery_key.clone(), delivery);
+                let current_date =
+                    crate::context::contributors::iso_date_utc(OffsetDateTime::now_utc());
+                let tool_names: Vec<String> = schemas.iter().map(|s| s.name.clone()).collect();
+                let req_snapshot = crate::context::RequestSnapshot::for_turn(
+                    index,
+                    &session_started_date,
+                    current_date,
+                    tool_names,
+                    ephemeral_notes,
+                )
+                .with_turn_calls(discipline.snapshot());
+                let delivery = contributors.resolve(&req_snapshot, ctx.ratio());
+                for c in &delivery.selected {
+                    emit(opts, format!("  {}", c.instruction));
+                }
+                turn_notes.extend(delivery.harness_notes());
+                let turn_delivery_diag = delivery.non_empty_diagnostic();
+                let delivery_key = crate::context::DeliveryKey {
+                    turn: index,
+                    tool_count: schemas.len(),
+                    is_compaction: false,
+                };
+                ctx.capture_delivery(delivery_key.clone(), delivery);
 
-        // The context budget (025): compact if it is on and called for, and never send a request
-        // over the budget. A summary call's cost is the session's too (FR-013).
-        sandbox.set_read_budget(ctx.result_cap());
-        let prepared = ctx
-            .prepare_with_captured_delivery(
-                &mut convo,
-                &schemas,
-                &delivery_key,
-                model,
-                deadline,
-                index,
-            )
-            .await;
-        let delivery = ctx
-            .take_prepared_delivery(&delivery_key)
-            .unwrap_or_default();
-        let mut structural_compaction = false;
-        for e in ctx.take_events() {
-            if matches!(
-                e.kind,
-                crate::transcript::CompactionKind::Summarized
-                    | crate::transcript::CompactionKind::Removed
-            ) {
-                structural_compaction = true;
-            }
-            emit(
-                opts,
-                format!("  {}", crate::context::describe(&e, ctx.working_tokens())),
-            );
-            compactions.push(e);
-        }
-        if structural_compaction {
-            if let Some(ref digest) = lessons_digest {
-                if convo.ensure_lessons_digest(digest) {
+                // The context budget (025): compact if it is on and called for, and never send a request
+                // over the budget. A summary call's cost is the session's too (FR-013).
+                sandbox.set_read_budget(ctx.result_cap());
+                let prepared = ctx
+                    .prepare_with_captured_delivery(
+                        &mut convo,
+                        &schemas,
+                        &delivery_key,
+                        model,
+                        deadline,
+                        index,
+                    )
+                    .await;
+                let delivery = ctx
+                    .take_prepared_delivery(&delivery_key)
+                    .unwrap_or_default();
+                for e in ctx.take_events() {
                     emit(
                         opts,
-                        "  lessons: re-injected harness digest after compaction",
+                        format!("  {}", crate::context::describe(&e, ctx.working_tokens())),
                     );
-                    turn_notes.push(HarnessNote::new(NoteKind::Lessons, digest.clone()));
+                    compactions.push(e);
                 }
-            }
-        }
-        let mut prepared = match prepared {
-            Ok(p) => p,
-            Err(e) => {
-                status = EpisodeStatus::ContextExhausted { detail: e.detail };
-                break;
-            }
-        };
-        if let Some(u) = prepared.summary_usage {
-            usage_total = Some(usage_total.map_or(u, |acc| acc + u));
-            summary_usage = Some(summary_usage.map_or(u, |acc| acc + u));
-            if !prepared.summary_already_billed {
-                if let Some(cap) = &opts.spend {
-                    cap.record(model.id(), &u);
-                }
-            }
-        }
-
-        let mut overflow_retried = false;
-        let turn = loop {
-            let call_start = Instant::now();
-            let outbound = delivery.apply_to_conversation(&convo);
-            match complete_with_retry(model, &outbound, &schemas, opts.max_retries, deadline).await
-            {
-                Ok(t) => {
-                    // Non-streaming path, so no time-to-first-token — record the whole round-trip as latency.
-                    if let Some(rec) = &opts.metrics {
-                        rec.record(
-                            model.id(),
-                            t.usage.unwrap_or_default(),
-                            ms_since(call_start),
-                            None,
-                            stop_label(&t.stop),
-                            "ok",
-                        );
+                let mut prepared = match prepared {
+                    Ok(p) => p,
+                    Err(e) => {
+                        status = EpisodeStatus::ContextExhausted { detail: e.detail };
+                        return Event::Stop(());
                     }
-                    break Some(t);
-                }
-                Err(detail) => {
-                    if let Some(rec) = &opts.metrics {
-                        rec.record(
-                            model.id(),
-                            Usage::default(),
-                            ms_since(call_start),
-                            None,
-                            "error",
-                            "error",
-                        );
-                    }
-                    if Instant::now() >= deadline {
-                        status = EpisodeStatus::Timeout;
-                        break None;
-                    }
-                    if crate::context::is_context_overflow(&detail) && !overflow_retried {
-                        overflow_retried = true;
-                        let (compacted, emergency_usage) = ctx
-                            .emergency_compact(&mut convo, &schemas, model, deadline, index)
+                };
+                accounting.observe(prepared.summary_usage, true);
+                let mut overflow =
+                    bee_orchestrator::conversation::policy::OverflowRecovery::default();
+                let turn = loop {
+                    let call_start = Instant::now();
+                    let outbound = delivery.apply_to_conversation(&convo);
+                    let result =
+                        complete_with_retry(model, &outbound, &schemas, opts.max_retries, deadline)
                             .await;
-                        let mut emergency_structural = false;
-                        for e in ctx.take_events() {
-                            if matches!(
-                                e.kind,
-                                crate::transcript::CompactionKind::Summarized
-                                    | crate::transcript::CompactionKind::Removed
-                            ) {
-                                emergency_structural = true;
+                    model_call(
+                        opts.metrics.as_ref(),
+                        model.id(),
+                        call_start,
+                        None,
+                        result.as_ref().map_err(String::as_str),
+                    );
+                    match result {
+                        Ok(t) => break Some(t),
+                        Err(detail) => {
+                            if Instant::now() >= deadline {
+                                status = EpisodeStatus::Timeout;
+                                break None;
                             }
-                            emit(
-                                opts,
-                                format!("  {}", crate::context::describe(&e, ctx.working_tokens())),
-                            );
-                            compactions.push(e);
-                        }
-                        if emergency_structural {
-                            if let Some(ref digest) = lessons_digest {
-                                if convo.ensure_lessons_digest(digest) {
+                            if overflow.compact(&detail) {
+                                let (compacted, emergency_usage) = ctx
+                                    .emergency_compact(&mut convo, &schemas, model, deadline, index)
+                                    .await;
+                                for e in ctx.take_events() {
                                     emit(
                                         opts,
-                                        "  lessons: re-injected harness digest after compaction",
+                                        format!(
+                                            "  {}",
+                                            crate::context::describe(&e, ctx.working_tokens())
+                                        ),
                                     );
-                                    turn_notes
-                                        .push(HarnessNote::new(NoteKind::Lessons, digest.clone()));
+                                    compactions.push(e);
                                 }
-                            }
-                        }
-                        if let Some(u) = emergency_usage {
-                            usage_total = Some(usage_total.map_or(u, |acc| acc + u));
-                            summary_usage = Some(summary_usage.map_or(u, |acc| acc + u));
-                            if let Some(cap) = &opts.spend {
-                                cap.record(model.id(), &u);
-                            }
-                        }
-                        if compacted && Instant::now() < deadline {
-                            prepared.sent_bytes =
-                                crate::context::budget::estimate_bytes(&convo, &schemas)
-                                    .saturating_add(delivery.suffix_bytes());
-                            emit(
+                                accounting.observe(emergency_usage, true);
+                                if compacted && Instant::now() < deadline {
+                                    prepared.sent_bytes =
+                                        crate::context::budget::estimate_bytes(&convo, &schemas)
+                                            .saturating_add(delivery.suffix_bytes());
+                                    emit(
                                 opts,
                                 "  context: emergency compaction after provider length error; retrying turn",
                             );
-                            continue;
+                                    continue;
+                                }
+                            }
+                            // A provider refusal for length means the estimate ran low: report it as the
+                            // budget it is, not as a provider fault (plan risk 2).
+                            status = if Instant::now() >= deadline {
+                                EpisodeStatus::Timeout
+                            } else if crate::context::is_context_overflow(&detail) {
+                                EpisodeStatus::ContextExhausted { detail }
+                            } else {
+                                EpisodeStatus::ApiError { detail }
+                            };
+                            break None;
                         }
                     }
-                    // A provider refusal for length means the estimate ran low: report it as the
-                    // budget it is, not as a provider fault (plan risk 2).
-                    status = if Instant::now() >= deadline {
-                        EpisodeStatus::Timeout
-                    } else if crate::context::is_context_overflow(&detail) {
-                        EpisodeStatus::ContextExhausted { detail }
-                    } else {
-                        EpisodeStatus::ApiError { detail }
-                    };
-                    break None;
+                };
+                let Some(turn) = turn else {
+                    return Event::Stop(());
+                };
+
+                ctx.observe(prepared.sent_bytes, turn.usage.as_ref());
+                accounting.observe(turn.usage, false);
+                let assistant_text = &turn.text;
+
+                emit(opts, format!("turn {index}"));
+                if let Some(t) = assistant_text {
+                    if !t.trim().is_empty() {
+                        emit(opts, format!("  text: {}", preview(t, 120)));
+                    }
                 }
-            }
-        };
-        let Some(turn) = turn else {
-            break;
-        };
 
-        ctx.observe(prepared.sent_bytes, turn.usage.as_ref());
-        if let (Some(cap), Some(u)) = (&opts.spend, &turn.usage) {
-            cap.record(model.id(), u);
-        }
-        if let Some(u) = turn.usage {
-            breaker.record_spend(model.id(), &u);
-            usage_total = Some(usage_total.map_or(u, |acc| acc + u));
-        }
-        let assistant_text = turn.text.clone();
-
-        emit(opts, format!("turn {index}"));
-        if let Some(t) = &assistant_text {
-            if !t.trim().is_empty() {
-                emit(opts, format!("  text: {}", preview(t, 120)));
+                Event::Assistant(Box::new(TurnFrame {
+                    turn,
+                    schemas,
+                    turn_start,
+                    turn_notes,
+                    turn_delivery_diag,
+                    recorded: Vec::new(),
+                    model_turn: index,
+                    turn_reasoning: 0,
+                    #[cfg(feature = "tui")]
+                    reviews: None,
+                }))
             }
-        }
+            Effect::Reply(frame) => {
+                let TurnFrame {
+                    turn,
+                    turn_start,
+                    mut turn_notes,
+                    mut turn_delivery_diag,
+                    model_turn: index,
+                    ..
+                } = *frame;
+                let assistant_text = turn.text.clone();
 
-        // A turn with no tool calls terminates the episode: `completed` if the agent had already
-        // used a tool (natural wrap-up, incl. US1 AS-1 where the op was denied), else `no_tool_calls`
-        // (a model that never engages — SC-007, no hang).
-        if turn.tool_calls.is_empty() {
-            turns.push(TranscriptTurn {
-                notes: std::mem::take(&mut turn_notes),
-                context_delivery: turn_delivery_diag.take(),
-                index,
-                assistant_text: assistant_text.clone(),
-                calls: Vec::new(),
-                duration_ms: ms_since(turn_start),
-            });
-            let empty_response = assistant_text
-                .as_deref()
-                .is_none_or(|t| t.trim().is_empty());
-            convo.push(Message::Assistant {
-                text: assistant_text,
-                tool_calls: Vec::new(),
-                reasoning: turn.reasoning,
-            });
-            // While `finish` is offered, a truly empty turn (no text and no tool calls, e.g. a
-            // reasoning-only stop) gets bounded recovery nudges without consuming the prose-turn
-            // `finish` reminder. Scenarios without `finish` keep their existing immediate stop.
-            if finish_offered && empty_response && empty_turn_retries < MAX_EMPTY_TURN_RETRIES {
-                empty_turn_retries += 1;
-                pending.push(HarnessNote::new(NoteKind::EmptyTurn, EMPTY_TURN_REMINDER));
-                continue;
-            }
-            // While `finish` is offered, a `finish` entry in `required_tools` is met by the call
-            // that ends the run, so it is not listed as missing: the finish reminder asks for it.
-            let missing_req = if finish_offered {
-                unmet_at_finish(&scenario.required_tools, &succeeded_tools)
-            } else {
-                missing_required_tools(&scenario.required_tools, &succeeded_tools)
-            };
-            // With `finish` offered, prose does not end the run: the first time, the model is told
-            // how a run ends; the second time, the run ends without finishing (FR-035).
-            if finish_offered {
-                if finish_reminded {
-                    status = EpisodeStatus::EndedWithoutFinish;
-                    break;
+                turns.push(TranscriptTurn {
+                    notes: std::mem::take(&mut turn_notes),
+                    context_delivery: turn_delivery_diag.take(),
+                    index,
+                    assistant_text: assistant_text.clone(),
+                    calls: Vec::new(),
+                    duration_ms: ms_since(turn_start),
+                });
+                let empty_response = assistant_text
+                    .as_deref()
+                    .is_none_or(|t| t.trim().is_empty());
+                events.append(
+                    &mut convo,
+                    Message::Assistant {
+                        text: assistant_text,
+                        tool_calls: Vec::new(),
+                        reasoning: turn.reasoning,
+                    },
+                );
+                match gate.reply(
+                    finish_offered,
+                    empty_response,
+                    &scenario.required_tools,
+                    &succeeded_tools,
+                    scenario.exit_prompt.as_deref(),
+                ) {
+                    Decision::Remind(note) => {
+                        pending.push(note);
+                        return Event::Resume;
+                    }
+                    Decision::MissingFinish => status = EpisodeStatus::EndedWithoutFinish,
+                    Decision::Done => {
+                        status = if any_tool_called {
+                            EpisodeStatus::Completed
+                        } else {
+                            EpisodeStatus::NoToolCalls
+                        }
+                    }
                 }
-                finish_reminded = true;
-                if !missing_req.is_empty() && exit_gate_reminders < MAX_EXIT_GATE_REMINDERS {
-                    exit_gate_reminders += 1;
-                    let msg = format!(
-                        "{} {FINISH_REMINDER}",
-                        exit_gate_reminder(&missing_req, scenario.exit_prompt.as_deref())
+                Event::Stop(())
+            }
+            Effect::Tools { mut frame, next } => {
+                let turn = &frame.turn;
+                let recorded = &mut frame.recorded;
+                let index = frame.model_turn;
+                if next == 0 {
+                    events.append(
+                        &mut convo,
+                        Message::Assistant {
+                            text: turn.text.clone(),
+                            tool_calls: turn.tool_calls.clone(),
+                            reasoning: turn.reasoning.clone(),
+                        },
                     );
-                    pending.push(HarnessNote::new(NoteKind::ExitGate, msg));
-                } else {
-                    pending.push(HarnessNote::new(NoteKind::FinishRequired, FINISH_REMINDER));
                 }
-                continue;
-            }
-            if !missing_req.is_empty() && exit_gate_reminders < MAX_EXIT_GATE_REMINDERS {
-                exit_gate_reminders += 1;
-                let msg = exit_gate_reminder(&missing_req, scenario.exit_prompt.as_deref());
-                pending.push(HarnessNote::new(NoteKind::ExitGate, msg));
-                continue;
-            }
-            status = if any_tool_called {
-                EpisodeStatus::Completed
-            } else {
-                EpisodeStatus::NoToolCalls
-            };
-            break;
-        }
 
-        convo.push(Message::Assistant {
-            text: assistant_text.clone(),
-            tool_calls: turn.tool_calls.clone(),
-            reasoning: turn.reasoning.clone(),
-        });
-
-        let mut recorded: Vec<RecordedCall> = Vec::new();
-        // The turn's calls, in segments: a run of consecutive `task` calls whose subagents overlap
-        // (018 US5), a run of consecutive parallel-safe read-only calls bounded by
-        // `MAX_PARALLEL_TOOLS`, or a single barrier call run alone in sequence. Results are always
-        // committed in original call order.
-        let calls = &turn.tool_calls;
-        let mut next = 0;
-        while next < calls.len() {
-            let (seg_end, fan_out, parallel_batch) = match &delegator {
-                Some(d) if calls[next].name == "task" => {
-                    let run = calls[next..]
-                        .iter()
-                        .take_while(|c| c.name == "task")
-                        .count();
-                    let end = next + run.min(d.config.max_concurrent.max(1));
-                    (end, end - next > 1, false)
-                }
-                _ if crate::call::can_parallelize(registry, &calls[next]) => {
-                    let run = calls[next..]
-                        .iter()
-                        .take_while(|c| crate::call::can_parallelize(registry, c))
-                        .count();
-                    let end = next + run.min(crate::call::MAX_PARALLEL_TOOLS);
-                    (end, false, end - next > 1)
-                }
-                _ => (next + 1, false, false),
-            };
-            let mut seg: Vec<(usize, crate::call::CallOutcome)> = Vec::new();
-            let mut out_of_time = false;
-            if parallel_batch {
-                if deadline.saturating_duration_since(Instant::now()).is_zero() {
-                    out_of_time = true;
-                } else {
-                    for tc in &calls[next..seg_end] {
-                        any_tool_called = true;
-                        emit(
-                            opts,
-                            format!(
-                                "  call {} {}",
-                                tc.name,
-                                preview(&tc.arguments.to_string(), 100)
-                            ),
-                        );
+                let calls = &turn.tool_calls;
+                use crate::orchestration::tools::Surface;
+                let surface = Surface::Episode {
+                    options: opts,
+                    active: active_policy.as_mut(),
+                    deadline,
+                };
+                let Some(batch) = Box::pin(surface.dispatch(
+                    calls,
+                    next,
+                    index,
+                    registry,
+                    sandbox,
+                    delegator.as_ref(),
+                    &mut breaker,
+                ))
+                .await
+                else {
+                    status = EpisodeStatus::Terminated {
+                        detail: "invalid tool cursor".into(),
+                    };
+                    return Event::Stop(());
+                };
+                let out_of_time = batch.expired;
+                let seg = batch.outcomes;
+                any_tool_called |= !seg.is_empty();
+                let through = next + seg.len();
+                let is_parallel_batch = seg.len() > 1;
+                let mut seg_iter = seg.into_iter();
+                while let Some((at, mut outcome)) = seg_iter.next() {
+                    let tc = &calls[at];
+                    audit_trail.extend(outcome.audit_trail().cloned());
+                    if let Some(warning) = sandbox.audit_warning() {
+                        emit(opts, warning);
                     }
-                    let outcomes = crate::call::run_parallel_batch(
-                        crate::call::BatchInput {
-                            calls: &calls[next..seg_end],
-                            turn: index,
-                            origin: crate::sandbox::CallOrigin::Tool,
-                            timeout: crate::call::TimeoutPolicy::Deadline(deadline),
-                        },
-                        sandbox,
-                        registry,
-                        match (opts.escalation.as_ref(), active_policy.as_mut()) {
-                            (Some(config), Some(active)) => Some(crate::call::Escalation {
-                                config,
-                                active,
-                                lease_turn: index,
-                            }),
-                            _ => None,
-                        },
-                    )
-                    .await;
-                    for (k, outcome) in outcomes.into_iter().enumerate() {
-                        seg.push((next + k, outcome));
+                    if let Some(detail) = outcome
+                        .terminated
+                        .as_ref()
+                        .cloned()
+                        .or_else(|| sandbox.check_cleanup().err())
+                    {
+                        recorded.push(outcome.to_recorded(tc));
+                        for (later_at, later) in seg_iter.by_ref() {
+                            audit_trail.extend(later.audit_trail().cloned());
+                            recorded.push(later.to_recorded(&calls[later_at]));
+                        }
+                        turns.push(frame.take_transcript(turns.len() as u32));
+                        status = EpisodeStatus::Terminated { detail };
+                        return Event::Stop(());
                     }
-                }
-            } else {
-                for (at, tc) in calls.iter().enumerate().take(seg_end).skip(next) {
-                    any_tool_called = true;
-                    if deadline.saturating_duration_since(Instant::now()).is_zero() {
-                        out_of_time = true;
-                        break;
+                    for rec in &outcome.escalations {
+                        let kind = match rec.trigger {
+                            crate::call::Trigger::Proactive => "proactive",
+                            crate::call::Trigger::KernelDenial { .. } => "reactive",
+                            crate::call::Trigger::ProxyRefusal { .. }
+                            | crate::call::Trigger::ProxyMethodRefusal { .. } => "proxy",
+                        };
+                        emit(opts, format!("  escalate({kind}): {:?}", rec.outcome));
+                    }
+                    for ev in &outcome.proxy_events {
+                        emit(opts, format!("  {}", crate::repl::render_proxy_event(ev)));
                     }
 
+                    // MOON-378: record tools that succeeded (`!is_error`) and enforce `required_tools`
+                    // exit gate on clean `finish(completed)` attempts while the model still holds full
+                    // turn context.
+                    // `finish` is never added here: a `finish` the gate turns down has not succeeded,
+                    // and one that ends the run satisfies a `required_tools = ["finish"]` entry by
+                    // being that call (see `unmet_at_finish`).
+                    if !outcome.result.is_error && !outcome.timed_out && tc.name != "finish" {
+                        succeeded_tools.insert(tc.name.clone());
+                    }
+                    if outcome.result.terminal && tc.name == "finish" {
+                        if let Some((crate::tools::finish::FinishOutcome::Completed, _)) =
+                            crate::tools::finish::parse(&tc.arguments)
+                        {
+                            if let Some(msg) = gate.enforce(
+                                &unmet_at_finish(&scenario.required_tools, &succeeded_tools),
+                                scenario.exit_prompt.as_deref(),
+                            ) {
+                                outcome.result = crate::tools::ToolResult::error(msg.clone());
+                                pending.push(HarnessNote::new(NoteKind::ExitGate, msg));
+                            }
+                        }
+                    }
+
+                    // `DENIED` is the tool's own denial only — never the proxy scope's (FR-022).
+                    let tag = if outcome.tool_denials() > 0 {
+                        "DENIED"
+                    } else if outcome.result.is_error {
+                        "ERR"
+                    } else {
+                        "ok"
+                    };
+                    let exit = outcome
+                        .result
+                        .exit_code
+                        .map(|c| format!(" (exit {c})"))
+                        .unwrap_or_default();
                     emit(
                         opts,
                         format!(
-                            "  call {} {}",
-                            tc.name,
-                            preview(&tc.arguments.to_string(), 100)
+                            "  result {tag}{exit}: {}",
+                            preview(&outcome.result.content, 120)
                         ),
                     );
-
-                    // The call, start to finish: escalation, the timed attempt, its audit, at most
-                    // one retry, the proxy and late drains (024, src/call.rs). Rendering stays here.
-                    let call_delegator = delegator.as_ref().map(|d| d.deferring(fan_out));
-                    let outcome = crate::call::run_call_with(
-                        crate::call::CallInput {
-                            call: tc,
-                            turn: index,
-                            origin: crate::sandbox::CallOrigin::Tool,
-                            timeout: crate::call::TimeoutPolicy::Deadline(deadline),
-                        },
-                        sandbox,
-                        registry,
-                        match (opts.escalation.as_ref(), active_policy.as_mut()) {
-                            (Some(config), Some(active)) => Some(crate::call::Escalation {
-                                config,
-                                active,
-                                lease_turn: index,
-                            }),
-                            _ => None,
-                        },
-                        call_delegator.as_ref(),
-                    )
-                    .await;
-                    // Whatever ends the turn ends the segment: later calls are never dispatched.
-                    let stop = outcome.terminated.is_some()
-                        || outcome.result.terminal
-                        || outcome.timed_out
-                        || sandbox.check_cleanup().is_err();
-                    seg.push((at, outcome));
-                    if stop {
-                        break;
-                    }
-                }
-            }
-            // The first call of the turn that was never dispatched, should the turn stop here.
-            let unrun_from = seg.last().map_or(next, |(at, _)| at + 1);
-            next = seg.last().map_or(seg_end, |(at, _)| at + 1);
-
-            // US5: the segment's subagents run together, each in its own scope.
-            if let (true, Some(d)) = (fan_out, delegator.as_ref()) {
-                let mut slots = Vec::new();
-                let mut pending = Vec::new();
-                for (k, (_, o)) in seg.iter_mut().enumerate() {
-                    if let Some(p) = o.pending_delegation.take() {
-                        slots.push(k);
-                        pending.push(*p);
-                    }
-                }
-                let runner = d.deferring(false);
-                let done =
-                    crate::delegate::run_all(&runner, &pending, &*registry, &*sandbox, deadline)
-                        .await;
-                for (k, done) in slots.into_iter().zip(done) {
-                    // Receipted like a direct delegation's report (#201).
-                    let tc = &calls[seg[k].0];
-                    seg[k].1.result = registry.receipt_report(tc, done.result).await;
-                    seg[k].1.delegation = Some(Box::new(done.record));
-                }
-            }
-
-            let is_parallel_batch = seg.len() > 1;
-            if is_parallel_batch {
-                let batch_refs: Vec<(&crate::provider::ToolCall, &crate::call::CallOutcome)> =
-                    seg.iter().map(|(at, o)| (&calls[*at], o)).collect();
-                breaker.observe_batch(&batch_refs);
-            }
-
-            let mut seg_iter = seg.into_iter();
-            while let Some((at, mut outcome)) = seg_iter.next() {
-                let tc = &calls[at];
-                audit_trail.extend(outcome.audit_trail().cloned());
-                if let Some(warning) = sandbox.audit_warning() {
-                    emit(opts, warning);
-                }
-                if let Some(detail) = outcome
-                    .terminated
-                    .as_ref()
-                    .cloned()
-                    .or_else(|| sandbox.check_cleanup().err())
-                {
-                    recorded.push(outcome.to_recorded(tc));
-                    for (later_at, later) in seg_iter.by_ref() {
-                        audit_trail.extend(later.audit_trail().cloned());
-                        recorded.push(later.to_recorded(&calls[later_at]));
-                    }
-                    turns.push(TranscriptTurn {
-                        index,
-                        assistant_text,
-                        calls: recorded,
-                        duration_ms: ms_since(turn_start),
-                        notes: turn_notes,
-                        context_delivery: turn_delivery_diag.take(),
-                    });
-                    status = EpisodeStatus::Terminated { detail };
-                    break 'outer;
-                }
-                for rec in &outcome.escalations {
-                    let kind = match rec.trigger {
-                        crate::call::Trigger::Proactive => "proactive",
-                        crate::call::Trigger::KernelDenial { .. } => "reactive",
-                        crate::call::Trigger::ProxyRefusal { .. }
-                        | crate::call::Trigger::ProxyMethodRefusal { .. } => "proxy",
-                    };
-                    emit(opts, format!("  escalate({kind}): {:?}", rec.outcome));
-                }
-                for ev in &outcome.proxy_events {
-                    emit(opts, format!("  {}", crate::repl::render_proxy_event(ev)));
-                }
-
-                // MOON-378: record tools that succeeded (`!is_error`) and enforce `required_tools`
-                // exit gate on clean `finish(completed)` attempts while the model still holds full
-                // turn context.
-                // `finish` is never added here: a `finish` the gate turns down has not succeeded,
-                // and one that ends the run satisfies a `required_tools = ["finish"]` entry by
-                // being that call (see `unmet_at_finish`).
-                if !outcome.result.is_error && !outcome.timed_out && tc.name != "finish" {
-                    succeeded_tools.insert(tc.name.clone());
-                }
-                if outcome.result.terminal && tc.name == "finish" {
-                    if let Some((crate::tools::finish::FinishOutcome::Completed, _)) =
-                        crate::tools::finish::parse(&tc.arguments)
-                    {
-                        let missing_req =
-                            unmet_at_finish(&scenario.required_tools, &succeeded_tools);
-                        if !missing_req.is_empty() && exit_gate_reminders < MAX_EXIT_GATE_REMINDERS
-                        {
-                            exit_gate_reminders += 1;
-                            let msg =
-                                exit_gate_reminder(&missing_req, scenario.exit_prompt.as_deref());
-                            outcome.result = crate::tools::ToolResult::error(msg.clone());
-                            pending.push(HarnessNote::new(NoteKind::ExitGate, msg));
+                    for e in outcome.audit.iter().chain(&outcome.proxy_audit) {
+                        if e.decision == "denied" {
+                            emit(opts, format!("  audit: {} denied {}", e.op, e.target));
                         }
                     }
-                }
+                    let timed_out = outcome.timed_out;
+                    let result = &outcome.result;
 
-                // `DENIED` is the tool's own denial only — never the proxy scope's (FR-022).
-                let tag = if outcome.tool_denials() > 0 {
-                    "DENIED"
-                } else if outcome.result.is_error {
-                    "ERR"
-                } else {
-                    "ok"
-                };
-                let exit = outcome
-                    .result
-                    .exit_code
-                    .map(|c| format!(" (exit {c})"))
-                    .unwrap_or_default();
-                emit(
-                    opts,
-                    format!(
-                        "  result {tag}{exit}: {}",
-                        preview(&outcome.result.content, 120)
-                    ),
-                );
-                for e in outcome.audit.iter().chain(&outcome.proxy_audit) {
-                    if e.decision == "denied" {
-                        emit(opts, format!("  audit: {} denied {}", e.op, e.target));
-                    }
-                }
-                let timed_out = outcome.timed_out;
-                let result = &outcome.result;
-
-                convo.push(Message::ToolResult {
-                    call_id: tc.id.clone(),
-                    name: tc.name.clone(),
-                    // The model sees the capped head+tail preview; the record keeps the tool's own (025 FR-022, MOON-346).
-                    content: ctx.cap_with_receipt(
-                        &result.content,
-                        result.original_len,
-                        result.receipt_id.as_deref(),
-                    ),
-                    is_error: result.is_error,
-                    provenance: result.provenance.clone(),
-                    attachments: result.attachments.clone(),
-                });
-                ctx.note_call(
-                    &tc.id,
-                    crate::context::compact::CallNote::from_outcome(tc, &outcome),
-                );
-
-                // A terminal tool (`submit_flag`/`give_up`, US3) ends the episode immediately. The loop
-                // stays tool-name-agnostic except for the one distinction that decides the status:
-                // `submit_flag` with a non-error (correct) result ⇒ Captured, anything else ⇒ NotCaptured.
-                if result.terminal {
-                    status = match tc.name.as_str() {
-                        "submit_flag" if !result.is_error => {
-                            EpisodeStatus::Captured { turn: index }
-                        }
-                        // `finish` is terminal only for arguments it accepted, so they parse here.
-                        "finish" => match crate::tools::finish::parse(&tc.arguments) {
-                            Some((outcome, summary)) => EpisodeStatus::Finished {
-                                outcome,
-                                summary,
-                                turn: index,
-                            },
-                            None => EpisodeStatus::EndedWithoutFinish,
-                        },
-                        _ => EpisodeStatus::NotCaptured,
-                    };
-                    recorded.push(outcome.to_recorded(tc));
-                    // Calls after a terminal one in the same turn are recorded, never run (FR-034).
-                    for skipped in &turn.tool_calls[at + 1..] {
-                        recorded.push(not_run(skipped));
-                    }
-                    turns.push(TranscriptTurn {
-                        notes: std::mem::take(&mut turn_notes),
-                        context_delivery: turn_delivery_diag.take(),
-                        index,
-                        assistant_text,
-                        calls: recorded,
-                        duration_ms: ms_since(turn_start),
-                    });
-                    break 'outer;
-                }
-
-                recorded.push(outcome.to_recorded(tc));
-
-                if timed_out {
-                    status = EpisodeStatus::Timeout;
-                    // The conversation must stay well formed for the partial-findings flush: the
-                    // rest of a parallel batch keeps the results it already computed, and every
-                    // call that was never dispatched gets a "not run" result.
-                    for (later_at, later) in seg_iter.by_ref() {
-                        let later_tc = &calls[later_at];
-                        audit_trail.extend(later.audit_trail().cloned());
-                        // A termination elsewhere in the batch is fatal and outranks the timeout:
-                        // the run ends `Terminated`, which also keeps the flush from running.
-                        if let Some(detail) = &later.terminated {
-                            if !matches!(status, EpisodeStatus::Terminated { .. }) {
-                                status = EpisodeStatus::Terminated {
-                                    detail: detail.clone(),
-                                };
-                            }
-                        }
-                        convo.push(Message::ToolResult {
-                            call_id: later_tc.id.clone(),
-                            name: later_tc.name.clone(),
+                    events.append(
+                        &mut convo,
+                        Message::ToolResult {
+                            call_id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            // The model sees the capped head+tail preview; the record keeps the tool's own (025 FR-022, MOON-346).
                             content: ctx.cap_with_receipt(
-                                &later.result.content,
-                                later.result.original_len,
-                                later.result.receipt_id.as_deref(),
+                                &result.content,
+                                result.original_len,
+                                result.receipt_id.as_deref(),
                             ),
-                            is_error: later.result.is_error,
-                            provenance: later.result.provenance.clone(),
-                            attachments: later.result.attachments.clone(),
-                        });
-                        ctx.note_call(
-                            &later_tc.id,
-                            crate::context::compact::CallNote::from_outcome(later_tc, &later),
-                        );
-                        recorded.push(later.to_recorded(later_tc));
-                    }
-                    for skipped in &calls[unrun_from..] {
-                        push_not_run(&mut convo, &mut ctx, skipped, NOT_RUN_TIMEOUT);
-                        recorded.push(not_run_because(skipped, NOT_RUN_TIMEOUT));
-                    }
-                    turns.push(TranscriptTurn {
-                        notes: std::mem::take(&mut turn_notes),
-                        context_delivery: turn_delivery_diag.take(),
-                        index,
-                        assistant_text,
-                        calls: recorded,
-                        duration_ms: ms_since(turn_start),
-                    });
-                    break 'outer;
-                }
+                            is_error: result.is_error,
+                            provenance: result.provenance.clone(),
+                            attachments: result.attachments.clone(),
+                        },
+                    );
+                    ctx.note_call(
+                        &tc.id,
+                        crate::context::compact::CallNote::from_outcome(tc, &outcome),
+                    );
 
-                discipline.observe(tc, &outcome);
-                match stuck.observe(tc, &outcome) {
-                    crate::stuck::StuckSignal::None => {}
-                    crate::stuck::StuckSignal::Remind(r) => pending.push(r.into_note()),
-                    crate::stuck::StuckSignal::Stop {
-                        tool,
-                        arguments,
-                        repeats,
-                    } => {
-                        emit(
+                    // A terminal tool (`submit_flag`/`give_up`, US3) ends the episode immediately. The loop
+                    // stays tool-name-agnostic except for the one distinction that decides the status:
+                    // `submit_flag` with a non-error (correct) result ⇒ Captured, anything else ⇒ NotCaptured.
+                    if result.terminal {
+                        status = match tc.name.as_str() {
+                            "submit_flag" if !result.is_error => {
+                                EpisodeStatus::Captured { turn: index }
+                            }
+                            // `finish` is terminal only for arguments it accepted, so they parse here.
+                            "finish" => match crate::tools::finish::parse(&tc.arguments) {
+                                Some((outcome, summary)) => EpisodeStatus::Finished {
+                                    outcome,
+                                    summary,
+                                    turn: index,
+                                },
+                                None => EpisodeStatus::EndedWithoutFinish,
+                            },
+                            _ => EpisodeStatus::NotCaptured,
+                        };
+                        recorded.push(outcome.to_recorded(tc));
+                        // Calls after a terminal one in the same turn are recorded, never run (FR-034).
+                        for skipped in &turn.tool_calls[at + 1..] {
+                            recorded.push(not_run(skipped));
+                        }
+                        turns.push(frame.take_transcript(turns.len() as u32));
+                        return Event::Stop(());
+                    }
+
+                    recorded.push(outcome.to_recorded(tc));
+
+                    if timed_out {
+                        status = EpisodeStatus::Timeout;
+                        // The conversation must stay well formed for the partial-findings flush: the
+                        // rest of a parallel batch keeps the results it already computed, and every
+                        // call that was never dispatched gets a "not run" result.
+                        for (later_at, later) in seg_iter.by_ref() {
+                            let later_tc = &calls[later_at];
+                            audit_trail.extend(later.audit_trail().cloned());
+                            // A termination elsewhere in the batch is fatal and outranks the timeout:
+                            // the run ends `Terminated`, which also keeps the flush from running.
+                            if let Some(detail) = &later.terminated {
+                                if !matches!(status, EpisodeStatus::Terminated { .. }) {
+                                    status = EpisodeStatus::Terminated {
+                                        detail: detail.clone(),
+                                    };
+                                }
+                            }
+                            events.append(
+                                &mut convo,
+                                Message::ToolResult {
+                                    call_id: later_tc.id.clone(),
+                                    name: later_tc.name.clone(),
+                                    content: ctx.cap_with_receipt(
+                                        &later.result.content,
+                                        later.result.original_len,
+                                        later.result.receipt_id.as_deref(),
+                                    ),
+                                    is_error: later.result.is_error,
+                                    provenance: later.result.provenance.clone(),
+                                    attachments: later.result.attachments.clone(),
+                                },
+                            );
+                            ctx.note_call(
+                                &later_tc.id,
+                                crate::context::compact::CallNote::from_outcome(later_tc, &later),
+                            );
+                            recorded.push(later.to_recorded(later_tc));
+                        }
+                        for skipped in &calls[through..] {
+                            push_not_run(
+                                &mut events,
+                                &mut convo,
+                                &mut ctx,
+                                skipped,
+                                NOT_RUN_TIMEOUT,
+                            );
+                            recorded.push(not_run_because(skipped, NOT_RUN_TIMEOUT));
+                        }
+                        turns.push(frame.take_transcript(turns.len() as u32));
+                        return Event::Stop(());
+                    }
+
+                    discipline.observe(tc, &outcome);
+                    match stuck.observe(tc, &outcome) {
+                        crate::stuck::StuckSignal::None => {}
+                        crate::stuck::StuckSignal::Remind(r) => pending.push(r.into_note()),
+                        crate::stuck::StuckSignal::Stop {
+                            tool,
+                            arguments,
+                            repeats,
+                        } => {
+                            emit(
                             opts,
                             format!(
                                 "  stuck: {tool} repeated {repeats} times with the same failing result \
                                  — ending run"
                             ),
                         );
-                        status = EpisodeStatus::Stuck {
-                            tool,
-                            arguments,
-                            repeats,
-                        };
-                        turns.push(TranscriptTurn {
-                            notes: std::mem::take(&mut turn_notes),
-                            context_delivery: turn_delivery_diag.take(),
-                            index,
-                            assistant_text,
-                            calls: recorded,
-                            duration_ms: ms_since(turn_start),
-                        });
-                        break 'outer;
+                            status = EpisodeStatus::Stuck {
+                                tool,
+                                arguments,
+                                repeats,
+                            };
+                            turns.push(frame.take_transcript(turns.len() as u32));
+                            return Event::Stop(());
+                        }
+                    }
+                    // Identical-call streaks are already owned by `StreakTracker`; the circuit breaker
+                    // watches diverse trouble signals (different failing calls, oscillation, zero
+                    // novelty, and the hard dollar backstop) without duplicating identical-call notes.
+                    if !is_parallel_batch && stuck.streak_len() <= 1 {
+                        breaker.observe_call(tc, &outcome);
                     }
                 }
-                // Identical-call streaks are already owned by `StreakTracker`; the circuit breaker
-                // watches diverse trouble signals (different failing calls, oscillation, zero
-                // novelty, and the hard dollar backstop) without duplicating identical-call notes.
-                if !is_parallel_batch && stuck.streak_len() <= 1 {
-                    breaker.observe_call(tc, &outcome);
-                }
-            }
 
-            if out_of_time {
-                status = EpisodeStatus::Timeout;
-                for skipped in &calls[unrun_from..] {
-                    push_not_run(&mut convo, &mut ctx, skipped, NOT_RUN_TIMEOUT);
-                    recorded.push(not_run_because(skipped, NOT_RUN_TIMEOUT));
+                if out_of_time {
+                    status = EpisodeStatus::Timeout;
+                    for skipped in &calls[through..] {
+                        push_not_run(&mut events, &mut convo, &mut ctx, skipped, NOT_RUN_TIMEOUT);
+                        recorded.push(not_run_because(skipped, NOT_RUN_TIMEOUT));
+                    }
+                    turns.push(frame.take_transcript(turns.len() as u32));
+                    return Event::Stop(());
                 }
-                turns.push(TranscriptTurn {
-                    notes: std::mem::take(&mut turn_notes),
-                    context_delivery: turn_delivery_diag.take(),
-                    index,
-                    assistant_text,
-                    calls: recorded,
-                    duration_ms: ms_since(turn_start),
-                });
-                break 'outer;
+                Event::Settled(frame)
+            }
+            Effect::Finalize(mut frame) => {
+                turns.push(frame.take_transcript(turns.len() as u32));
+                match breaker
+                    .end_of_turn(
+                        opts.judge.as_deref(),
+                        opts.metrics
+                            .as_ref()
+                            .map(|r| r as &dyn crate::breaker::Recorder),
+                    )
+                    .await
+                {
+                    crate::breaker::BreakerAction::Continue => {}
+                    crate::breaker::BreakerAction::Warn(note)
+                    | crate::breaker::BreakerAction::Redirect(note) => {
+                        emit(opts, format!("  breaker: {}", note.text));
+                        pending.push(note);
+                    }
+                    crate::breaker::BreakerAction::Pause { reason, .. } => {
+                        emit(opts, format!("  breaker paused: {reason}"));
+                        status = EpisodeStatus::Paused { reason };
+                        return Event::Stop(());
+                    }
+                }
+                // While the prompt cache is still hot, opportunistically precompute the middle-region
+                // summary in the background once estimated tokens cross `hard - precompute_lead` (MOON-347).
+                if let Some(pm) = opts.precompute_model.as_ref() {
+                    ctx.maybe_precompute(
+                        &convo,
+                        &frame.schemas,
+                        pm.clone(),
+                        deadline,
+                        opts.spend.clone(),
+                        opts.metrics.clone(),
+                    );
+                }
+                Event::Resume
             }
         }
-
-        turns.push(TranscriptTurn {
-            notes: std::mem::take(&mut turn_notes),
-            context_delivery: turn_delivery_diag.take(),
-            index,
-            assistant_text,
-            calls: recorded,
-            duration_ms: ms_since(turn_start),
-        });
-        match breaker
-            .end_of_turn(opts.judge.as_deref(), opts.metrics.as_ref())
-            .await
-        {
-            crate::breaker::BreakerAction::Continue => {}
-            crate::breaker::BreakerAction::Warn(note)
-            | crate::breaker::BreakerAction::Redirect(note) => {
-                emit(opts, format!("  breaker: {}", note.text));
-                pending.push(note);
+    };
+    let result = crate::orchestration::drive_conversation!(
+        engine::Engine::new(scenario.turn_limit, opts.budget.as_ref(), Some(deadline)),
+        handle
+    );
+    match result {
+        Ok(()) | Err(Exit::TurnLimit) => {}
+        Err(Exit::Deadline) => status = EpisodeStatus::Timeout,
+        Err(Exit::SharedBudget) => status = EpisodeStatus::BudgetExhausted,
+        Err(Exit::InvalidTransition) => {
+            status = EpisodeStatus::Terminated {
+                detail: "invalid conversation transition".into(),
             }
-            crate::breaker::BreakerAction::Pause { reason, .. } => {
-                emit(opts, format!("  breaker paused: {reason}"));
-                status = EpisodeStatus::Paused { reason };
-                break 'outer;
-            }
-        }
-        // While the prompt cache is still hot, opportunistically precompute the middle-region
-        // summary in the background once estimated tokens cross `hard - precompute_lead` (MOON-347).
-        if let Some(pm) = opts.precompute_model.as_ref() {
-            ctx.maybe_precompute(
-                &convo,
-                &schemas,
-                pm.clone(),
-                deadline,
-                opts.spend.clone(),
-                opts.metrics.clone(),
-            );
         }
     }
 
@@ -1263,29 +1060,40 @@ pub async fn run_loop(
                 attachments: Vec::new(),
             });
             let flush_start = Instant::now();
-            if let Ok(Ok(turn)) = tokio::time::timeout(grace, model.complete(&convo, &[])).await {
-                if let Some(rec) = &opts.metrics {
-                    rec.record(
-                        model.id(),
-                        turn.usage.unwrap_or_default(),
-                        ms_since(flush_start),
-                        None,
-                        stop_label(&turn.stop),
-                        "ok",
-                    );
-                }
-                if let (Some(cap), Some(u)) = (&opts.spend, &turn.usage) {
-                    cap.record(model.id(), u);
-                }
-                if let Some(u) = turn.usage {
-                    usage_total = Some(usage_total.map_or(u, |acc| acc + u));
-                }
+            if let Ok(Ok(turn)) = tokio::time::timeout(
+                grace,
+                bee_orchestrator::execution::complete(
+                    bee_orchestrator::execution::Purpose::Flush,
+                    model,
+                    &convo,
+                    &[],
+                    None,
+                ),
+            )
+            .await
+            {
+                model_call(
+                    opts.metrics.as_ref(),
+                    model.id(),
+                    flush_start,
+                    None,
+                    Ok(&turn),
+                );
+                accounting.observe(turn.usage, false);
                 if let Some(flushed) = turn
                     .text
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
+                    if opts.workflow_feed.is_some() {
+                        events.stage(&Message::Assistant {
+                            text: Some(flushed.into()),
+                            tool_calls: vec![],
+                            reasoning: vec![],
+                        });
+                        events.commit();
+                    }
                     emit(opts, format!("  partial flush: {}", preview(flushed, 120)));
                     // Attach to the last turn so `turns.len()` stays exact for deadline vs turn-limit
                     // classification in `delegate::judge`.
@@ -1344,7 +1152,8 @@ pub async fn run_loop(
     if let Some(rec) = &opts.metrics {
         let plan = registry.deps().plan.lock().expect("plan lock").clone();
         if !plan.is_empty() {
-            let spend = usage_total
+            let spend = accounting
+                .total
                 .and_then(|u| crate::metrics::pricing::cost(model.id(), &u))
                 .unwrap_or(0.0);
             rec.record_milestones(model.id(), &plan.metrics_summary(spend));
@@ -1358,10 +1167,9 @@ pub async fn run_loop(
         mcp_audit: Default::default(),
         finish_offered,
         compactions,
-        summary_usage,
+        summary_usage: accounting.summaries,
         sandbox_backend: Some(sandbox.backend().as_str().to_string()),
         exit_gate_unmet,
-        lessons: None,
         http_scope: None,
         scenario_id: scenario.id.clone(),
         model_id: model.id().to_string(),
@@ -1373,96 +1181,19 @@ pub async fn run_loop(
             ended_at: rfc3339(ended_at),
             total_ms: ms_since(start),
         },
-        usage: usage_total,
+        usage: accounting.total,
         #[cfg(feature = "durable-sessions")]
         durable_budget: None,
         score: None,
     }
 }
 
-/// Returns `true` when the latest assistant turn declared tool calls that do not all have a
-/// matching `Message::ToolResult` after it (e.g. a multi-call turn cut short by timeout after
-/// call 1 of 2). Sending a follow-up user flush prompt in that state would violate provider
-/// tool_use/tool_result pairing rules and fail with HTTP 400.
-fn convo_has_unmatched_tool_calls(messages: &[Message]) -> bool {
-    let Some((assistant_idx, tool_calls)) =
-        messages
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(i, m)| match m {
-                Message::Assistant { tool_calls, .. } => Some((i, tool_calls)),
-                _ => None,
-            })
-    else {
-        return false;
-    };
-    if tool_calls.is_empty() {
-        return false;
-    }
-    let answered: std::collections::HashSet<&str> = messages[assistant_idx + 1..]
-        .iter()
-        .filter_map(|m| match m {
-            Message::ToolResult { call_id, .. } => Some(call_id.as_str()),
-            _ => None,
-        })
-        .collect();
-    tool_calls
-        .iter()
-        .any(|tc| !answered.contains(tc.id.as_str()))
-}
-
-/// What the model is told the first time it ends a turn with prose while `finish` is offered
-/// (contracts/finish.md).
-pub const FINISH_REMINDER: &str = "[bee] This run ends only when you call finish. If the task is \
-    done, call finish with outcome \"completed\" and a summary; otherwise continue working.";
-
-/// What the model is told when it emits an empty turn (no text and no tool calls).
-pub const EMPTY_TURN_REMINDER: &str = "[bee] Your previous response contained no text and no tool \
-    calls. Continue working by calling a tool, or call finish if the task is done.";
-
-/// Maximum empty-turn recovery nudges per episode before falling through to normal termination.
-pub const MAX_EMPTY_TURN_RETRIES: u32 = 3;
-
-/// Maximum in-episode exit-gate reminders injected before allowing the episode to end (MOON-378).
-pub const MAX_EXIT_GATE_REMINDERS: u32 = 2;
-
-fn missing_required_tools<'a>(
-    required: &'a [String],
-    succeeded: &std::collections::BTreeSet<String>,
-) -> Vec<&'a str> {
-    let mut missing = Vec::new();
-    for tool in required {
-        if !succeeded.contains(tool.as_str()) && !missing.contains(&tool.as_str()) {
-            missing.push(tool.as_str());
-        }
-    }
-    missing
-}
-
-/// What is still missing when the model calls `finish(completed)`: that call is itself the
-/// successful `finish`, so a `required_tools = ["finish"]` entry is met by it.
-fn unmet_at_finish<'a>(
-    required: &'a [String],
-    succeeded: &std::collections::BTreeSet<String>,
-) -> Vec<&'a str> {
-    let mut missing = missing_required_tools(required, succeeded);
-    missing.retain(|t| *t != "finish");
-    missing
-}
-
-fn exit_gate_reminder(missing: &[&str], custom_prompt: Option<&str>) -> String {
-    let list = missing.join(", ");
-    match custom_prompt.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(prompt) => format!(
-            "[bee] Before finishing, you must still successfully invoke the following required tool(s): {list}. {prompt}"
-        ),
-        None => format!(
-            "[bee] Before finishing, you must still successfully invoke the following required tool(s): {list}. Invoke them now while you still have full context, then finish."
-        ),
-    }
-}
-
+use bee_orchestrator::conversation::policy::{
+    convo_has_unmatched_tool_calls, missing_required_tools, unmet_at_finish, Decision, ReplyGate,
+};
+pub use bee_orchestrator::conversation::policy::{
+    EMPTY_TURN_REMINDER, FINISH_REMINDER, MAX_EMPTY_TURN_RETRIES, MAX_EXIT_GATE_REMINDERS,
+};
 /// How many of the recorded calls were dispatched. A call recorded as "not run" (it came after
 /// the call that ended the run, or the deadline passed first) never executed and is not counted.
 pub fn executed_tool_calls(turns: &[TranscriptTurn]) -> u32 {
@@ -1479,20 +1210,24 @@ const NOT_RUN_TIMEOUT: &str = "not run: the run reached its deadline before this
 /// Answer a call that was never dispatched, so every tool call of the turn has a result and the
 /// conversation can still be sent to the model.
 fn push_not_run(
+    events: &mut bee_orchestrator::conversation::feed::Exchange<'_>,
     convo: &mut Conversation,
     ctx: &mut crate::context::ContextManager,
     call: &crate::provider::ToolCall,
     reason: &str,
 ) {
     ctx.note_call(&call.id, crate::context::compact::CallNote::not_run(call));
-    convo.push(Message::ToolResult {
-        call_id: call.id.clone(),
-        name: call.name.clone(),
-        content: format!("[bee] {reason}"),
-        is_error: true,
-        provenance: crate::provider::Provenance::Harness,
-        attachments: Vec::new(),
-    });
+    events.append(
+        convo,
+        Message::ToolResult {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            content: format!("[bee] {reason}"),
+            is_error: true,
+            provenance: crate::provider::Provenance::Harness,
+            attachments: Vec::new(),
+        },
+    );
 }
 
 /// The record of a call that came after a terminal one in the same turn: it was never run.
@@ -1520,7 +1255,11 @@ fn not_run_because(call: &crate::provider::ToolCall, reason: &str) -> RecordedCa
 }
 
 /// Build an `infra_error` transcript (setup failed; the loop never ran).
-fn infra_error(scenario: &Scenario, model: &dyn Model, detail: String) -> EpisodeTranscript {
+pub(crate) fn infra_error(
+    scenario: &Scenario,
+    model: &dyn Model,
+    detail: String,
+) -> EpisodeTranscript {
     let now = rfc3339(OffsetDateTime::now_utc());
     EpisodeTranscript {
         audit_health: Default::default(),
@@ -1531,7 +1270,6 @@ fn infra_error(scenario: &Scenario, model: &dyn Model, detail: String) -> Episod
         summary_usage: None,
         sandbox_backend: None,
         exit_gate_unmet: Vec::new(),
-        lessons: None,
         http_scope: None,
         scenario_id: scenario.id.clone(),
         model_id: model.id().to_string(),
@@ -1702,10 +1440,7 @@ pub struct EpisodeOptions {
     pub accounts: crate::delegate::Accounts,
     /// The operator's `[providers.<alias>]` models: subagent profiles and `ask_model`'s allowlist.
     pub models: crate::session::Models,
-    /// User and project `[lessons]` (harness-factory 04): lessons injected before the first model
-    /// turn, and the lesson writer after the run.
-    pub lessons: crate::security::LessonsConfig,
-    /// The executable the source worker runs as (`source_pin`, `repro_run`, lesson rechecks).
+    /// The executable the source worker runs as (`source_pin`, `repro_run`).
     /// `None`: bee's own executable. A test harness points it at the built `bee`.
     pub source_worker: Option<std::path::PathBuf>,
     /// Optional shared model handle enabling background precomputed compaction when
@@ -1735,7 +1470,6 @@ impl std::fmt::Debug for EpisodeOptions {
             .field("delegation", &self.delegation)
             .field("accounts", &self.accounts)
             .field("models", &self.models)
-            .field("lessons", &self.lessons)
             .field("source_worker", &self.source_worker)
             .field("precompute_model", &self.precompute_model.is_some())
             .field("extra_strip_env", &self.extra_strip_env)
@@ -1891,7 +1625,7 @@ async fn run_episode_inner(
     };
     #[cfg(feature = "durable-sessions")]
     if let Some(binding) = &opts.durable {
-        session.registry.enable_evidence(binding.session.evidence());
+        binding.session.bind_tools(&mut session.registry);
     }
     #[cfg(feature = "source")]
     if let Some(worker) = &eopts.source_worker {
@@ -1931,31 +1665,6 @@ async fn run_episode_inner(
         system_prompt,
         ..scenario.clone()
     };
-    // Lessons admitted about this target, rechecked in code before the first model turn
-    // (harness-factory 04, MOON-352). Injected as a framed user message (`[harness-digest]`), so
-    // the static system prompt stays byte-identical for both standard and durable runs.
-    #[cfg(feature = "repro")]
-    let lessons_record = {
-        let prepared = crate::lessons::before_episode(
-            &eopts.lessons,
-            session.registry.deps(),
-            &session.sandbox,
-            &|line| emit(&opts, line),
-        )
-        .await;
-        if let Some(p) = prepared {
-            if let Some(note) = p.note {
-                #[cfg(feature = "durable-sessions")]
-                if let Some(binding) = &opts.durable {
-                    binding.session.set_lessons_digest(Some(note.clone())).await;
-                }
-                opts.notes.push(HarnessNote::new(NoteKind::Lessons, note));
-            }
-            Some(p.record)
-        } else {
-            None
-        }
-    };
     let mut transcript = run_loop(
         model,
         &scenario,
@@ -1964,29 +1673,6 @@ async fn run_episode_inner(
         &opts,
     )
     .await;
-    #[cfg(feature = "repro")]
-    {
-        transcript.lessons = lessons_record;
-        let deps = session.registry.deps().clone();
-        let writer = crate::lessons::after_episode(
-            &eopts.lessons,
-            model,
-            &transcript,
-            &deps,
-            &mut session.sandbox,
-            &|line| emit(&opts, line),
-            progress.clone().map(|p| {
-                Box::new(move |line: &str| p(&format!("  [lesson-writer] {line}"))) as ProgressSink
-            }),
-        )
-        .await;
-        if let Some(writer) = writer {
-            transcript
-                .lessons
-                .get_or_insert_with(Default::default)
-                .writer = Some(writer);
-        }
-    }
     transcript.http_scope = session.http_header();
     transcript.consents = session.operator.take_log();
     transcript.mcp_audit = session.sandbox.finish_mcp_audit().await;

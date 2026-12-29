@@ -6,7 +6,8 @@
 //! running an exchange, asking the client for consent — on bee's tokio runtime, sending updates and
 //! requests on a clone of the connection.
 //!
-//! One prompt runs at a time per session, as its own task. `session/cancel` aborts that task:
+//! Durable prompts admit cancellation through the journal and finish cleanup before replying.
+//! For ordinary sessions, `session/cancel` aborts the prompt task:
 //! dropping the exchange kills the tool processes it started (`tools/exec.rs`, `ChildOwner`) and any
 //! subagent scope it opened, and the conversation is put back as it was before the prompt.
 //!
@@ -75,7 +76,7 @@ enum Msg {
     Load(LoadSessionRequest, Reply<LoadSessionResponse>),
     Loaded {
         id: String,
-        record: Box<SessionRecord>,
+        record: Option<Box<SessionRecord>>,
         opened: Result<Box<OpenedSession>, String>,
         reply: Reply<LoadSessionResponse>,
     },
@@ -117,6 +118,8 @@ struct Live {
 }
 
 struct Slot {
+    #[cfg(feature = "durable-sessions")]
+    durable: Option<Arc<crate::session::driver::Session>>,
     live: Arc<tokio::sync::Mutex<Live>>,
     running: Mutex<Option<Running>>,
     /// The prompt that arrived while a wakeup's turn ran. It goes next.
@@ -127,6 +130,8 @@ struct Slot {
 }
 
 struct Running {
+    #[cfg(feature = "durable-sessions")]
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
     handle: tokio::task::AbortHandle,
     work: Work,
 }
@@ -143,6 +148,8 @@ enum Work {
 impl Slot {
     fn new(live: Live) -> Arc<Slot> {
         Arc::new(Slot {
+            #[cfg(feature = "durable-sessions")]
+            durable: live.config.durable.clone(),
             wakeups: live.config.wakeups.clone(),
             live: Arc::new(tokio::sync::Mutex::new(live)),
             running: Mutex::new(None),
@@ -183,14 +190,12 @@ where
     R: tokio::io::AsyncRead + Send + Unpin + 'static,
     W: tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
-    serve_with_store(
-        input,
-        output,
-        factory,
-        max_sessions,
-        SessionStore::default_location(),
-    )
-    .await
+    let store = if factory.durable_session_id().is_some() {
+        None
+    } else {
+        SessionStore::default_location()
+    };
+    serve_with_store(input, output, factory, max_sessions, store).await
 }
 
 /// Like [`serve`], using an explicit [`SessionStore`] for session continuity records (`None`
@@ -314,6 +319,11 @@ async fn run(
         };
         match msg {
             Msg::New(req, reply) => {
+                if factory.durable_session_id().is_some() {
+                    reply(Err(AcpError::invalid_params()
+                        .data("use session/load for the bound durable session")));
+                    continue;
+                }
                 if sessions.len() + opening.len() >= max_sessions {
                     reply(Err(AcpError::internal_error().data(format!(
                         "this bee serves at most {max_sessions} sessions at once ([acp] max_sessions)"
@@ -399,9 +409,11 @@ async fn run(
                     continue;
                 }
                 let id = req.session_id.to_string();
-                if let Err(e) = validate_session_id(&id) {
-                    reply(Err(AcpError::invalid_params().data(e.to_string())));
-                    continue;
+                if factory.durable_session_id().is_none() {
+                    if let Err(e) = validate_session_id(&id) {
+                        reply(Err(AcpError::invalid_params().data(e.to_string())));
+                        continue;
+                    }
                 }
                 if sessions.contains_key(&id) || opening.contains(&id) {
                     reply(Err(
@@ -409,34 +421,45 @@ async fn run(
                     ));
                     continue;
                 }
-                let Some(store) = store.as_ref() else {
-                    reply(Err(
-                        AcpError::internal_error().data("session storage is unavailable")
-                    ));
-                    continue;
-                };
-                let record = match store.load(&id) {
-                    Ok(rec) => rec,
-                    Err(HistoryError::NotFound { .. }) => {
+                let record = if let Some(bound) = factory.durable_session_id() {
+                    if bound != id || !req.mcp_servers.is_empty() {
+                        reply(Err(AcpError::invalid_params().data(
+                            "expected the bound durable session without client MCP servers",
+                        )));
+                        continue;
+                    }
+                    None
+                } else {
+                    let Some(store) = store.as_ref() else {
                         reply(Err(
-                            AcpError::invalid_params().data(format!("unknown session {id}"))
+                            AcpError::internal_error().data("session storage is unavailable")
                         ));
                         continue;
-                    }
-                    Err(e) => {
-                        reply(Err(AcpError::invalid_params()
-                            .data(format!("cannot load session {id}: {e}"))));
+                    };
+                    let record = match store.load(&id) {
+                        Ok(rec) => rec,
+                        Err(HistoryError::NotFound { .. }) => {
+                            reply(Err(
+                                AcpError::invalid_params().data(format!("unknown session {id}"))
+                            ));
+                            continue;
+                        }
+                        Err(e) => {
+                            reply(Err(AcpError::invalid_params()
+                                .data(format!("cannot load session {id}: {e}"))));
+                            continue;
+                        }
+                    };
+                    if !workdir_matches(&record.workdir, &req.cwd) {
+                        reply(Err(AcpError::invalid_params().data(format!(
+                            "session {id} belongs to {}, not {}",
+                            record.workdir,
+                            req.cwd.display()
+                        ))));
                         continue;
                     }
+                    Some(Box::new(record))
                 };
-                if !workdir_matches(&record.workdir, &req.cwd) {
-                    reply(Err(AcpError::invalid_params().data(format!(
-                        "session {id} belongs to {}, not {}",
-                        record.workdir,
-                        req.cwd.display()
-                    ))));
-                    continue;
-                }
                 let (client_mcp, mut notices) = client_mcp(&req.mcp_servers);
                 let (consent, consent_rx) = ChannelConsent::new();
                 let (questions, question_rx) = QuestionChannel::new();
@@ -459,7 +482,7 @@ async fn run(
                     });
                     let _ = tx.send(Msg::Loaded {
                         id,
-                        record: Box::new(record),
+                        record,
                         opened,
                         reply,
                     });
@@ -467,7 +490,7 @@ async fn run(
             }
             Msg::Loaded {
                 id,
-                mut record,
+                record,
                 opened,
                 reply,
             } => {
@@ -477,54 +500,24 @@ async fn run(
                     Ok(mut opened) => {
                         let mut notices = std::mem::take(&mut opened.notices);
                         let mut live = Live::new(*opened);
-                        // The session goes on with the model it was saved with, when it is offered.
-                        if let Some(idx) = live.saved_choice(&record.model_id) {
-                            match live.switch(idx) {
-                                Ok(n) => notices.extend(n),
-                                Err(e) => notices.push(format!(
-                                    "session notice: model '{}' not restored: {e}",
-                                    live.models[idx].id
-                                )),
-                            }
-                        }
-                        let ctx = live.context();
-                        let compat = check_compatibility(&record, &ctx);
-                        notices.extend(compat.notices());
-                        let mut messages = record.messages.clone();
-                        let stripped =
-                            sanitize_for_model(&mut messages, &record.model_id, live.model.id());
-                        if stripped > 0 {
-                            notices.push(format!(
-                                "session notice: stripped {stripped} foreign-provider reasoning block(s) for replay"
-                            ));
-                        }
-                        record.messages = messages.clone();
-
                         // Replay the restored conversation history as `session/update` notifications
                         // BEFORE responding to `session/load`, as required by ACP v1.
                         let sink = ConnectionSink {
                             cx: cx.clone(),
                             session_id: id.clone(),
                         };
-                        replay_history(&messages, &sink);
-
-                        if let Some(snapshot) = record.compaction.clone() {
-                            let restored = {
-                                let mut state = crate::repl::lock_state(&live.config);
-                                state
-                                    .context_for(&live.config.context, live.model.id())
-                                    .map_err(|e| e.to_string())
-                                    .and_then(|c| c.restore_compaction(snapshot, &messages))
-                            };
-                            if let Err(e) = restored {
-                                notices.push(format!(
-                                    "session notice: compaction state not restored ({e}); earlier \
-                                     summaries will compact as ordinary turns"
-                                ));
+                        if let Some(record) = record {
+                            live.restore_record(*record, &mut notices);
+                        } else if let Err(error) = live.restore_durable().await {
+                            if let Err(cleanup) = live.shutdown().await {
+                                reply(Err(AcpError::internal_error()
+                                    .data(format!("{error}. Cleanup failed: {cleanup}"))));
+                                continue;
                             }
+                            reply(Err(AcpError::invalid_params().data(error)));
+                            continue;
                         }
-                        live.conversation.messages = messages;
-                        live.record = Some(*record);
+                        replay_history(&live.conversation.messages, &sink);
                         let options = vec![model_option(&live)];
                         let slot = Slot::new(live);
                         sessions.insert(id.clone(), slot.clone());
@@ -598,6 +591,19 @@ async fn run(
                     if let Some((_, reply)) = slot.waiting.lock().expect("waiting").take() {
                         reply(Ok(PromptResponse::new(StopReason::Cancelled)));
                     }
+                    #[cfg(feature = "durable-sessions")]
+                    if slot.durable.is_some() {
+                        if let Some(cancel) = slot
+                            .running
+                            .lock()
+                            .expect("running")
+                            .as_mut()
+                            .and_then(|r| r.cancel.take())
+                        {
+                            let _ = cancel.send(());
+                        }
+                        continue;
+                    }
                     if let Some(r) = slot.running.lock().expect("running").take() {
                         r.handle.abort();
                     }
@@ -609,6 +615,76 @@ async fn run(
 }
 
 impl Live {
+    async fn shutdown(&mut self) -> Result<(), String> {
+        // Release the MCP refresh source before teardown, retaining journal ownership.
+        #[cfg(feature = "durable-sessions")]
+        let _journal_guard = self.config.durable.take();
+        self.config = ReplConfig::default();
+        self.session.shutdown().await
+    }
+
+    fn restore_record(&mut self, mut record: SessionRecord, notices: &mut Vec<String>) {
+        // The session goes on with the model it was saved with, when it is offered.
+        if let Some(idx) = self.saved_choice(&record.model_id) {
+            match self.switch(idx) {
+                Ok(n) => notices.extend(n),
+                Err(e) => notices.push(format!(
+                    "session notice: model '{}' not restored: {e}",
+                    self.models[idx].id
+                )),
+            }
+        }
+        let ctx = self.context();
+        let compat = check_compatibility(&record, &ctx);
+        notices.extend(compat.notices());
+        let mut messages = std::mem::take(&mut record.messages);
+        let stripped = sanitize_for_model(&mut messages, &record.model_id, self.model.id());
+        if stripped > 0 {
+            notices.push(format!(
+                "session notice: stripped {stripped} foreign-provider reasoning block(s) for replay"
+            ));
+        }
+        record.messages = messages.clone();
+
+        if let Some(snapshot) = record.compaction.clone() {
+            let restored = {
+                let mut state = crate::repl::lock_state(&self.config);
+                state
+                    .context_for(&self.config.context, self.model.id())
+                    .map_err(|e| e.to_string())
+                    .and_then(|c| c.restore_compaction(snapshot, &messages))
+            };
+            if let Err(e) = restored {
+                notices.push(format!(
+                    "session notice: compaction state not restored ({e}); earlier \
+                     summaries will compact as ordinary turns"
+                ));
+            }
+        }
+        self.conversation.messages = messages;
+        self.record = Some(record);
+    }
+
+    async fn restore_durable(&mut self) -> Result<(), String> {
+        #[cfg(feature = "durable-sessions")]
+        if let Some(session) = &self.config.durable {
+            if let Some(saved) = session
+                .restore(
+                    &self.config,
+                    self.model.as_ref(),
+                    &self.session.registry,
+                    &self.session.sandbox,
+                )
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                self.conversation = saved;
+            }
+            return Ok(());
+        }
+        Err("missing durable session".into())
+    }
+
     /// A session with an empty conversation, its starting model selected.
     fn new(opened: OpenedSession) -> Live {
         let OpenedSession {
@@ -824,6 +900,26 @@ fn start_prompt(
             return;
         }
     };
+    #[cfg(feature = "durable-sessions")]
+    let text = if let Some(session) = &slot.durable {
+        if !attachments.is_empty() {
+            reply(Err(
+                AcpError::invalid_params().data("durable prompts require text")
+            ));
+            return;
+        }
+        if text == "/resume" {
+            if session.resume_target().is_none() {
+                reply(Err(AcpError::invalid_params().data("no request to resume")));
+                return;
+            }
+            String::new()
+        } else {
+            text
+        }
+    } else {
+        text
+    };
     stop_checks(slot);
     let busy = (slot.running.lock().expect("running").as_ref()).map(|r| r.work);
     let mut waiting = slot.waiting.lock().expect("waiting");
@@ -923,6 +1019,8 @@ fn run_checks(
         }
     });
     *running = Some(Running {
+        #[cfg(feature = "durable-sessions")]
+        cancel: None,
         handle: checks.abort_handle(),
         work: Work::Checks,
     });
@@ -952,6 +1050,8 @@ fn run_turn(
     let mut running = slot.running.lock().expect("running");
     let live = slot.live.clone();
     let (cx, tx, ended) = (cx.clone(), tx.clone(), id.clone());
+    #[cfg(feature = "durable-sessions")]
+    let (cancel, cancelled) = tokio::sync::oneshot::channel();
     let exchange = tokio::spawn(async move {
         let mut guard = live.lock_owned().await;
         let Live {
@@ -970,19 +1070,45 @@ fn run_turn(
             cx: cx.clone(),
             session_id: id.clone(),
         });
-        let result = crate::repl::run_exchange_with_attachments(
-            &text,
-            attachments,
-            model.as_ref(),
-            conversation,
-            &mut session.registry,
-            &mut session.sandbox,
-            config,
-            &output,
-            steering,
-            None,
-        )
-        .await;
+        let result = {
+            let turn = crate::repl::run_exchange_with_attachments(
+                &text,
+                attachments,
+                model.as_ref(),
+                conversation,
+                &mut session.registry,
+                &mut session.sandbox,
+                config,
+                &output,
+                steering,
+                None,
+            );
+            #[cfg(feature = "durable-sessions")]
+            let outcome = if let Some(durable) = &config.durable {
+                tokio::pin!(turn);
+                tokio::select! {
+                    biased;
+                    r = &mut turn => r,
+                    Ok(()) = cancelled => {
+                        tokio::select! {
+                            sent = durable.cancel_prompt() => {
+                                if let Err(error) = sent {
+                                    ConnectionSink { cx: cx.clone(), session_id: id.clone() }
+                                        .send(agent_text(&format!("bee: cancellation failed: {error}\n")));
+                                }
+                                turn.await
+                            }
+                            r = &mut turn => r,
+                        }
+                    }
+                }
+            } else {
+                turn.await
+            };
+            #[cfg(not(feature = "durable-sessions"))]
+            let outcome = turn.await;
+            outcome
+        };
         if let (Some(store), Some(rec)) = (store.as_ref(), record.as_mut()) {
             let ctx = SessionContext::new(
                 model.id(),
@@ -999,19 +1125,26 @@ fn run_turn(
                 sink.send(agent_text(&format!("bee: session record: {e}\n")));
             }
         }
-        result
+        // An enqueued cancel can lose to a completed turn. Report the committed result.
+        stop_reason(&result.outcome)
     });
     *running = Some(Running {
+        #[cfg(feature = "durable-sessions")]
+        cancel: Some(cancel),
         handle: exchange.abort_handle(),
         work,
     });
     drop(running);
     let slot = slot.clone();
     tokio::spawn(async move {
+        let this = exchange.id();
         let result = exchange.await;
-        slot.running.lock().expect("running").take();
+        slot.running
+            .lock()
+            .expect("running")
+            .take_if(|r| r.handle.id() == this);
         match result {
-            Ok(r) => reply(Ok(PromptResponse::new(stop_reason(&r.outcome)))),
+            Ok(reason) => reply(Ok(PromptResponse::new(reason))),
             Err(e) if e.is_cancelled() => {
                 // The exchange is gone; the conversation goes back to before the prompt, so no
                 // half-finished call reaches the next request.
@@ -1122,6 +1255,7 @@ fn replay_tool_title(name: &str, arguments: &serde_json::Value) -> String {
 /// the exchange has already said what went wrong through the session's output.
 pub fn stop_reason(outcome: &ExchangeOutcome) -> StopReason {
     match outcome {
+        ExchangeOutcome::Cancelled => StopReason::Cancelled,
         ExchangeOutcome::BudgetExhausted => StopReason::MaxTurnRequests,
         ExchangeOutcome::ContextExhausted(_) => StopReason::MaxTokens,
         _ => StopReason::EndTurn,
@@ -1365,10 +1499,7 @@ async fn shutdown(sessions: HashMap<String, Arc<Slot>>) -> Result<(), String> {
     }
     for (id, slot) in sessions {
         let mut live = slot.live.lock().await;
-        // The config holds clones of the MCP refresh source; drop it first so shutdown releases the
-        // servers (as `bee repl` does).
-        live.config = ReplConfig::default();
-        if let Err(e) = live.session.shutdown().await {
+        if let Err(e) = live.shutdown().await {
             failures.push(format!("{id}: {e}"));
         }
     }

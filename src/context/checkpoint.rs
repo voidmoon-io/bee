@@ -5,7 +5,6 @@
 //! schema) so provider prompt caches stay hot. Instead of free-form prose, the model submits a
 //! typed [`Checkpoint`] citing handles from a harness-built reference catalog:
 //! - Plan milestones (`ms:<id>`), recording observed status & verification state
-//! - Active lessons (`lesson:<id>`), recording observed lifecycle state (`alive` / `suspect` / `dead`)
 //! - Background jobs (`job:<id>`), recording observed running/exited status
 //! - Immutable evidence receipts (`rcpt:<id>`)
 //!
@@ -14,7 +13,7 @@
 //! cited mutable handle against live session authorities and emits a one-shot `NextRequest` notice
 //! only when a cited reference's state has actually changed.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -97,14 +96,13 @@ pub struct CheckpointNote {
 #[serde(rename_all = "snake_case")]
 pub enum CheckpointRefKind {
     PlanMilestone,
-    Lesson,
     Job,
     Receipt,
 }
 
 /// One harness-minted catalog reference that a checkpoint may cite.
 ///
-/// Mutable kinds (`PlanMilestone`, `Lesson`, `Job`) carry `observed = Some(state)` at capture time
+/// Mutable kinds (`PlanMilestone`, `Job`) carry `observed = Some(state)` at capture time
 /// so later turns can detect and report live state transitions. Immutable kinds (`Receipt`) carry
 /// `observed = None`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,18 +196,11 @@ impl Checkpoint {
     }
 }
 
-/// Live lesson-state lookup callback returning `lesson_id -> (summary_label, state_label)`.
-pub type LessonStateLoader = Arc<dyn Fn() -> BTreeMap<String, (String, String)> + Send + Sync>;
-
 /// Live session authorities consulted to build reference catalogs and detect post-checkpoint drift.
 #[derive(Clone, Default)]
 pub struct CheckpointAuthorities {
     pub plan: Option<SharedPlan>,
     pub jobs: Option<Arc<JobTable>>,
-    /// Live lesson state lookup (maps lesson ID -> `(summary_label, state_label)`).
-    /// Supplied by a lightweight closure or ledger adapter so staleness checks work cleanly
-    /// regardless of feature flags and are trivially unit-testable.
-    pub lesson_states: Option<LessonStateLoader>,
 }
 
 impl std::fmt::Debug for CheckpointAuthorities {
@@ -217,7 +208,6 @@ impl std::fmt::Debug for CheckpointAuthorities {
         f.debug_struct("CheckpointAuthorities")
             .field("has_plan", &self.plan.is_some())
             .field("has_jobs", &self.jobs.is_some())
-            .field("has_lessons", &self.lesson_states.is_some())
             .finish()
     }
 }
@@ -236,12 +226,6 @@ impl CheckpointAuthorities {
                     .find(|m| m.id == reference.target_id)?;
                 Some(format!("{}, {}", m.status.label(), m.verification.badge()))
             }
-            CheckpointRefKind::Lesson => {
-                let loader = self.lesson_states.as_ref()?;
-                let map = loader();
-                map.get(&reference.target_id)
-                    .map(|(_, state)| state.clone())
-            }
             CheckpointRefKind::Job => {
                 let jobs = self.jobs.as_ref()?;
                 jobs.status_snapshots()
@@ -253,7 +237,7 @@ impl CheckpointAuthorities {
         }
     }
 
-    /// Build a live snapshot of mutable authority references (plan milestones, lessons, jobs).
+    /// Build a live snapshot of mutable authority references (plan milestones, jobs).
     pub fn mutable_references(&self) -> Vec<CheckpointRef> {
         let mut refs = Vec::new();
         if let Some(plan) = &self.plan {
@@ -265,17 +249,6 @@ impl CheckpointAuthorities {
                     label: format!("milestone {:?}", clip_label(&m.title)),
                     target_id: m.id.clone(),
                     observed: Some(format!("{}, {}", m.status.label(), m.verification.badge())),
-                });
-            }
-        }
-        if let Some(loader) = &self.lesson_states {
-            for (id, (text, state)) in loader() {
-                refs.push(CheckpointRef {
-                    handle: format!("lesson:{id}"),
-                    kind: CheckpointRefKind::Lesson,
-                    label: format!("lesson {:?}", clip_label(&text)),
-                    target_id: id,
-                    observed: Some(state),
                 });
             }
         }
@@ -297,7 +270,7 @@ impl CheckpointAuthorities {
 /// Build the bounded harness reference catalog offered to a cache-hot compaction call.
 ///
 /// Order of precedence (preserving the freshest live state on duplicates):
-/// 1. Live mutable authorities (plan milestones, lessons, background jobs)
+/// 1. Live mutable authorities (plan milestones, background jobs)
 /// 2. Prior checkpoint references (carried over if not already listed)
 /// 3. Evidence receipts from `notes`
 pub fn build_reference_catalog(
@@ -485,7 +458,7 @@ struct RawNote {
 /// Validate and normalize a `compaction_submit` JSON payload against the harness-supplied `catalog`.
 ///
 /// Any handle not present in `catalog` is silently stripped so the model cannot forge receipt,
-/// milestone, or lesson IDs. Returns an error if the submission carries no substantive content.
+/// or milestone IDs. Returns an error if the submission carries no substantive content.
 pub fn parse_checkpoint_submission(
     value: &Value,
     catalog: &[CheckpointRef],
@@ -727,7 +700,6 @@ mod tests {
         let authorities = CheckpointAuthorities {
             plan: Some(plan),
             jobs: None,
-            lesson_states: None,
         };
         let mut notes = HashMap::new();
         notes.insert(
@@ -775,7 +747,7 @@ mod tests {
                 }
             ],
             "next": "Run repro check",
-            "next_refs": ["ms:m1", "lesson:fake"]
+            "next_refs": ["ms:m1", "job:fake"]
         });
 
         let cp = parse_checkpoint_submission(&payload, &catalog).unwrap();
@@ -797,26 +769,15 @@ mod tests {
     #[test]
     fn staleness_tracker_reports_each_transition_exactly_once() {
         let plan = sample_plan();
-        let lesson_state = Arc::new(Mutex::new("alive".to_string()));
-        let lesson_state_clone = Arc::clone(&lesson_state);
         let authorities = CheckpointAuthorities {
             plan: Some(Arc::clone(&plan)),
             jobs: None,
-            lesson_states: Some(Arc::new(move || {
-                BTreeMap::from([(
-                    "L1".to_string(),
-                    (
-                        "cookie flag missing".to_string(),
-                        lesson_state_clone.lock().unwrap().clone(),
-                    ),
-                )])
-            })),
         };
         let catalog = build_reference_catalog(&authorities, None, &HashMap::new());
         let cp = parse_checkpoint_submission(
             &json!({
                 "intent": "test",
-                "notes": [{ "kind": "open", "text": "watch m1 and L1", "refs": ["ms:m1", "lesson:L1"] }],
+                "notes": [{ "kind": "open", "text": "watch m1", "refs": ["ms:m1"] }],
                 "next": "continue",
                 "next_refs": []
             }),
@@ -830,7 +791,7 @@ mod tests {
         // Nothing changed yet.
         assert!(tracker.check_changes(&authorities).is_empty());
 
-        // Mutate milestone status and kill lesson L1.
+        // Mutate milestone status.
         {
             let mut p = plan.lock().unwrap();
             p.milestones[0].status = MilestoneStatus::Completed;
@@ -839,15 +800,13 @@ mod tests {
                 exit_code: 0,
             };
         }
-        *lesson_state.lock().unwrap() = "dead".into();
 
         let first = tracker.check_changes(&authorities);
-        assert_eq!(first.len(), 2, "{first:?}");
+        assert_eq!(first.len(), 1, "{first:?}");
         assert!(
             first[0].contains("ms:m1")
                 && first[0].contains("was in progress, unverified, now completed, verified")
         );
-        assert!(first[1].contains("lesson:L1") && first[1].contains("was alive, now dead"));
 
         // Second check without further mutations is silent.
         assert!(tracker.check_changes(&authorities).is_empty());

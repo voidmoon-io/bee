@@ -7,13 +7,13 @@
 
 use std::ffi::{CStr, CString};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io;
+use std::io::Read;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Open `name` relative to `dir`, unconditionally enforcing `O_NOFOLLOW | O_CLOEXEC`.
 pub(crate) fn openat(
@@ -164,11 +164,6 @@ pub(crate) fn flock_exclusive(file: impl AsFd) -> io::Result<()> {
     flock_retry(file, libc::LOCK_EX)
 }
 
-/// Acquire a blocking shared advisory lock (`LOCK_SH`), retrying on `EINTR`.
-pub(crate) fn flock_shared(file: impl AsFd) -> io::Result<()> {
-    flock_retry(file, libc::LOCK_SH)
-}
-
 /// Try to acquire an exclusive advisory lock without blocking (`LOCK_EX | LOCK_NB`), retrying on
 /// `EINTR`. Returns `Ok(true)` if acquired, `Ok(false)` if another holder already holds a
 /// conflicting lock (`EWOULDBLOCK`).
@@ -258,6 +253,8 @@ pub(crate) fn write_file_atomic(
     bytes: &[u8],
     mode: libc::c_uint,
 ) -> io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     validate_single_name(name)?;
 
@@ -502,7 +499,7 @@ mod tests {
         assert!(!try_flock_exclusive(&fd2).expect("contended try_lock fd2"));
 
         flock_unlock(&fd1);
-        flock_shared(&fd2).expect("shared lock fd2");
+        flock_retry(&fd2, libc::LOCK_SH).expect("shared lock fd2");
         assert!(!try_flock_exclusive(&fd1).expect("exclusive blocked by shared"));
 
         flock_unlock(&fd2);

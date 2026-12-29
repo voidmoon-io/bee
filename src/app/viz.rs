@@ -55,11 +55,11 @@ pub enum VizCmd {
         #[arg(long)]
         theme: Option<String>,
     },
-    /// Run a TypeScript (default) or Python visual script and export as ANSI, HTML, or SVG.
+    /// Run a TypeScript visual script and export as ANSI, HTML, or SVG.
     Export {
-        /// Path to a visual script (`.ts`/`.js` or `.py`).
+        /// Path to a visual script (`.ts` or `.js`).
         script: PathBuf,
-        /// Runtime override (`ts` or `python`); defaults from file extension (`.py` -> python, else ts).
+        /// Script language (TypeScript).
         #[arg(long)]
         language: Option<String>,
         #[arg(long, value_enum, default_value_t = ExportFormat::Html)]
@@ -179,14 +179,7 @@ fn cmd_export(
             return ExitCode::FAILURE;
         }
     };
-    let inferred = match language {
-        Some(tag) => VisualLanguage::parse(Some(tag)),
-        None if path.extension().and_then(|e| e.to_str()) == Some("py") => {
-            Ok(VisualLanguage::Python)
-        }
-        None => Ok(VisualLanguage::TypeScript),
-    };
-    let lang = match inferred {
+    let lang = match VisualLanguage::for_file(language, Some(path)) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("error: {e}");

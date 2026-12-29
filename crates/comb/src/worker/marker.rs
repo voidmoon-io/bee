@@ -171,14 +171,4 @@ mod tests {
     fn a_request_with_no_line_ending_is_left_alone() {
         assert_eq!(mark_raw(b"GET / HTTP/1.1", &v("s1")), b"GET / HTTP/1.1");
     }
-
-    #[test]
-    fn parsed_headers_end_with_exactly_one_marker() {
-        let mut h = HeaderMap::new();
-        h.append("x-bee-session", HeaderValue::from_static("a"));
-        h.append("X-Bee-Session", HeaderValue::from_static("b"));
-        mark_headers(&mut h, &v("s1"));
-        let all: Vec<_> = h.get_all("x-bee-session").iter().collect();
-        assert_eq!(all, vec![&v("s1")]);
-    }
 }

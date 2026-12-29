@@ -263,4 +263,9 @@ fn the_advisory_flag_is_not_a_configuration_key() {
         ],
     );
     assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("http_scope_advisory"),
+        "expected config rejection mentioning unknown key `http_scope_advisory`, got:\n{stderr}"
+    );
 }

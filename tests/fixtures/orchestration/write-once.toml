@@ -1,0 +1,8 @@
+version=1
+name="write-once"
+entry="write"
+timeout_secs=3600
+[stages.write]
+kind="deterministic"
+tool="bash"
+args={command="printf x >> effects"}

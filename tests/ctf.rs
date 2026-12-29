@@ -226,7 +226,6 @@ fn score_report_counts_techniques() {
         summary_usage: None,
         sandbox_backend: None,
         exit_gate_unmet: Vec::new(),
-        lessons: None,
         http_scope: None,
         scenario_id: "s".into(),
         model_id: "mock/x".into(),

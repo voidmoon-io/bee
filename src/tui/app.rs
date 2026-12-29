@@ -953,7 +953,7 @@ impl App {
                 Mood::Waiting
             }
             _ if self.mascot_had_error => Mood::Concerned,
-            ExchangeOutcome::BudgetExhausted => Mood::Waiting,
+            ExchangeOutcome::Cancelled | ExchangeOutcome::BudgetExhausted => Mood::Waiting,
             ExchangeOutcome::Responded => Mood::Finished,
         };
         self.set_mascot_mood(mood);

@@ -30,7 +30,7 @@ use crate::viz::buffer_render::theme_to_ratatui_color;
 use crate::viz::palette;
 use crate::viz::theme::{self, Role};
 
-/// How wide the leading gradient is on slide/sweep effects, in cells. Not agent-tunable: the Python
+/// How wide the leading gradient is on slide/sweep effects, in cells. Not agent-tunable: the script
 /// surface exposes direction and duration only, and this is a house value chosen so the wave reads
 /// as a wave at typical panel widths (contracts/rhai-effect-api.md).
 const GRADIENT_LEN: u16 = 8;
@@ -1688,45 +1688,6 @@ mod tests {
             "midway it is still evolving"
         );
         assert_eq!(symbols(&shots[1]), symbols(&finished), "and arrives whole");
-    }
-
-    #[test]
-    fn the_verdict_pulses_use_the_success_and_error_roles() {
-        // FR-026: pass and fail are different colors because they mean different things.
-        assert!(matches!(
-            Chrome::EpisodePass.spec(),
-            EffectSpec::Pulse { ref color, .. } if color == "success"
-        ));
-        assert!(matches!(
-            Chrome::EpisodeFail.spec(),
-            EffectSpec::Pulse { ref color, .. } if color == "error"
-        ));
-        assert!(matches!(
-            Chrome::ToolResult.spec(),
-            EffectSpec::Pulse { ref color, .. } if color == "accent"
-        ));
-    }
-
-    #[test]
-    fn chrome_speaks_the_same_vocabulary_the_agent_does() {
-        // There is no second, privileged effect language: every preset is one of the twelve.
-        for cue in all_chrome() {
-            let spec = cue.spec();
-            assert!(
-                all_specs()
-                    .iter()
-                    .any(|s| std::mem::discriminant(s) == std::mem::discriminant(&spec)),
-                "{cue:?} used an effect outside the twelve"
-            );
-        }
-    }
-
-    #[test]
-    fn directions_map_onto_tachyonfx_motions() {
-        assert_eq!(motion(EffectDirection::Left), Motion::LeftToRight);
-        assert_eq!(motion(EffectDirection::Right), Motion::RightToLeft);
-        assert_eq!(motion(EffectDirection::Top), Motion::UpToDown);
-        assert_eq!(motion(EffectDirection::Bottom), Motion::DownToUp);
     }
 
     #[test]

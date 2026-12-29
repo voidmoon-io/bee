@@ -84,5 +84,10 @@ pub struct ModelChoice {
 /// does; a test builds one around a scripted model.
 #[async_trait::async_trait]
 pub trait SessionFactory: Send + Sync {
+    /// When bound to an operator-selected journal, only session/load of that ID is allowed.
+    fn durable_session_id(&self) -> Option<&str> {
+        None
+    }
+
     async fn open(&self, request: OpenSession) -> Result<OpenedSession, String>;
 }

@@ -1,19 +1,18 @@
 //! Regression tests for the webhook ingress listener as an unauthenticated network caller sees
 //! it: what is charged before authentication, replayed deliveries, and stalled connections.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bee::trigger::{
-    encode_hex_32, hmac_sha256, IncomingWebhookEvent, WebhookConfig, WebhookLimits, WebhookServer,
+    encode_hex_32, hmac_sha256, TriggerInbox, WebhookConfig, WebhookLimits, WebhookServer,
 };
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 const HMAC_SECRET: &str = "super-secret-hmac-key";
 const BEARER_TOKEN: &str = "bearer-token-xyz";
@@ -21,7 +20,8 @@ const BEARER_TOKEN: &str = "bearer-token-xyz";
 struct Ingress {
     addr: SocketAddr,
     base: String,
-    events: mpsc::Receiver<IncomingWebhookEvent>,
+    events: TriggerInbox,
+    _dir: tempfile::TempDir,
     /// Connections the server has accepted and is serving.
     active_connections: Arc<AtomicUsize>,
     _shutdown: watch::Sender<bool>,
@@ -51,16 +51,12 @@ async fn start(config_toml: &str, limits: Option<WebhookLimits>) -> Ingress {
             _ => None,
         })
         .unwrap();
-    let (event_tx, events) = mpsc::channel(64);
+    let dir = tempfile::tempdir().unwrap();
+    let events = TriggerInbox::open(dir.path(), 64).unwrap();
     let (shutdown, shutdown_rx) = watch::channel(false);
-    let mut server = WebhookServer::bind(
-        "127.0.0.1:0".parse().unwrap(),
-        resolved,
-        Arc::new(HashMap::new()),
-        event_tx,
-    )
-    .await
-    .unwrap();
+    let mut server = WebhookServer::bind("127.0.0.1:0".parse().unwrap(), resolved, events.clone())
+        .await
+        .unwrap();
     if let Some(limits) = limits {
         server = server.with_limits(limits);
     }
@@ -71,6 +67,7 @@ async fn start(config_toml: &str, limits: Option<WebhookLimits>) -> Ingress {
         addr,
         base: format!("http://{addr}"),
         events,
+        _dir: dir,
         active_connections,
         _shutdown: shutdown,
     }
@@ -261,7 +258,7 @@ async fn repeated_failures_are_limited_per_peer_without_touching_the_source_limi
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replayed_delivery_is_rejected_and_does_not_consume_the_rate_limit() {
-    let mut ingress = start(GITHUB_SOURCE, None).await;
+    let ingress = start(GITHUB_SOURCE, None).await;
     let client = reqwest::Client::new();
     let body = r#"{"tag":"v4.2.0"}"#;
 
@@ -340,7 +337,7 @@ async fn replayed_delivery_is_rejected_and_does_not_consume_the_rate_limit() {
 
     // Exactly the three accepted deliveries reached the scheduler queue, each once.
     let mut queued = Vec::new();
-    while let Ok(event) = ingress.events.try_recv() {
+    for event in ingress.events.pending().unwrap() {
         queued.push((event.event_name, event.payload.to_string()));
     }
     assert_eq!(
@@ -534,7 +531,7 @@ async fn concurrent_connections_are_capped() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn captured_signed_request_cannot_burn_the_source_rate_limit() {
-    let mut ingress = start(GITHUB_SOURCE, None).await;
+    let ingress = start(GITHUB_SOURCE, None).await;
     let client = reqwest::Client::new();
     let captured = r#"{"tag":"v9"}"#;
 
@@ -561,10 +558,7 @@ async fn captured_signed_request_cannot_burn_the_source_rate_limit() {
         .await;
         assert_eq!(fresh.status(), 202, "genuine delivery {seq}");
     }
-    let mut queued = 0;
-    while ingress.events.try_recv().is_ok() {
-        queued += 1;
-    }
+    let queued = ingress.events.pending().unwrap().len();
     assert_eq!(queued, 3);
 }
 

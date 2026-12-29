@@ -46,26 +46,7 @@ impl Executor {
         if meta.dev() != self.device || meta.ino() != self.inode {
             return Err(std::io::Error::other("executor identity changed"));
         }
-        let mut paths = vec![self.path.clone()];
-        let mut index = 0;
-        while index < paths.len() {
-            for entry in std::fs::read_dir(&paths[index])? {
-                let entry = entry?;
-                if entry.file_type()?.is_dir() {
-                    if paths.len() >= 256 {
-                        return Err(std::io::Error::other(
-                            "executor cgroup tree exceeds cleanup bound",
-                        ));
-                    }
-                    paths.push(entry.path());
-                }
-            }
-            index += 1;
-        }
-        for path in paths.into_iter().rev() {
-            std::fs::remove_dir(path)?;
-        }
-        Ok(())
+        crate::tools::exec::remove_cgroup_tree(&self.path)
     }
 
     pub async fn stop(&self) -> std::io::Result<bool> {
@@ -80,17 +61,24 @@ impl Executor {
         if !meta.is_dir() || meta.dev() != self.device || meta.ino() != self.inode {
             return Ok(false);
         }
-        std::fs::write(self.path.join("cgroup.kill"), "1")?;
-        for _ in 0..100 {
-            if std::fs::read_to_string(self.path.join("cgroup.events"))?
-                .lines()
-                .any(|s| s == "populated 0")
+        #[cfg(target_os = "linux")]
+        {
+            let path = self.path.clone();
+            match tokio::task::spawn_blocking(move || {
+                bee_userspace::cgroup::kill_scope_cgroup(&path)
+            })
+            .await
+            .map_err(std::io::Error::other)?
             {
-                return Ok(true);
+                Ok(()) => Ok(true),
+                Err(err) if err.kind() == std::io::ErrorKind::TimedOut => Ok(false),
+                Err(err) => Err(err),
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        Ok(false)
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(false)
+        }
     }
 }
 

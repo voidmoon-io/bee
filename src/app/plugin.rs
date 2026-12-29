@@ -458,12 +458,8 @@ fn candidates(root: &std::path::Path, as_json: bool) -> ExitCode {
                 }
                 let diff = format!(
                     "{}{}",
-                    bee::harness_state::unified_diff(
-                        "tool.toml",
-                        Some(&manifest(a)),
-                        Some(&manifest(p))
-                    ),
-                    bee::harness_state::unified_diff("main.ts", Some(&a.source), Some(&p.source))
+                    unified_diff("tool.toml", &manifest(a), &manifest(p)),
+                    unified_diff("main.ts", &a.source, &p.source)
                 );
                 for line in diff.lines() {
                     println!("    {}", safe_line(line));
@@ -483,4 +479,94 @@ fn candidates(root: &std::path::Path, as_json: bool) -> ExitCode {
         );
     }
     ExitCode::SUCCESS
+}
+
+/// Pure-Rust line-level unified diff (LCS-based for clean minimal hunks, falling back to full
+/// replacement if line count is very large).
+fn unified_diff(label: &str, before: &str, after: &str) -> String {
+    let old_lines: Vec<&str> = before.lines().collect();
+    let new_lines: Vec<&str> = after.lines().collect();
+    let mut out = format!("--- a/{label}\n+++ b/{label}\n");
+    if old_lines.is_empty() && new_lines.is_empty() {
+        return out;
+    }
+
+    out.push_str(&format!(
+        "@@ -1,{} +1,{} @@\n",
+        old_lines.len(),
+        new_lines.len()
+    ));
+
+    // Bound DP table size so adversarial inputs cannot blow memory or CPU.
+    const MAX_LCS_CELLS: usize = 200_000;
+    if old_lines.len().saturating_mul(new_lines.len()) <= MAX_LCS_CELLS {
+        let m = old_lines.len();
+        let n = new_lines.len();
+        let mut dp = vec![vec![0u32; n + 1]; m + 1];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i][j] = if old_lines[i] == new_lines[j] {
+                    dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i + 1][j].max(dp[i][j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < m && j < n {
+            if old_lines[i] == new_lines[j] {
+                out.push(' ');
+                out.push_str(old_lines[i]);
+                out.push('\n');
+                i += 1;
+                j += 1;
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                out.push('-');
+                out.push_str(old_lines[i]);
+                out.push('\n');
+                i += 1;
+            } else {
+                out.push('+');
+                out.push_str(new_lines[j]);
+                out.push('\n');
+                j += 1;
+            }
+        }
+        while i < m {
+            out.push('-');
+            out.push_str(old_lines[i]);
+            out.push('\n');
+            i += 1;
+        }
+        while j < n {
+            out.push('+');
+            out.push_str(new_lines[j]);
+            out.push('\n');
+            j += 1;
+        }
+    } else {
+        for l in old_lines {
+            out.push('-');
+            out.push_str(l);
+            out.push('\n');
+        }
+        for l in new_lines {
+            out.push('+');
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn plugin_diff_shows_changes_from_active_to_proposed_source() {
+        assert_eq!(
+            super::unified_diff("main.ts", "shared\nbefore", "shared\nafter"),
+            "--- a/main.ts\n+++ b/main.ts\n@@ -1,2 +1,2 @@\n shared\n-before\n+after\n"
+        );
+    }
 }

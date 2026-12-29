@@ -1,11 +1,11 @@
-//! Visual scripting through the bounded worker: TypeScript by default, deprecated Monty Python on request.
+//! Visual scripting through the bounded worker: TypeScript.
 use crate::config::VisualLevel;
 use crate::provider::ToolSchema;
 use crate::sandbox::Sandbox;
 use crate::tools::{Tool, ToolResult};
 use crate::visual_gate;
 use serde_json::json;
-const SCHEMA_DESC: &str = include_str!("../python/visual-api.txt");
+const SCHEMA_DESC: &str = include_str!("visual-api.txt");
 
 /// The text summary the model gets back: what was drawn and where it went. Never pixels (FR-023).
 fn summarize(outcome: &crate::render_api::RenderOutcome) -> String {
@@ -150,11 +150,11 @@ impl Tool for RenderTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "script": { "type": "string", "description": "A TypeScript (default) or Python (deprecated) script that builds one visualization and ends with render(widget)." },
+                    "script": { "type": "string", "description": "A TypeScript script that builds one visualization and ends with render(widget)." },
                     "language": {
                         "type": "string",
-                        "enum": ["ts", "python"],
-                        "description": "Runtime for the script. Defaults to 'ts' (PsychoScript). 'python' is the deprecated Monty fallback."
+                        "enum": ["ts","typescript","js"],
+                        "description": "Runtime for the script. Defaults to 'ts' (PsychoScript)."
                     }
                 },
                 "required": ["script"]
@@ -171,7 +171,7 @@ impl Tool for RenderTool {
             None | Some(serde_json::Value::Null) => crate::render_api::VisualLanguage::parse(None),
             Some(value) => match value.as_str() {
                 Some(tag) => crate::render_api::VisualLanguage::parse(Some(tag)),
-                None => Err("'language' must be a string ('ts' or 'python')".to_string()),
+                None => Err("'language' must be a string ('ts')".to_string()),
             },
         };
         let language = match language {
@@ -280,21 +280,6 @@ mod tests {
         assert!(out.panel_ops.is_empty(), "no panel state may be mutated");
         assert_eq!(out.inline, Some(text("v1")), "the content still renders");
         assert_eq!(notes, vec![crate::visual_gate::NOTE_TO_INLINE]);
-    }
-
-    #[test]
-    fn the_note_reaches_the_models_summary_verbatim() {
-        // SC-004: what the model reads is the contract's exact string.
-        let (out, notes) = gated(VisualLevel::None, vec![upsert("metrics", "v1")]);
-        let mut summary = summarize(&out);
-        for note in &notes {
-            summary.push_str(&format!(" ({note})"));
-        }
-        assert!(
-            summary.contains("downgraded to inline: visual level is none"),
-            "got: {summary}"
-        );
-        assert!(summary.starts_with("Rendered"), "got: {summary}");
     }
 
     #[test]

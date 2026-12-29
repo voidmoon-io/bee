@@ -17,10 +17,8 @@ pub mod config;
 pub mod credits;
 pub mod doctor;
 pub mod durable;
-pub mod feedback;
 #[cfg(feature = "findings")]
 pub mod findings;
-pub mod harness;
 #[cfg(feature = "purple")]
 pub mod honey;
 #[cfg(feature = "intercept")]
@@ -31,11 +29,9 @@ pub mod init;
 pub mod mcp;
 pub mod metrics;
 pub mod plugin;
-pub mod refine;
 pub mod repl;
 pub mod run;
 pub mod session;
-pub mod telemetry;
 pub mod tools;
 pub mod trigger;
 pub mod viz;

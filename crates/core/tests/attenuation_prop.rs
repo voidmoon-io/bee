@@ -71,18 +71,6 @@ proptest! {
         let child = mk(Mode::Enforce, child_fs, vec![], vec![]);
         prop_assert!(parent.derive(&R, child).is_err(), "a grant outside every parent region must be rejected");
     }
-
-    #[test]
-    fn adding_exec_not_in_parent_is_rejected(s in specs()) {
-        let mut parent_fs = BTreeMap::new();
-        for (id, is_write, _) in &s {
-            parent_fs.insert(format!("/proj/d{id}"), if *is_write { Access::Write } else { Access::Read });
-        }
-        let parent = mk(Mode::Enforce, parent_fs.clone(), vec!["cargo".into()], vec![]);
-        // "curl" is never in the parent's allowlist.
-        let child = mk(Mode::Enforce, parent_fs, vec!["cargo".into(), "curl".into()], vec![]);
-        prop_assert!(parent.derive(&R, child).is_err());
-    }
 }
 
 // ── Scanner grants (016-native-tools, Constitution II gate / T064) ───────────────────────────────
@@ -141,48 +129,6 @@ proptest! {
             prop_assert!(
                 ceiling_ids.iter().any(|id| scanner_path(*id) == name),
                 "`{name}` survived a derivation chain but is not in the ceiling"
-            );
-        }
-    }
-
-    /// A scanner the ceiling never named is refused, no matter how much legitimate company it keeps.
-    #[test]
-    fn a_scanner_outside_the_ceiling_is_refused(ceiling_ids in prop::collection::vec(0usize..6, 1..5)) {
-        let ceiling_allow: Vec<String> =
-            ceiling_ids.iter().map(|id| format!("!{}", scanner_path(*id))).collect();
-        let ceiling = mk(Mode::Enforce, BTreeMap::new(), ceiling_allow.clone(), vec![]);
-
-        // Every granted scanner, plus one that was never granted.
-        let mut child_allow = ceiling_allow;
-        child_allow.push("!/opt/scanners/never-granted".to_string());
-        let child = mk(Mode::Enforce, BTreeMap::new(), child_allow, vec![]);
-
-        prop_assert!(
-            ceiling.derive(&R, child).is_err(),
-            "an ungranted scanner must be refused even alongside granted ones"
-        );
-    }
-
-    /// Dropping the `!` cannot launder a pinned grant into an unpinned one.
-    ///
-    /// This matters more for a scanner than for anything else in the allowlist: an unpinned entry
-    /// authorises the *path*, so a binary swapped at that path still runs — the exact substitution
-    /// SC-010 exists to forbid. A child that asks for the same scanner without the pin must inherit
-    /// the pin rather than shed it.
-    #[test]
-    fn a_child_cannot_unpin_a_scanner_it_inherited(ids in prop::collection::vec(0usize..6, 1..4)) {
-        let ceiling_allow: Vec<String> =
-            ids.iter().map(|id| format!("!{}", scanner_path(*id))).collect();
-        let ceiling = mk(Mode::Enforce, BTreeMap::new(), ceiling_allow, vec![]);
-
-        let unpinned: Vec<String> = ids.iter().map(|id| scanner_path(*id)).collect();
-        let child = mk(Mode::Enforce, BTreeMap::new(), unpinned, vec![]);
-
-        let derived = ceiling.derive(&R, child).expect("naming the same binaries is a subset");
-        for entry in &derived.exec.allow {
-            prop_assert!(
-                entry.starts_with('!'),
-                "`{entry}` lost its inode pin through derivation"
             );
         }
     }

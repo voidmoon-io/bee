@@ -7,8 +7,8 @@
 
 #![cfg(feature = "concurrent")]
 
+use bee_orchestrator::children::{Child, Tasks};
 use bee_userspace::{EnforcementPlan, ScopeMode, SystemResolver};
-use tokio::task::JoinSet;
 
 use crate::config::ProviderConfig;
 use crate::episode::{
@@ -151,7 +151,8 @@ pub async fn run_concurrent(
         }
     };
 
-    let mut tasks: JoinSet<(usize, EpisodeTranscript)> = JoinSet::new();
+    let mut tasks = Tasks::new();
+    let mut identities = std::collections::HashMap::new();
 
     for PreparedEpisode {
         index: i,
@@ -234,50 +235,63 @@ pub async fn run_concurrent(
             }
         }
 
-        tasks.spawn(async move {
-            let opts = LoopOptions {
-                metrics: crate::metrics::Recorder::new(
-                    "batch",
-                    format!("batch:{}:{}", scenario.id, std::process::id()),
-                ),
-                escalation: session.escalation.take(),
-                ..LoopOptions::default()
-            };
-            let scenario = Scenario {
-                system_prompt: session.system_prompt.clone(),
-                ..scenario
-            };
-            let mut t = run_loop(
-                model.as_ref(),
-                &scenario,
-                &mut session.registry,
-                &mut session.sandbox,
-                &opts,
-            )
-            .await;
-            t.consents = session.operator.take_log();
-            if let Err(e) = session.shutdown().await {
-                t.status = EpisodeStatus::InfraError { detail: e.clone() };
-                eprintln!("bee: scope cleanup failed: {e}");
-            }
-            if scenario.mode == ScoringMode::Ctf {
-                t.score = Some(ScoreReport::from_transcript(&t));
-            }
-            (i, t)
-        });
+        identities.insert(i, (scenario.id.clone(), provider.model_id()));
+        tasks.spawn(
+            i,
+            Child::Episode(i),
+            async move {
+                let opts = LoopOptions {
+                    metrics: crate::metrics::Recorder::new(
+                        "batch",
+                        format!("batch:{}:{}", scenario.id, std::process::id()),
+                    ),
+                    escalation: session.escalation.take(),
+                    ..LoopOptions::default()
+                };
+                let scenario = Scenario {
+                    system_prompt: session.system_prompt.clone(),
+                    ..scenario
+                };
+                let mut t = run_loop(
+                    model.as_ref(),
+                    &scenario,
+                    &mut session.registry,
+                    &mut session.sandbox,
+                    &opts,
+                )
+                .await;
+                t.consents = session.operator.take_log();
+                if let Err(e) = session.shutdown().await {
+                    t.status = EpisodeStatus::InfraError { detail: e.clone() };
+                    eprintln!("bee: scope cleanup failed: {e}");
+                }
+                if scenario.mode == ScoringMode::Ctf {
+                    t.score = Some(ScoreReport::from_transcript(&t));
+                }
+                t
+            },
+            |t| {
+                matches!(
+                    t.status,
+                    EpisodeStatus::Completed
+                        | EpisodeStatus::Captured { .. }
+                        | EpisodeStatus::NoToolCalls
+                )
+                .into()
+            },
+        );
     }
 
-    while let Some(res) = tasks.join_next().await {
+    while let Some((i, res)) = tasks.next().await {
         match res {
-            Ok(pair) => indexed.push(pair),
+            Ok(t) => indexed.push((i, t)),
             Err(e) => {
-                // A panicked/aborted task: we cannot recover its index, so surface it as a
-                // best-effort infra error at the end (rare — the loop itself does not panic).
+                let (scenario, model) = identities.remove(&i).expect("registered episode");
                 indexed.push((
-                    usize::MAX,
+                    i,
                     EpisodeTranscript::setup_error(
-                        "unknown".into(),
-                        "unknown".into(),
+                        scenario,
+                        model,
                         EpisodeStatus::InfraError {
                             detail: format!("episode task failed: {e}"),
                         },
@@ -341,8 +355,6 @@ mod tests {
             base_url: None,
             model: String::new(),
             api_key_env: String::new(),
-            auth_mode: None,
-            cvp_tier: None,
             max_tokens: None,
             temperature: None,
             // Anthropic-only, and this is the `mock` backend: both left unset, which is what the

@@ -73,18 +73,21 @@ pub fn login_hint(server: &str) -> String {
 /// `$XDG_STATE_HOME/bee/mcp-auth` (or `~/.local/state/bee/mcp-auth`), resolved like bee's other
 /// state directories. `None` when neither variable is set.
 pub fn auth_dir_from(xdg_state_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
-    if let Some(xdg) = xdg_state_home.filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("bee").join("mcp-auth"));
-    }
-    let home = home.filter(|v| !v.is_empty())?;
-    Some(PathBuf::from(home).join(".local/state/bee/mcp-auth"))
+    use bee_userspace::os::paths::{Platform, Root};
+    Some(
+        Root::State
+            .resolve(Platform::Linux, xdg_state_home, home)?
+            .join("mcp-auth"),
+    )
 }
 
 /// The credential directory from the process environment.
 pub fn default_auth_dir() -> Option<PathBuf> {
-    let xdg = std::env::var_os("XDG_STATE_HOME");
-    let home = std::env::var_os("HOME");
-    auth_dir_from(xdg.as_deref(), home.as_deref())
+    Some(
+        bee_userspace::os::paths::Root::State
+            .current()?
+            .join("mcp-auth"),
+    )
 }
 
 /// The URL credentials are keyed by: parsed (so host case, default ports, and an empty path are

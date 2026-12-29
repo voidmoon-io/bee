@@ -31,11 +31,6 @@ fn resolve_exec_parent_cgroup(explicit: Option<&str>) -> String {
     }
 }
 
-// Monty enforces each Python worker's memory limit through this allocator.
-#[cfg(feature = "legacy-python")]
-#[global_allocator]
-static PYTHON_ALLOCATOR: monty_alloc::LimitedAllocator = monty_alloc::LimitedAllocator;
-
 // Exit codes (contracts/cli.md).
 const EX_POLICY: u8 = 64;
 const EX_UNSUPPORTED: u8 = 65;
@@ -72,9 +67,6 @@ enum Cmd {
     Acp(Box<app::acp::AcpArgs>),
     /// Report on recorded LLM usage, cost, and latency.
     Metrics(app::metrics::MetricsArgs),
-    /// Inspect, export, or purge local scrubbed refusal telemetry and test-score prompts locally.
-    #[command(subcommand_required = true)]
-    Telemetry(app::telemetry::TelemetryArgs),
     /// Show prepaid API credit balances, burn pace, and spend-down recommendations.
     Credits(app::credits::CreditsArgs),
     /// Read the project's finding ledger, and adjudicate what is in it.
@@ -89,9 +81,6 @@ enum Cmd {
     /// `bee audit report` renders the same reports from the existing finding ledger only.
     #[cfg(feature = "findings")]
     Audit(Box<app::audit::AuditArgs>),
-    /// Inspect, diff, roll back, and promote reversible runtime harness-state revisions (MOON-353).
-    #[command(subcommand_required = true)]
-    Harness(app::harness::HarnessArgs),
     /// Work with recorded HTTP traffic: export it as HAR (019-http-intercept).
     #[cfg(feature = "intercept")]
     #[command(subcommand_required = true)]
@@ -107,9 +96,6 @@ enum Cmd {
     Mcp(app::mcp::McpArgs),
     /// Credentials for the GitHub and Linear tools: show the GitHub source, save a Linear API key.
     Auth(app::auth::AuthArgs),
-    /// Triage the inbox the agent `feedback` tool writes: list entries, mark them filed or dismissed.
-    #[command(subcommand_required = true)]
-    Feedback(app::feedback::FeedbackArgs),
     /// Plugins (script or subprocess tools in tool.toml): list, validate, test, remove, approve,
     /// and review agent-written candidates.
     #[command(subcommand_required = true)]
@@ -120,17 +106,12 @@ enum Cmd {
     /// Operator-side setup, status, and sandbox policy generator for Zword (`zword-mcp`).
     #[command(subcommand_required = true)]
     Zword(app::zword::ZwordArgs),
-    /// Evaluate deterministic cron & event triggers (zero-LLM Monty probes waking agents on trigger).
+    /// Evaluate deterministic cron & event triggers (zero-LLM PsychoScript probes waking agents on trigger).
     #[command(subcommand_required = true)]
     Trigger(app::trigger::TriggerArgs),
-    /// Validate and run declarative typed multi-stage workflows over deterministic stages and
-    /// attenuated subagents (MOON-351).
+    /// Dispatch, inspect and control PsychoScript subscriptions or run typed stage workflows.
     #[command(subcommand_required = true)]
     Workflow(app::workflow::WorkflowArgs),
-    /// Run a declarative `$5`-capped offline self-improvement cycle: mine dev artifacts, propose
-    /// one reversible candidate edit, evaluate paired on frozen holdout, and emit a gate report
-    /// (MOON-355; never auto-promotes).
-    Refine(Box<app::refine::RefineArgs>),
     /// Replay recorded visualizations from transcripts or export visual scripts (ANSI / HTML / SVG).
     #[command(subcommand_required = true)]
     Viz(app::viz::VizArgs),
@@ -146,18 +127,11 @@ enum Cmd {
     Doctor(Box<app::doctor::DoctorArgs>),
     /// Initialize `~/.config/bee/` with sane, open-leaning starter config, provider, and policy files.
     Init(Box<app::init::InitArgs>),
-    /// Compile-check a policy, trigger, or multi-stage workflow, or check attenuation against a parent ceiling.
+    /// Compile-check a policy and optionally check attenuation against a parent.
     Validate {
-        /// Policy TOML to compile-check (or parent ceiling when combined with `--workflow`).
-        #[arg(long, conflicts_with = "trigger")]
-        policy: Option<PathBuf>,
-        /// Trigger workflow TOML to validate (cron/event, Monty syntax, probe & action policies).
-        #[arg(long, conflicts_with_all = ["policy", "workflow"])]
-        trigger: Option<PathBuf>,
-        /// Declarative multi-stage workflow TOML (or directory containing `workflow.toml`) to validate.
-        #[arg(long, conflicts_with = "trigger")]
-        workflow: Option<PathBuf>,
-        /// If given, verify `--policy` (or every policy in `--trigger`/`--workflow`) is a subset of this parent policy.
+        #[arg(long)]
+        policy: PathBuf,
+        /// Require the policy to be a subset of this parent.
         #[arg(long)]
         parent: Option<PathBuf>,
     },
@@ -233,13 +207,6 @@ enum Cmd {
     #[cfg(feature = "source")]
     #[command(hide = true)]
     SourceWorker(bee::source::WorkerArgs),
-    /// Bounded Python interpreter for visual scripts and legacy codemode (internal, deprecated for codemode).
-    #[cfg(feature = "legacy-python")]
-    #[command(hide = true)]
-    PythonWorker {
-        #[arg(long)]
-        parent: u32,
-    },
     /// Bounded TypeScript / JavaScript interpreter (PsychoScript) for codemode (internal).
     #[command(hide = true)]
     PsychoscriptWorker {
@@ -331,8 +298,6 @@ fn main() -> ExitCode {
     // Before anything can replace it: every later worker spawn is checked against this file.
     bee::binary::pin();
     match Cli::parse().cmd {
-        #[cfg(feature = "legacy-python")]
-        Cmd::PythonWorker { parent } => bee::python::worker_main(parent),
         Cmd::PsychoscriptWorker { parent } => bee::script::psychoscript::worker_main(parent),
         #[cfg(feature = "vbash")]
         Cmd::BashkitWorker { parent, rpc } => bee::vbash::worker_main(parent, rpc),
@@ -341,13 +306,11 @@ fn main() -> ExitCode {
         #[cfg(feature = "acp")]
         Cmd::Acp(args) => app::acp::main(*args),
         Cmd::Metrics(args) => app::metrics::main(args),
-        Cmd::Telemetry(args) => app::telemetry::main(args),
         Cmd::Credits(args) => app::credits::main(args),
         #[cfg(feature = "findings")]
         Cmd::Findings(args) => app::findings::main(args),
         #[cfg(feature = "findings")]
         Cmd::Audit(args) => app::audit::main(*args),
-        Cmd::Harness(args) => app::harness::main(args),
         #[cfg(feature = "intercept")]
         Cmd::Http(args) => app::http::main(args),
         #[cfg(feature = "purple")]
@@ -355,38 +318,16 @@ fn main() -> ExitCode {
         #[cfg(feature = "mcp")]
         Cmd::Mcp(args) => app::mcp::main(args),
         Cmd::Auth(args) => app::auth::main(args),
-        Cmd::Feedback(args) => app::feedback::main(args),
         Cmd::Plugin(args) => app::plugin::main(args),
         Cmd::Tools(args) => app::tools::main(args),
         Cmd::Zword(args) => app::zword::main(args),
         Cmd::Trigger(args) => app::trigger::main(args),
         Cmd::Workflow(args) => app::workflow::main(args),
-        Cmd::Refine(args) => app::refine::main(*args),
         Cmd::Viz(args) => app::viz::main(args),
         Cmd::Check { sandbox } => cmd_check(sandbox),
         Cmd::Doctor(args) => app::doctor::main(*args),
         Cmd::Init(args) => app::init::main(*args),
-        Cmd::Validate {
-            policy,
-            trigger,
-            workflow,
-            parent,
-        } => match (policy, trigger, workflow) {
-            (parent_as_policy, None, Some(workflow)) => {
-                let ceiling = parent.as_deref().or(parent_as_policy.as_deref());
-                app::workflow::cmd_validate(&workflow, ceiling, false, false)
-            }
-            (Some(policy), None, None) => cmd_validate(&policy, parent.as_deref()),
-            (None, Some(trigger), None) => {
-                app::trigger::cmd_validate(&trigger, parent.as_deref(), false, false)
-            }
-            _ => {
-                eprintln!(
-                    "usage: bee validate --policy <FILE> | --trigger <FILE> | --workflow <FILE|DIR> [--parent <FILE>]"
-                );
-                ExitCode::from(EX_POLICY)
-            }
-        },
+        Cmd::Validate { policy, parent } => cmd_validate(&policy, parent.as_deref()),
         Cmd::Exec {
             policy,
             parent,
@@ -1065,4 +1006,47 @@ fn enforce_exec(
     };
     let _ = scope.teardown();
     ExitCode::from(code)
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn retired_commands_and_flags_are_rejected() {
+        for command in ["refine", "feedback", "harness", "telemetry"] {
+            let result = Cli::try_parse_from(["bee", command, "--help"]);
+            assert!(
+                matches!(result, Err(e) if e.kind() == clap::error::ErrorKind::InvalidSubcommand)
+            );
+        }
+        assert!(Cli::try_parse_from(["bee", "repl", "--no-tui"]).is_err());
+    }
+
+    #[test]
+    fn workflow_and_trigger_commands_have_one_entry_point() {
+        for args in [
+            &[
+                "bee",
+                "workflow",
+                "run",
+                "workflow.toml",
+                "--resume",
+                "run-1",
+            ][..],
+            &["bee", "workflow", "validate", "workflow.toml"],
+            &["bee", "trigger", "validate", "trigger.toml"],
+            &["bee", "validate", "--policy", "policy.toml"],
+        ] {
+            Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        }
+        for args in [
+            ["run", "--workflow"],
+            ["run", "--workflow-resume"],
+            ["validate", "--workflow"],
+            ["validate", "--trigger"],
+        ] {
+            assert!(Cli::try_parse_from(["bee", args[0], args[1], "x"]).is_err());
+        }
+    }
 }

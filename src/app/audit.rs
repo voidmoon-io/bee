@@ -78,7 +78,7 @@ pub struct AuditRunArgs {
     /// Explicit configuration file.
     #[arg(long)]
     pub config: Option<PathBuf>,
-    /// Override checkpoint directory (defaults to `$XDG_STATE_HOME/bee/workflows`).
+    /// Override workflow journal directory (defaults to `$XDG_STATE_HOME/bee/workflows`).
     #[arg(long)]
     pub checkpoint_dir: Option<PathBuf>,
     /// Override directory for persisted agent stage transcripts.
@@ -102,10 +102,10 @@ pub struct AuditRunArgs {
     /// Fail (exit 65) when findings were recorded but none has agent-reported proven impact.
     #[arg(long)]
     pub gate: bool,
-    /// Stable run ID for checkpointing (auto-generated if omitted).
+    /// Stable run ID for journal recovery (auto-generated if omitted).
     #[arg(long, conflicts_with = "resume")]
     pub run_id: Option<String>,
-    /// Resume an interrupted workflow run from its last committed stage checkpoint.
+    /// Resume from committed stage and item receipts, importing a version 2 JSON run if needed.
     #[arg(long, conflicts_with = "run_id")]
     pub resume: Option<String>,
     /// Run unenforced in host mode (shorthand for `--sandbox host`).
@@ -462,7 +462,6 @@ async fn run_audit(args: AuditRunArgs) -> ExitCode {
         http_scope_advisory: args.http_scope_advisory,
         trigger_context: None,
         deterministic_registry: None,
-        stop_after_stage: None,
     };
 
     let report = match run_workflow(&spec, &opts).await {

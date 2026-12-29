@@ -175,86 +175,89 @@ impl PrecomputeSlot {
         }
         self.ready = None;
         let key = job.key.clone();
-        let handle = tokio::spawn(async move {
-            let started = Instant::now();
-            let result: Result<(String, Option<Checkpoint>, Option<Usage>), String> = match job.mode
-            {
-                PrecomputeMode::Standalone { system, request } => {
-                    summary::summarize(model.as_ref(), system, request, job.max_bytes, job.deadline)
+        let handle = tokio::spawn(bee_orchestrator::execution::inherit(
+            bee_orchestrator::execution::metered(spend, async move {
+                let started = Instant::now();
+                let result: Result<(String, Option<Checkpoint>, Option<Usage>), String> =
+                    match job.mode {
+                        PrecomputeMode::Standalone { system, request } => summary::summarize(
+                            model.as_ref(),
+                            system,
+                            request,
+                            job.max_bytes,
+                            job.deadline,
+                        )
                         .await
-                        .map(|(text, usage)| (text, None, usage))
-                }
-                PrecomputeMode::CacheHot {
-                    prefix,
-                    tools,
-                    catalog,
-                    words,
-                    fallback_system,
-                    fallback_request,
-                } => match summary::summarize_cache_hot(
-                    model.as_ref(),
-                    &prefix,
-                    &tools,
-                    &catalog,
-                    words,
-                    job.max_bytes,
-                    job.deadline,
-                )
-                .await
-                {
-                    Ok(out) => Ok((out.text, out.checkpoint, out.usage)),
-                    Err(_) if Instant::now() < job.deadline => summary::summarize(
-                        model.as_ref(),
-                        fallback_system,
-                        fallback_request,
-                        job.max_bytes,
-                        job.deadline,
-                    )
-                    .await
-                    .map(|(text, usage)| (text, None, usage)),
-                    Err(e) => Err(e),
-                },
-            };
-            let latency_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-            match result {
-                Ok((text, checkpoint, usage)) => {
-                    if let (Some(cap), Some(u)) = (&spend, &usage) {
-                        cap.record(model.id(), u);
-                    }
-                    if let Some(rec) = &metrics {
-                        rec.record(
-                            model.id(),
-                            usage.unwrap_or_default(),
+                        .map(|(text, usage)| (text, None, usage)),
+                        PrecomputeMode::CacheHot {
+                            prefix,
+                            tools,
+                            catalog,
+                            words,
+                            fallback_system,
+                            fallback_request,
+                        } => match summary::summarize_cache_hot(
+                            model.as_ref(),
+                            &prefix,
+                            &tools,
+                            &catalog,
+                            words,
+                            job.max_bytes,
+                            job.deadline,
+                        )
+                        .await
+                        {
+                            Ok(out) => Ok((out.text, out.checkpoint, out.usage)),
+                            Err(_) if Instant::now() < job.deadline => summary::summarize(
+                                model.as_ref(),
+                                fallback_system,
+                                fallback_request,
+                                job.max_bytes,
+                                job.deadline,
+                            )
+                            .await
+                            .map(|(text, usage)| (text, None, usage)),
+                            Err(e) => Err(e),
+                        },
+                    };
+                let latency_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+                match result {
+                    Ok((text, checkpoint, usage)) => {
+                        if let Some(rec) = &metrics {
+                            rec.record(
+                                model.id(),
+                                usage.unwrap_or_default(),
+                                latency_ms,
+                                None,
+                                METRICS_LABEL,
+                                "ok",
+                            );
+                        }
+                        Ok(PrecomputeCandidate {
+                            key: job.key,
+                            text,
+                            checkpoint,
+                            usage,
                             latency_ms,
-                            None,
-                            METRICS_LABEL,
-                            "ok",
-                        );
+                            billed: true,
+                        })
                     }
-                    Ok(PrecomputeCandidate {
-                        key: job.key,
-                        text,
-                        checkpoint,
-                        usage,
-                        latency_ms,
-                        billed: true,
-                    })
-                }
-                Err(err) => {
-                    if let Some(rec) = &metrics {
-                        rec.record(
-                            model.id(),
-                            Usage::default(),
-                            latency_ms,
-                            None,
-                            METRICS_LABEL,
-                            "error",
-                        );
+                    Err(err) => {
+                        if let Some(rec) = &metrics {
+                            rec.record(
+                                model.id(),
+                                Usage::default(),
+                                latency_ms,
+                                None,
+                                METRICS_LABEL,
+                                "error",
+                            );
+                        }
+                        Err(err)
                     }
-                    Err(err)
                 }
-            }
-        });
+            }),
+        ));
         self.in_flight = Some((key, handle));
     }
 

@@ -179,6 +179,8 @@ impl Storage {
         &self,
         attempt: Attempt,
         spec: crate::session::durable::OperationSpec,
+        now: u64,
+        clock: Option<super::Clock>,
     ) -> Result<super::journal::Journal, DriverError> {
         let sender = self.tx.as_ref().expect("live storage");
         let (tx, rx) = oneshot::channel();
@@ -187,7 +189,7 @@ impl Storage {
             .await
             .map_err(|_| DriverError::StorageClosed)?;
         let loaded = rx.await.map_err(|_| DriverError::StorageClosed)??;
-        super::journal::Journal::open(sender.downgrade(), attempt, spec, loaded).await
+        super::journal::Journal::open(sender.downgrade(), attempt, spec, loaded, now, clock).await
     }
     pub async fn admit(
         &self,

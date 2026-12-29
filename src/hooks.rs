@@ -1,20 +1,4 @@
-//! The loop hooks lifecycle (007-dynamic-grants, 024 FR-028–FR-034) — bee's own, Rig-shaped.
-//!
-//! Rig's `AgentHook`/`StepEvent`/`Flow` fire inside Rig's agent loop, which bee does not use (Rig is
-//! confined behind [`crate::provider::Model`]). Escalation needs the [`crate::sandbox::Sandbox`] and
-//! the audit ring, which Rig cannot see — so the lifecycle lives here. A [`LoopHook`] observes a
-//! [`StepEvent`] and returns a [`Flow`]; [`dispatch`] consults **every** hook that observes the event
-//! and combines what they returned into one [`Dispatch`]:
-//!
-//! - a refusal wins: if any hook returns [`Flow::Deny`], no grant is proposed for that event (FR-034);
-//! - grants proposed by several hooks are merged into one;
-//! - lease releases and tool refreshes accumulate.
-//!
-//! Hooks are pure — `&StepEvent → Flow` — and hold no mutable access to the session. What a flow
-//! means is carried out by its one consumer: `BeforeToolCall`, `KernelDenial` and `ProxyRefusal` by
-//! [`crate::call::run_call`]; `TurnStart` by [`crate::turn::turn_start`], at the top of every model
-//! turn in both loops. Every event offered here is dispatched, and every flow is acted on (FR-033).
-
+//! Bee's trusted policy and subprocess adapters for the orchestrator lifecycle.
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,87 +8,10 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::grants::{GrantDelta, GrantId};
-use crate::provider::ToolCall;
-
-/// A lifecycle event a hook observes. Borrows loop state; never owns it.
-pub enum StepEvent<'a> {
-    /// The top of a model turn — where leases expire and hooks may release them (007 US4, FR-028).
-    TurnStart { turn: u32 },
-    BeforeModelCall {
-        convo: &'a crate::provider::Conversation,
-        schemas: &'a [crate::provider::ToolSchema],
-    },
-    AfterToolResult {
-        call: &'a ToolCall,
-        result: &'a crate::tools::ToolResult,
-        audit: &'a [bee_core::AuditEvent],
-    },
-    /// Before a tool call executes.
-    BeforeToolCall(&'a ToolCall),
-    /// A drained audit event denied this call (bee-specific; the reactive-escalation trigger).
-    KernelDenial {
-        op: &'a str,
-        target: &'a str,
-        /// What a denied `file_open` asked for (`read`/`write`); `None` when the kernel did not say.
-        access: Option<&'a str>,
-        call: &'a ToolCall,
-    },
-    /// The interception proxy refused this call's request to an out-of-scope `host:port` (019 US3) —
-    /// the trigger for a consented target-scope widening — or, with `method` set, refused a request
-    /// to an in-scope target because its method is not in `[policy.http].methods` (harness-factory
-    /// 09), the trigger for a consented method widening.
-    ProxyRefusal {
-        host: &'a str,
-        port: u16,
-        method: Option<&'a str>,
-        call: &'a ToolCall,
-    },
-}
-
-/// The field-less discriminant of [`StepEvent`], used by [`LoopHook::observes`] to skip events a
-/// hook does not care about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StepEventKind {
-    TurnStart,
-    BeforeModelCall,
-    AfterToolResult,
-    BeforeToolCall,
-    KernelDenial,
-    ProxyRefusal,
-}
-
-impl StepEvent<'_> {
-    /// The kind of this event.
-    pub fn kind(&self) -> StepEventKind {
-        match self {
-            StepEvent::TurnStart { .. } => StepEventKind::TurnStart,
-            StepEvent::BeforeModelCall { .. } => StepEventKind::BeforeModelCall,
-            StepEvent::AfterToolResult { .. } => StepEventKind::AfterToolResult,
-            StepEvent::BeforeToolCall(_) => StepEventKind::BeforeToolCall,
-            StepEvent::KernelDenial { .. } => StepEventKind::KernelDenial,
-            StepEvent::ProxyRefusal { .. } => StepEventKind::ProxyRefusal,
-        }
-    }
-}
-
-/// A hook's returned action.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Flow {
-    /// Observe only.
-    Continue,
-    Terminate(String),
-    /// On `BeforeToolCall`: do not run the tool; the model is told a hook declined it (FR-031). On
-    /// any event: no grant is made for it, whatever another hook proposed (FR-034).
-    Deny(String),
-    /// Propose a grant: the widen cycle runs, and the triggering call is retried once if it widened
-    /// the scope (007 US1/US2).
-    Escalate(GrantDelta),
-    /// Release the named lease; the scope narrows at that turn start (007 US4, FR-032).
-    Deescalate(GrantId),
-    /// Re-register the MCP tools at this turn start (004 FR-043, 024 FR-030).
-    RefreshTools,
-}
+#[cfg(test)]
+use crate::{grants::GrantDelta, provider::ToolCall};
+pub use bee_orchestrator::hooks::{dispatch, dispatch_bounded, Dispatch, Flow, StepEventKind};
+pub type StepEvent<'a> = bee_orchestrator::hooks::StepEvent<'a, crate::tools::ToolResult>;
 
 /// A hook observing the loop lifecycle. Object-safe via `async_trait` so hooks live in a
 /// `Vec<Box<dyn LoopHook>>`.
@@ -129,94 +36,15 @@ pub trait LoopHook: Send + Sync {
     }
 }
 
-/// What every hook observing one event returned, combined (contracts/hooks.md).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Dispatch {
-    pub terminate: Option<String>,
-    /// The first refusal, by registration order. When set, `escalate` is `None`.
-    pub deny: Option<String>,
-    /// Every proposed grant, merged.
-    pub escalate: Option<GrantDelta>,
-    /// Every lease a hook released.
-    pub deescalate: Vec<GrantId>,
-    /// Whether any hook asked for the MCP tools to be refreshed.
-    pub refresh_tools: bool,
-}
-
-impl Dispatch {
-    /// Fold `other` into this, keeping the precedence rule.
-    pub fn merge(&mut self, other: Dispatch) {
-        if self.terminate.is_none() {
-            self.terminate = other.terminate;
-        }
-        if self.deny.is_none() {
-            self.deny = other.deny;
-        }
-        if let Some(d) = other.escalate {
-            match &mut self.escalate {
-                Some(mine) => mine.merge(d),
-                None => self.escalate = Some(d),
-            }
-        }
-        if self.deny.is_some() {
-            self.escalate = None;
-        }
-        self.deescalate.extend(other.deescalate);
-        self.refresh_tools |= other.refresh_tools;
+#[async_trait::async_trait]
+impl bee_orchestrator::hooks::Enforcement for Box<dyn LoopHook + '_> {
+    type Result = crate::tools::ToolResult;
+    fn observes(&self, kind: StepEventKind) -> bool {
+        self.as_ref().observes(kind)
     }
-
-    fn add(&mut self, flow: Flow) {
-        let one = match flow {
-            Flow::Continue => return,
-            Flow::Terminate(r) => Dispatch {
-                terminate: Some(r),
-                ..Dispatch::default()
-            },
-            Flow::Deny(r) => Dispatch {
-                deny: Some(r),
-                ..Dispatch::default()
-            },
-            Flow::Escalate(d) => Dispatch {
-                escalate: Some(d),
-                ..Dispatch::default()
-            },
-            Flow::Deescalate(id) => Dispatch {
-                deescalate: vec![id],
-                ..Dispatch::default()
-            },
-            Flow::RefreshTools => Dispatch {
-                refresh_tools: true,
-                ..Dispatch::default()
-            },
-        };
-        self.merge(one);
+    async fn on_event(&self, event: &StepEvent<'_>) -> Flow {
+        self.as_ref().on_event(event).await
     }
-}
-
-/// Dispatch an event to every hook that observes it, in registration order, and combine their flows.
-pub async fn dispatch(hooks: &[Box<dyn LoopHook>], ev: &StepEvent<'_>) -> Dispatch {
-    let kind = ev.kind();
-    let mut out = Dispatch::default();
-    for hook in hooks {
-        if hook.observes(kind) {
-            out.add(hook.on_event(ev).await);
-        }
-    }
-    out
-}
-
-/// Hook execution is an operation with the session's configured timeout.
-pub(crate) async fn dispatch_bounded(
-    hooks: &[Box<dyn LoopHook>],
-    event: &StepEvent<'_>,
-    timeout: std::time::Duration,
-) -> Dispatch {
-    tokio::time::timeout(timeout, dispatch(hooks, event))
-        .await
-        .unwrap_or_else(|_| Dispatch {
-            terminate: Some("lifecycle hook timed out".into()),
-            ..Dispatch::default()
-        })
 }
 
 /// Default per-invocation timeout for subprocess lifecycle hooks (seconds).

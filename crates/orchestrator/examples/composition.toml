@@ -1,0 +1,31 @@
+[[on]]
+name = "release"
+origin = "push"
+source = "inbox"
+topic = "requested"
+signals = ["approved"]
+
+[on.workflow]
+source = '''
+const result = await tools.call_workflow({name:"review", payload:inputs.envelope.payload});
+return {release:result};
+'''
+tools = []
+max_calls = 3
+max_evaluations = 6
+
+[on.workflow.children.review]
+source = '''
+const signed = await tools.wait_for_event({topic:"approved", call_id:inputs.envelope.id});
+if (!signed.payload.approved) return false;
+return await tools.call_workflow({name:"label", payload:inputs.envelope.payload.version});
+'''
+tools = []
+max_calls = 2
+max_evaluations = 4
+
+[on.workflow.children.review.children.label]
+source = 'return "v" + inputs.envelope.payload;'
+tools = []
+max_calls = 0
+max_evaluations = 1

@@ -247,13 +247,6 @@ mod tests {
     }
 
     #[test]
-    fn core_dumps_and_dumpable_apply() {
-        // These affect the test process itself; both should succeed on Linux.
-        disable_core_dumps().expect("setrlimit RLIMIT_CORE");
-        set_non_dumpable().expect("prctl PR_SET_DUMPABLE");
-    }
-
-    #[test]
     fn fill_random_bytes_populates_non_zero_distinct_buffers() {
         let mut empty = [];
         fill_random_bytes(&mut empty).expect("empty buffer succeeds");

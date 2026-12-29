@@ -585,7 +585,7 @@ impl ChildOwner<'_> {
 ///
 /// Idempotent: an entry that is already gone counts as removed. Anything else (a cgroup that is
 /// still populated, a permission error) is an error.
-fn remove_cgroup_tree(root: &std::path::Path) -> io::Result<()> {
+pub(crate) fn remove_cgroup_tree(root: &std::path::Path) -> io::Result<()> {
     fn gone<T>(result: io::Result<T>) -> io::Result<Option<T>> {
         match result {
             Ok(value) => Ok(Some(value)),
@@ -1587,7 +1587,7 @@ pub(crate) fn spawn_background_with_cwd(
     })
 }
 
-/// The `bee` binary that in-scope workers (`file-worker`, `python-worker`) are exec'd from: the
+/// The `bee` binary that in-scope workers (`file-worker`, `psychoscript-worker`) are exec'd from: the
 /// executable pinned at startup ([`crate::binary`]). Refused, with the restart message, once that
 /// file has been replaced or removed — a different build at the same path is not a safe worker.
 pub fn bee_executable() -> Result<PathBuf, String> {

@@ -2,7 +2,7 @@
 //!
 //! **Compile-time guarantee:** This module imports NO [`crate::provider::Model`] and constructs
 //! NO LLM provider client. Every `kind = "deterministic"` stage runs either a bounded TypeScript
-//! script via PsychoScript (or deprecated legacy Monty Python) or a direct typed `bee` tool
+//! script via PsychoScript or a direct typed `bee` tool
 //! invocation inside the stage's attenuated [`Sandbox`], validates its JSON output against
 //! `output_schema`, and returns a structured [`DeterministicStageResult`].
 
@@ -15,16 +15,16 @@ use serde_json::{json, Value};
 use thiserror::Error;
 
 use crate::hooks::{self, LoopHook, StepEvent};
+use crate::orchestration::{self, Error, Event, Origin, Workflow};
 use crate::provider::ToolCall;
 use crate::sandbox::Sandbox;
-use crate::script::{self, Request, Response};
 use crate::tools::{ToolRegistry, ToolResult};
 
 use super::validate::{load_stage_script_confined, resolve_stage_language};
 
-/// Default maximum tool calls permitted inside a single deterministic Monty stage.
+/// Default maximum tool calls permitted inside a single deterministic PsychoScript stage.
 pub const DEFAULT_STAGE_MAX_CALLS: u32 = 32;
-/// Default maximum interpreter resume turns for a deterministic Monty stage.
+/// Default maximum interpreter resume turns for a deterministic PsychoScript stage.
 pub const DEFAULT_STAGE_MAX_RUNS: u32 = 64;
 /// Default timeout for a deterministic stage if unspecified (seconds).
 pub const DEFAULT_STAGE_TIMEOUT_SECS: u64 = 60;
@@ -144,7 +144,7 @@ pub(crate) async fn run_deterministic_stage_with_hooks(
     })
 }
 
-async fn execute_tool_with_hooks(
+pub(crate) async fn execute_tool_with_hooks(
     stage_id: &str,
     call: &ToolCall,
     registry: &ToolRegistry,
@@ -320,153 +320,108 @@ async fn run_script_stage(
         .filter(|name| registry.contains(name) && !registry.is_script_tool(name))
         .cloned()
         .collect();
-    let inputs = json!({
-        "workflow": workflow_name,
-        "stage": stage_id,
-        "outputs": prior_outputs,
-        "workflow_inputs": workflow_inputs,
-        "trigger": trigger_payload.cloned().unwrap_or(Value::Null),
-        "item": foreach_item.cloned().unwrap_or(Value::Null),
-    });
+    let inputs = serde_json::Map::from_iter([
+        ("workflow".into(), workflow_name.into()),
+        ("stage".into(), stage_id.into()),
+        ("outputs".into(), json!(prior_outputs)),
+        ("workflow_inputs".into(), json!(workflow_inputs)),
+        (
+            "trigger".into(),
+            trigger_payload.cloned().unwrap_or_default(),
+        ),
+        ("item".into(), foreach_item.cloned().unwrap_or_default()),
+    ]);
 
-    let mut request = Request::Start {
-        source: source.to_string(),
-        inputs,
-        visual: false,
-        tools: allowed.clone(),
+    let failure = |e: Error| match e {
+        Error::Denied(tool) => DeterministicError::DisallowedTool {
+            stage: stage_id.into(),
+            tool,
+        },
+        Error::Calls(limit) | Error::Evaluations(limit) => DeterministicError::CallBudget {
+            stage: stage_id.into(),
+            limit,
+        },
+        e => DeterministicError::Script {
+            stage: stage_id.into(),
+            detail: e.to_string(),
+        },
     };
-    let mut call_count = 0u32;
-
-    for _run in 0..DEFAULT_STAGE_MAX_RUNS {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(DeterministicError::Timeout {
-                stage: stage_id.to_string(),
-                secs: timeout_secs,
-            });
-        }
-        let remaining = deadline.saturating_duration_since(now);
-        let response = tokio::time::timeout(remaining, script::execute(lang, request, sandbox))
-            .await
-            .map_err(|_| DeterministicError::Timeout {
-                stage: stage_id.to_string(),
-                secs: timeout_secs,
-            })?
-            .map_err(|detail| DeterministicError::Script {
-                stage: stage_id.to_string(),
-                detail,
-            })?;
-        sandbox.settle().await;
-
-        match response {
-            Response::Complete { value } => {
-                let status = value
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .map(|s| match s {
-                        "blocked" => StageStatus::Blocked,
-                        "failed" => StageStatus::Failed,
-                        _ => StageStatus::Completed,
-                    })
-                    .unwrap_or(StageStatus::Completed);
-                return Ok((status, value, call_count));
-            }
-            Response::Error { message } => {
-                return Err(DeterministicError::Script {
-                    stage: stage_id.to_string(),
-                    detail: message,
-                });
-            }
-            Response::Call {
-                name,
-                arguments,
-                snapshot,
-            } => {
-                if !allowed.iter().any(|a| a == &name) || !registry.contains(&name) {
-                    return Err(DeterministicError::DisallowedTool {
-                        stage: stage_id.to_string(),
-                        tool: name,
-                    });
-                }
-                call_count += 1;
-                if call_count > max_calls {
-                    return Err(DeterministicError::CallBudget {
-                        stage: stage_id.to_string(),
-                        limit: max_calls,
-                    });
-                }
-                let call = ToolCall {
-                    id: format!("workflow:{stage_id}:call:{call_count}"),
-                    name,
-                    arguments,
-                    signature: None,
-                };
-                let res = execute_tool_with_hooks(
-                    stage_id,
-                    &call,
-                    registry,
-                    sandbox,
-                    hooks,
-                    deadline,
-                    timeout_secs,
-                )
-                .await?;
-                let result = crate::tools::runtime::format_codemode_result(&res);
-                request = Request::Resume {
-                    snapshot,
-                    result,
-                    tools: allowed.clone(),
-                };
-            }
-            Response::Batch { calls, snapshot } => {
-                let mut results = Vec::with_capacity(calls.len());
-                for proposed in calls {
-                    let name = proposed.name;
-                    let arguments = proposed.arguments;
-                    if !allowed.iter().any(|a| a == &name) || !registry.contains(&name) {
-                        return Err(DeterministicError::DisallowedTool {
-                            stage: stage_id.to_string(),
-                            tool: name,
-                        });
-                    }
-                    call_count += 1;
-                    if call_count > max_calls {
-                        return Err(DeterministicError::CallBudget {
-                            stage: stage_id.to_string(),
-                            limit: max_calls,
-                        });
-                    }
-                    let call = ToolCall {
-                        id: format!("workflow:{stage_id}:call:{call_count}"),
-                        name,
-                        arguments,
-                        signature: None,
-                    };
-                    let res = execute_tool_with_hooks(
-                        stage_id,
-                        &call,
-                        registry,
-                        sandbox,
-                        hooks,
-                        deadline,
-                        timeout_secs,
-                    )
-                    .await?;
-                    results.push(crate::tools::runtime::format_codemode_result(&res));
-                }
-                request = Request::Resume {
-                    snapshot,
-                    result: Value::Array(results),
-                    tools: allowed.clone(),
-                };
-            }
-        }
+    let event = Event {
+        origin: Origin::Internal,
+        source: workflow_name.into(),
+        topic: "stage::start".into(),
+        id: stage_id.into(),
+        payload: Value::Null,
+    };
+    let run = Workflow {
+        source: source.into(),
+        tools: allowed,
+        max_calls,
+        children: Default::default(),
+        max_evaluations: DEFAULT_STAGE_MAX_RUNS,
     }
+    .start(event, inputs)
+    .map_err(&failure)?;
+    let (value, count, _) = orchestration::drive(
+        run,
+        lang,
+        sandbox,
+        deadline,
+        || DeterministicError::Timeout {
+            stage: stage_id.into(),
+            secs: timeout_secs,
+        },
+        failure,
+        StageHost {
+            stage_id,
+            registry,
+            hooks,
+            deadline,
+            timeout_secs,
+        },
+    )
+    .await?;
+    let status = match value.get("status").and_then(Value::as_str) {
+        Some("blocked") => StageStatus::Blocked,
+        Some("failed") => StageStatus::Failed,
+        _ => StageStatus::Completed,
+    };
+    Ok((status, value, count))
+}
 
-    Err(DeterministicError::CallBudget {
-        stage: stage_id.to_string(),
-        limit: DEFAULT_STAGE_MAX_RUNS,
-    })
+struct StageHost<'a> {
+    stage_id: &'a str,
+    registry: &'a ToolRegistry,
+    hooks: &'a [Box<dyn LoopHook>],
+    deadline: Instant,
+    timeout_secs: u64,
+}
+impl orchestration::Host for StageHost<'_> {
+    type Failure = DeterministicError;
+    async fn tool(
+        &mut self,
+        sandbox: &mut Sandbox,
+        ordinal: u32,
+        proposed: crate::script::ProposedCall,
+    ) -> Result<Value, Self::Failure> {
+        let call = ToolCall {
+            id: format!("workflow:{}:call:{ordinal}", self.stage_id),
+            name: proposed.name,
+            arguments: proposed.arguments,
+            signature: None,
+        };
+        let result = execute_tool_with_hooks(
+            self.stage_id,
+            &call,
+            self.registry,
+            sandbox,
+            self.hooks,
+            self.deadline,
+            self.timeout_secs,
+        )
+        .await?;
+        Ok(crate::tools::runtime::format_codemode_result(&result))
+    }
 }
 
 /// Interpolate `{{item}}`, `{{input.<name>}}`, `{{trigger.<field>}}`, or `{{stage.field}}`

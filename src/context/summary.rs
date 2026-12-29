@@ -235,7 +235,7 @@ pub async fn summarize_cache_hot(
             attachments: Vec::new(),
         });
         let choice = ToolChoice::tool(COMPACTION_SUBMIT_TOOL);
-        match crate::episode::complete_with_retry_choice(
+        match bee_orchestrator::conversation::request::summarize_with_retry(
             model,
             &req_convo,
             tools,
@@ -288,7 +288,7 @@ pub async fn summarize_cache_hot(
         attachments: Vec::new(),
     });
     let choice = ToolChoice::None;
-    let turn = crate::episode::complete_with_retry_choice(
+    let turn = bee_orchestrator::conversation::request::summarize_with_retry(
         model,
         &req_convo,
         tools,
@@ -365,8 +365,15 @@ pub async fn summarize(
             attachments: Vec::new(),
         }],
     };
-    let turn =
-        crate::episode::complete_with_retry(model, &convo, &[], MAX_RETRIES, deadline).await?;
+    let turn = bee_orchestrator::conversation::request::summarize_with_retry(
+        model,
+        &convo,
+        &[],
+        None,
+        MAX_RETRIES,
+        deadline,
+    )
+    .await?;
     let text = turn.text.unwrap_or_default().trim().to_string();
     if text.is_empty() {
         return Err("the summary call returned no text".into());

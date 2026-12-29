@@ -7,6 +7,7 @@
 //! call lifecycle can make: it handles `wake_create` with a condition itself
 //! (`prepare` and `finish`, from `crate::call`).
 
+use crate::wakeup::condition::ConditionTool;
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -170,8 +171,9 @@ pub(crate) fn finish(registry: &ToolRegistry, pending: Pending, first: Option<Se
         check_every,
         condition,
     } = pending;
+    let mut job = None;
     let first =
-        first.unwrap_or_else(|| crate::wakeup::check::look_at_job(&wakeups, registry, &condition));
+        first.unwrap_or_else(|| crate::wakeup::check::look_at_job(registry, &condition, &mut job));
     let saw = match &first {
         Seen::Met { seen } | Seen::Suspect { seen } => {
             return ToolResult::ok(format!(
@@ -189,6 +191,7 @@ pub(crate) fn finish(registry: &ToolRegistry, pending: Pending, first: Option<Se
         }
         Seen::Waiting { seen, .. } => seen.clone(),
     };
+    let job = job.map(|(id, done)| (id.to_owned(), done));
     match wakeups.create_watch(
         condition,
         first,
@@ -197,12 +200,17 @@ pub(crate) fn finish(registry: &ToolRegistry, pending: Pending, first: Option<Se
         args.timezone.as_deref(),
         args.until.as_deref(),
     ) {
-        Ok(c) => ToolResult::ok(format!(
-            "Created {}. It is now {}. Checked once just now, the check saw:\n{}",
-            line(&c.wakeup, c.now),
-            when::describe(c.now, &c.wakeup.tz()),
-            quote_seen("wake_create", &saw)
-        )),
+        Ok(c) => {
+            if let Some((id, done)) = job {
+                wakeups.watch_job(&id, done)
+            }
+            ToolResult::ok(format!(
+                "Created {}. It is now {}. Checked once just now, the check saw:\n{}",
+                line(&c.wakeup, c.now),
+                when::describe(c.now, &c.wakeup.tz()),
+                quote_seen("wake_create", &saw)
+            ))
+        }
         Err(e) => ToolResult::error(format!("wake_create: {e}")),
     }
 }

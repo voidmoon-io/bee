@@ -7,7 +7,7 @@
 //! * OpenAI: `GET /v1/organization/costs` (`Authorization: Bearer`, `bucket_width=1d`, amounts in
 //!   **USD** under `amount.value`, paginated via `has_more` / `next_page`).
 //!
-//! Responses are cached at `$XDG_STATE_HOME/bee/credits/<provider>.json` for [`CACHE_TTL_SECS`]
+//! Responses are cached at `$XDG_CACHE_HOME/bee/credits/<provider>.json` for [`CACHE_TTL_SECS`]
 //! (bypassed by `--refresh`). Missing keys, HTTP errors, and malformed responses never fail
 //! `bee credits`: they return [`ProviderCostLookup::Fallback`] with a single-line reason so the
 //! caller falls back to local `events.jsonl` spend.
@@ -59,13 +59,12 @@ pub enum ProviderCostLookup {
     Fallback { reason: String },
 }
 
-/// Default cache directory: `$XDG_STATE_HOME/bee/credits`, falling back to
-/// `~/.local/state/bee/credits`.
+/// Default cache directory: `$XDG_CACHE_HOME/bee/credits`, falling back to
+/// `~/.cache/bee/credits`.
 pub fn default_cache_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    let dir = base.join("bee").join("credits");
+    let dir = bee_userspace::os::paths::Root::Cache
+        .current()?
+        .join("credits");
     let _ = std::fs::create_dir_all(&dir);
     Some(dir)
 }

@@ -240,9 +240,8 @@ pub fn collect_report_from_layers(
     // 1. Binary & worker executable readiness.
     checks.push(check_executable(&exe));
 
-    // 2. Embedded script runtimes (TypeScript PsychoScript primary, optional legacy Python).
+    // 2. Embedded TypeScript runtime.
     checks.push(check_psychoscript_runtime());
-    checks.push(check_legacy_python_runtime());
 
     // 3. OS & kernel sandbox backends.
     checks.push(check_backends(&support));
@@ -471,8 +470,6 @@ fn compiled_features() -> Vec<&'static str> {
         "purple",
         #[cfg(feature = "concurrent")]
         "concurrent",
-        #[cfg(feature = "legacy-python")]
-        "legacy-python",
     ]
 }
 
@@ -539,46 +536,6 @@ fn check_psychoscript_runtime() -> DoctorCheck {
                 "Rebuild bee cleanly with `cargo build --release --locked --features full`.".into(),
             ),
         },
-    }
-}
-
-fn check_legacy_python_runtime() -> DoctorCheck {
-    #[cfg(feature = "legacy-python")]
-    {
-        match bee::python::compile_check("1") {
-            Ok(()) => DoctorCheck {
-                id: "runtime.legacy_python".into(),
-                category: "runtime".into(),
-                status: CheckStatus::Pass,
-                summary: format!(
-                    "legacy Python codemode runtime compiled in ({})",
-                    bee::python::RUNTIME_ID
-                ),
-                detail: None,
-                fix: None,
-            },
-            Err(err) => DoctorCheck {
-                id: "runtime.legacy_python".into(),
-                category: "runtime".into(),
-                status: CheckStatus::Fail,
-                summary: format!("legacy Monty Python runtime smoke check failed: {err}"),
-                detail: None,
-                fix: Some(
-                    "Rebuild without `--features legacy-python` or inspect Monty build.".into(),
-                ),
-            },
-        }
-    }
-    #[cfg(not(feature = "legacy-python"))]
-    {
-        DoctorCheck {
-            id: "runtime.legacy_python".into(),
-            category: "runtime".into(),
-            status: CheckStatus::Pass,
-            summary: "TypeScript-only build (deprecated legacy-python feature disabled)".into(),
-            detail: Some("Enable `--features legacy-python` only if you still run legacy Monty Python scripts.".into()),
-            fix: None,
-        }
     }
 }
 
@@ -1114,7 +1071,8 @@ fn summarize_checks(checks: &[DoctorCheck]) -> DoctorSummary {
 
 /// Scrub the current user's `$HOME` directory prefix from every path and text field in `report`.
 pub fn redact_report(report: &mut DoctorReport) {
-    let Some(home) = std::env::var_os("HOME").map(|h| h.to_string_lossy().into_owned()) else {
+    let Some(home) = bee_userspace::os::paths::home().map(|h| h.to_string_lossy().into_owned())
+    else {
         return;
     };
     if home.is_empty() || home == "/" {
@@ -1232,10 +1190,19 @@ pub async fn request_guidance(
     prompt.push_str("\n```\n");
 
     let convo = Conversation::new(DOCTOR_SYSTEM_PROMPT, prompt);
-    let turn = tokio::time::timeout(timeout, model.complete(&convo, &[]))
-        .await
-        .map_err(|_| format!("`--ask` timed out after {}s", timeout.as_secs()))?
-        .map_err(|e| format!("provider error during `--ask`: {e}"))?;
+    let turn = tokio::time::timeout(
+        timeout,
+        bee_orchestrator::execution::complete(
+            bee_orchestrator::execution::Purpose::Diagnostic,
+            model,
+            &convo,
+            &[],
+            None,
+        ),
+    )
+    .await
+    .map_err(|_| format!("`--ask` timed out after {}s", timeout.as_secs()))?
+    .map_err(|e| format!("provider error during `--ask`: {e}"))?;
 
     let advice = turn
         .text

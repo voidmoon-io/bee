@@ -2,7 +2,7 @@
 
 The smoke task uses the deployed AX runner image. AX launches its own runner,
 which supervises commands; Bee runs with `--host` inside that sandbox.
-The mock provider checks remote tool execution and feedback persistence without
+The mock provider checks remote tool execution without
 model charges. `live.toml` targets the cluster Anthropic proxy, with a placeholder
 BEE_API_KEY; the real credential remains in the proxy.
 
@@ -13,4 +13,4 @@ The AX SSH CLI also does not forward stdin; uploads require the guest WriteFile 
 
 Run artifacts belong under /workspace/bee-smoke; retrieve them before suspension.
 AX Running means the runner is available, not that Bee passed: inspect Bee's exit
-status and transcript. No feedback is sent to Linear by this smoke test.
+status and transcript.

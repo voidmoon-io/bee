@@ -11,7 +11,7 @@ pub(super) const SCHEMA: &str = "CREATE TABLE checkpoints (
 impl Store {
     /// Store bytes before proposing a Script::Suspend transition. An unreferenced blob is safe;
     /// a child cannot be admitted by commit unless its referenced bytes are already present.
-    /// Only a trusted runtime producer may supply bytes; this store does not authenticate Monty.
+    /// Only a trusted runtime producer may supply bytes; this store does not authenticate checkpoint bytes.
     pub fn put_checkpoint(
         &mut self,
         activation: ActivationId,
@@ -137,39 +137,4 @@ pub(super) fn reclaim(
         }
     }
     Ok(())
-}
-
-impl Store {
-    /// Release this owner's uncommitted staging protection. Live continuations
-    /// remain protected by authoritative state even when they share this digest.
-    pub fn abandon_checkpoint(
-        &mut self,
-        activation: ActivationId,
-        reference: &CheckpointRef,
-    ) -> Result<(), StoreError> {
-        let result = (|| {
-            self.check()?;
-            if activation != self.activation {
-                return Err(StoreError::Stale);
-            }
-            let tx = self
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let owner: String =
-                tx.query_row("SELECT owner FROM session WHERE singleton=1", [], |r| {
-                    r.get(0)
-                })?;
-            if owner != activation.0.to_string() {
-                return Err(StoreError::Stale);
-            }
-            let snapshot = read_snapshot(&tx, &self.session)?;
-            let mut staged = self.staged_checkpoints.clone();
-            staged.remove(&reference.sha256);
-            reclaim(&tx, &snapshot, &staged)?;
-            tx.commit()?;
-            self.staged_checkpoints = staged;
-            Ok(())
-        })();
-        self.finish(result)
-    }
 }

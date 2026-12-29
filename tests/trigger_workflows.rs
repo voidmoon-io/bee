@@ -51,7 +51,7 @@ fn write_file(dir: &std::path::Path, rel: &str, content: &str) -> std::path::Pat
 }
 
 #[test]
-fn validate_rejects_bad_cron_bad_monty_mutating_tools_and_ceiling_exceeding_policies() {
+fn validate_rejects_bad_cron_bad_psychoscript_mutating_tools_and_ceiling_exceeding_policies() {
     let dir = tempfile::tempdir().unwrap();
     let ceiling = write_file(
         dir.path(),
@@ -90,7 +90,7 @@ fn validate_rejects_bad_cron_bad_monty_mutating_tools_and_ceiling_exceeding_poli
     assert_eq!(report.name, "watch-ok");
     assert!(report.attenuated_against_ceiling);
 
-    // 2. Bad cron + bad Monty syntax + mutating probe tool (`bash`) + action policy exceeding ceiling.
+    // 2. Bad cron + bad PsychoScript syntax + mutating probe tool (`bash`) + action policy exceeding ceiling.
     let bad_path = write_file(
         dir.path(),
         "bad.toml",
@@ -442,7 +442,7 @@ async fn rate_limit_window_and_schedule_gate_and_probe_failure_alerting() {
     assert!(fail2.failure_alert, "{fail2:?}");
     assert_eq!(fail2.consecutive_failures, 2);
     assert_eq!(store.load_state().unwrap().cursor_state["cursor"], 42);
-    assert!(store.recent_history(10).unwrap().len() >= 4);
+    assert!(store.recent_history_tail(10).unwrap().entries.len() >= 4);
 }
 
 struct MockCiMcpTool {
@@ -648,68 +648,6 @@ fn cli_trigger_validate_tick_and_status_run_without_provider_when_no_wake() {
     assert_eq!(status_json["history"].as_array().unwrap().len(), 1);
 }
 
-#[cfg(feature = "legacy-python")]
-#[tokio::test]
-async fn legacy_python_probes_still_work_via_language_field_and_py_extension() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = TriggerStore::open(dir.path().join("state")).unwrap();
-    let registry = ToolRegistry::new();
-    let mut sandbox = Sandbox::host(vec![]);
-
-    // 1. Explicit `language = "python"` inline script.
-    let inline_py = TriggerSpec::from_toml(
-        "[trigger]\nname = \"py-inline\"\nevent = \"ping\"\n\n\
-         [probe]\npolicy = \"/dev/null\"\nlanguage = \"python\"\nscript = \"{'wake': False, 'reason': 'legacy-py'}\"\ntools = []\n\n\
-         [wake]\npolicy = \"/dev/null\"\ntask = \"noop\"\n",
-        Some(dir.path().to_path_buf()),
-    )
-    .unwrap();
-    let r1 = tick(
-        &inline_py,
-        &store,
-        &registry,
-        &mut sandbox,
-        &TickOptions {
-            now: utc(2026, 12, 6, 12, 0, 0),
-            ..Default::default()
-        },
-        |_ctx| async { unreachable!() },
-    )
-    .await
-    .unwrap();
-    assert!(!r1.llm_called);
-    assert!(matches!(r1.outcome, TickOutcome::CheckedNoWake { .. }));
-
-    // 2. `.py` `script_path` infers Python automatically.
-    write_file(
-        dir.path(),
-        "probe.py",
-        "{'wake': False, 'reason': 'inferred-py'}\n",
-    );
-    let file_py = TriggerSpec::from_toml(
-        "[trigger]\nname = \"py-file\"\nevent = \"ping\"\n\n\
-         [probe]\npolicy = \"/dev/null\"\nscript_path = \"probe.py\"\ntools = []\n\n\
-         [wake]\npolicy = \"/dev/null\"\ntask = \"noop\"\n",
-        Some(dir.path().to_path_buf()),
-    )
-    .unwrap();
-    let r2 = tick(
-        &file_py,
-        &store,
-        &registry,
-        &mut sandbox,
-        &TickOptions {
-            now: utc(2026, 12, 6, 12, 5, 0),
-            ..Default::default()
-        },
-        |_ctx| async { unreachable!() },
-    )
-    .await
-    .unwrap();
-    assert!(!r2.llm_called);
-    assert!(matches!(r2.outcome, TickOutcome::CheckedNoWake { .. }));
-}
-
 #[tokio::test]
 async fn per_minute_guard_prevents_duplicate_cron_ticks_within_same_minute() {
     let dir = tempfile::tempdir().unwrap();
@@ -777,94 +715,6 @@ async fn per_minute_guard_prevents_duplicate_cron_ticks_within_same_minute() {
     assert!(matches!(next.outcome, TickOutcome::CheckedNoWake { .. }));
 }
 
-/// The second tick starts only once the first is inside its wake, and the first leaves its wake
-/// only once the second has returned: the overlap is real on every run, with no timing involved.
-#[cfg(unix)]
-#[tokio::test]
-async fn overlapping_ticks_are_serialized_by_flock_without_double_wake() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = TriggerStore::open(dir.path().join("state")).unwrap();
-    let spec = TriggerSpec::from_toml(
-        "[trigger]\nname = \"lock-test\"\nevent = \"ci.failed\"\ncooldown_secs = 600\n\n\
-         [probe]\npolicy = \"/dev/null\"\nscript = \"return { wake: true, dedup_key: 'build-42', reason: 'red' };\"\ntools = []\n\n\
-         [wake]\npolicy = \"/dev/null\"\ntask = \"Fix build\"\n",
-        Some(dir.path().to_path_buf()),
-    )
-    .unwrap();
-    let now = utc(2026, 12, 6, 11, 0, 0);
-    let wakes = Arc::new(AtomicUsize::new(0));
-    let (in_wake_tx, in_wake_rx) = tokio::sync::oneshot::channel::<()>();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-
-    let first = {
-        let (spec, store, wakes) = (spec.clone(), store.clone(), wakes.clone());
-        tokio::spawn(async move {
-            let registry = ToolRegistry::new();
-            let mut sandbox = Sandbox::host(vec![]);
-            tick(
-                &spec,
-                &store,
-                &registry,
-                &mut sandbox,
-                &TickOptions {
-                    now,
-                    ..Default::default()
-                },
-                move |_ctx| async move {
-                    wakes.fetch_add(1, Ordering::SeqCst);
-                    in_wake_tx.send(()).unwrap();
-                    release_rx.await.unwrap();
-                    Ok(WakeOutcome {
-                        status: "Completed".into(),
-                        detail: None,
-                        ..Default::default()
-                    })
-                },
-            )
-            .await
-            .unwrap()
-        })
-    };
-
-    in_wake_rx.await.expect("first tick must reach its wake");
-    let registry = ToolRegistry::new();
-    let mut sandbox = Sandbox::host(vec![]);
-    let wakes_c = wakes.clone();
-    let second = tick(
-        &spec,
-        &store,
-        &registry,
-        &mut sandbox,
-        &TickOptions {
-            now,
-            ..Default::default()
-        },
-        move |_ctx| async move {
-            wakes_c.fetch_add(1, Ordering::SeqCst);
-            Ok(WakeOutcome::default())
-        },
-    )
-    .await
-    .unwrap();
-    // The overlapping tick gives up at once (it used to queue behind the lock).
-    assert!(
-        matches!(second.outcome, TickOutcome::SkippedBusy {}),
-        "{second:?}"
-    );
-
-    release_tx.send(()).unwrap();
-    let first = first.await.unwrap();
-    assert!(
-        matches!(first.outcome, TickOutcome::Woken { .. }),
-        "{first:?}"
-    );
-    assert_eq!(
-        wakes.load(Ordering::SeqCst),
-        1,
-        "the tick lock must prevent overlapping double wakes"
-    );
-}
-
 #[tokio::test]
 async fn wake_failure_preserves_cursor_increments_failures_and_trips_alert() {
     let dir = tempfile::tempdir().unwrap();
@@ -927,7 +777,7 @@ async fn wake_failure_preserves_cursor_increments_failures_and_trips_alert() {
         store.load_state().unwrap().cursor_state["last_seen"],
         "v1.0.0"
     );
-    let hist = store.recent_history(10).unwrap();
+    let hist = store.recent_history_tail(10).unwrap().entries;
     assert_eq!(hist.len(), 2);
     assert_eq!(hist[1].outcome, bee::trigger::TickOutcomeKind::WakeFailed);
     assert!(hist[1].failure_alert);
@@ -1041,7 +891,7 @@ async fn moon_381_wake_workflow_injects_framed_and_structured_trigger_payload_an
 ) {
     use bee::trigger::execute_workflow_wake;
     use bee::workflow::{
-        LiveAgentExecutor, ValidateOptions as WfValidateOptions, WorkflowRunOptions, WorkflowStore,
+        LiveAgentExecutor, ValidateOptions as WfValidateOptions, WorkflowRunOptions,
     };
 
     let dir = tempfile::tempdir().unwrap();
@@ -1099,7 +949,7 @@ output_schema = { type = "object", required = ["triaged"], properties = { triage
     // 1. Successful wake.workflow run records `workflow_run_id` and `workflow_status = "completed"`.
     let seen_agent_prompt = Arc::new(std::sync::Mutex::new(String::new()));
     let seen_agent_prompt_c = seen_agent_prompt.clone();
-    let wf_store_dir = dir.path().join("wf-checkpoints");
+    let workflows = store.workflows().clone();
     let wf_path_c = wf_path.clone();
 
     let rep = tick(
@@ -1131,7 +981,7 @@ output_schema = { type = "object", required = ["triaged"], properties = { triage
                     validate_opts: WfValidateOptions {
                         skip_policy_compile: true,
                     },
-                    checkpoint_store: Some(WorkflowStore::open(wf_store_dir).unwrap()),
+                    checkpoint_store: Some(workflows),
                     agent_executor: Some(executor),
                     ..Default::default()
                 },
@@ -1156,12 +1006,44 @@ output_schema = { type = "object", required = ["triaged"], properties = { triage
         other => panic!("expected Woken, got {other:?}"),
     };
     assert_eq!(wf_status, "completed");
+    assert!(store.workflows().load(&run_id).is_ok());
+    let reopened = bee::workflow::WorkflowStore::open(store.dir().to_owned()).unwrap();
+    assert_eq!(reopened.load(&run_id).unwrap().run_id, run_id);
+    let upgraded = dir.path().join("upgraded");
+    let run_path = upgraded
+        .join("workflow-runs")
+        .join(format!(".run-{run_id}"));
+    std::fs::create_dir_all(&run_path).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&run_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let copy = run_path.join("journal.sqlite3");
+    rusqlite::Connection::open(store.workflows().path_for(&run_id).unwrap())
+        .unwrap()
+        .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+        .unwrap();
+    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let migrated = TriggerStore::open(&upgraded).unwrap();
+    std::fs::remove_file(copy).unwrap();
+    assert_eq!(migrated.workflows().load(&run_id).unwrap().run_id, run_id);
+    let timeline = |store: &TriggerStore| {
+        bee_orchestrator::journal::Journal::open_read_only(
+            &store.workflows().path_for(&run_id).unwrap(),
+        )
+        .unwrap()
+        .stage_timeline(&run_id)
+        .unwrap()
+        .unwrap()
+    };
+    let before = timeline(&store);
+    assert_eq!(before["effects"][0]["kind"], "model", "{before}");
+    assert_eq!(before["effects"][0]["settled"], true);
+    assert_eq!(timeline(&migrated), before);
     assert_eq!(
         store.load_state().unwrap().cursor_state["last_id"],
         "ALRT-42"
     );
 
-    let hist = store.recent_history(10).unwrap();
+    let hist = store.recent_history_tail(10).unwrap().entries;
     assert_eq!(hist.len(), 1);
     assert_eq!(hist[0].workflow_run_id.as_deref(), Some(run_id.as_str()));
     assert_eq!(hist[0].workflow_status.as_deref(), Some("completed"));
@@ -1251,7 +1133,7 @@ script = "return { status: 'blocked', reason: 'missing approval' };"
         .cursor_state
         .get("last_id")
         .is_some());
-    let bhist = blocked_store.recent_history(10).unwrap();
+    let bhist = blocked_store.recent_history_tail(10).unwrap().entries;
     assert_eq!(bhist.len(), 1);
     assert_eq!(bhist[0].outcome, bee::trigger::TickOutcomeKind::Woken);
     assert_eq!(bhist[0].wake_status.as_deref(), Some("blocked"));
@@ -1350,9 +1232,9 @@ async fn dlq_persists_event_failures_and_rate_limits_and_enforces_event_name_mat
     )
     .await;
     assert!(mismatch.is_err());
-    assert!(store.recent_dlq(10).unwrap().is_empty());
+    assert!(store.recent_dlq_tail(10).unwrap().entries.is_empty());
 
-    // 2. WakeFailed persists event payload to dlq.jsonl.
+    // 2. WakeFailed persists event payload to the dead-letter queue.
     let wake_fail = tick(
         &spec,
         &store,
@@ -1442,7 +1324,7 @@ async fn dlq_persists_event_failures_and_rate_limits_and_enforces_event_name_mat
         TickOutcome::Suppressed { ref by, .. } if by == "rate_limit"
     ));
 
-    // 6. ProbeFailed persists event payload to dlq.jsonl.
+    // 6. ProbeFailed persists event payload to the dead-letter queue.
     let broken_spec = TriggerSpec::from_toml(
         "[trigger]\nname = \"evt-dlq\"\nevent = \"github.release\"\n\n\
          [probe]\npolicy = \"/dev/null\"\nscript = \"return 'bad-verdict';\"\ntools = []\n\n\
@@ -1471,7 +1353,7 @@ async fn dlq_persists_event_failures_and_rate_limits_and_enforces_event_name_mat
         TickOutcome::ProbeFailed { .. }
     ));
 
-    let dlq = store.recent_dlq(10).unwrap();
+    let dlq = store.recent_dlq_tail(10).unwrap().entries;
     assert_eq!(dlq.len(), 3);
     assert_eq!(dlq[0].reason, "wake_failed");
     assert_eq!(dlq[0].event_payload, Some(json!({"tag": "v1.0"})));
@@ -1634,25 +1516,26 @@ async fn scheduler_cron_firing_event_fanout_failure_recovery_and_graceful_shutdo
     let names: Vec<&str> = routed.iter().map(|r| r.trigger.as_str()).collect();
     assert_eq!(names, vec!["rel-a", "rel-b"]);
 
-    // 4. Continuous run loop receives channel events and shuts down gracefully on watch signal.
-    let (in_tx, in_rx) = tokio::sync::mpsc::channel(16);
+    // 4. Continuous run loop receives durable events and shuts down gracefully on watch signal.
+    let inbox = scheduler.inbox();
     let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
     let sched_bg = scheduler.clone();
     let run_handle = tokio::spawn(async move {
-        let mut in_rx = in_rx;
         sched_bg
-            .run(&mut in_rx, ShutdownSignals::graceful_only(shut_rx))
+            .run(ShutdownSignals::new(
+                shut_rx,
+                tokio::sync::watch::channel(false).1,
+            ))
             .await
     });
 
-    in_tx
-        .send(IncomingWebhookEvent {
+    inbox
+        .submit(IncomingWebhookEvent {
             source: "ci".into(),
             event_name: "ci.failed".into(),
             payload: json!({"run": 77}),
             received_at: None,
         })
-        .await
         .unwrap();
 
     // Wait briefly until `ci-only` runs, then trigger graceful shutdown.
@@ -1777,24 +1660,20 @@ async fn webhook_ingress_enforces_hmac_bearer_size_rate_limit_and_isolation() {
         })
         .unwrap();
 
-    let (in_tx, in_rx) = tokio::sync::mpsc::channel(32);
     let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
-    let server = WebhookServer::bind(
-        "127.0.0.1:0".parse().unwrap(),
-        resolved,
-        scheduler.event_route_counts(),
-        in_tx,
-    )
-    .await
-    .unwrap();
+    let server = WebhookServer::bind("127.0.0.1:0".parse().unwrap(), resolved, scheduler.inbox())
+        .await
+        .unwrap();
     let base = format!("http://{}", server.local_addr());
 
     let server_task = tokio::spawn(server.serve(shut_rx.clone()));
     let sched_bg = scheduler.clone();
     let sched_task = tokio::spawn(async move {
-        let mut in_rx = in_rx;
         sched_bg
-            .run(&mut in_rx, ShutdownSignals::graceful_only(shut_rx))
+            .run(ShutdownSignals::new(
+                shut_rx,
+                tokio::sync::watch::channel(false).1,
+            ))
             .await
     });
 
@@ -2246,7 +2125,7 @@ async fn blocked_workflow_wake_is_recorded_distinctly_and_not_rerun() {
     );
     assert_eq!(state.consecutive_failures, 0);
     assert_eq!(state.consecutive_wake_failures, 0);
-    let hist = store.recent_history(10).unwrap();
+    let hist = store.recent_history_tail(10).unwrap().entries;
     assert_eq!(hist.len(), 1);
     assert_eq!(hist[0].outcome, bee::trigger::TickOutcomeKind::Woken);
     assert_eq!(hist[0].wake_status.as_deref(), Some("blocked"));
@@ -2462,7 +2341,7 @@ fn validate_requires_probe_policy_that_actually_denies_writes() {
 }
 
 /// An executor that fails before producing any report, as an unreadable policy, a probe session
-/// that cannot be built or a corrupt `state.json` would.
+/// that cannot be built or a corrupt trigger state would.
 struct BrokenExecutor;
 
 #[async_trait::async_trait]
@@ -2519,7 +2398,7 @@ async fn scheduler_records_executor_errors_instead_of_dropping_them() {
             .await;
     }
 
-    let dlq = store.recent_dlq(10).unwrap();
+    let dlq = store.recent_dlq_tail(10).unwrap().entries;
     assert_eq!(dlq.len(), 2, "{dlq:?}");
     assert_eq!(dlq[0].reason, "tick_error");
     assert_eq!(dlq[0].event_payload, Some(json!({"tag": "v1"})));
@@ -2562,44 +2441,7 @@ async fn scheduler_records_executor_errors_instead_of_dropping_them() {
     assert_eq!(line["type"], "tick_error");
 }
 
-/// The dead-letter write must not depend on the history write, and a tick whose state was
-/// committed reports its outcome even when the history row could not be written.
-#[tokio::test]
-async fn dead_letter_entry_is_written_even_when_history_cannot_be() {
-    let dir = tempfile::tempdir().unwrap();
-    let managed = event_trigger(dir.path(), "evt-nohist", "github.release");
-    // `history.jsonl` as a directory makes every history append fail.
-    std::fs::create_dir(managed.store.dir().join("history.jsonl")).unwrap();
-    let registry = ToolRegistry::new();
-    let mut sandbox = Sandbox::host(vec![]);
-
-    let report = tick(
-        &managed.spec,
-        &managed.store,
-        &registry,
-        &mut sandbox,
-        &event_tick(utc(2026, 12, 6, 9, 0, 0)),
-        |_ctx| async { Err::<WakeOutcome, String>("provider 503".into()) },
-    )
-    .await
-    .expect("the outcome was committed, so the tick reports it");
-    assert!(
-        matches!(report.outcome, TickOutcome::WakeFailed { .. }),
-        "{report:?}"
-    );
-    assert!(report.dead_lettered);
-    assert_eq!(report.record_warnings.len(), 1, "{report:?}");
-    assert!(
-        report.record_warnings[0].contains("trigger history"),
-        "{report:?}"
-    );
-    let dlq = managed.store.recent_dlq(10).unwrap();
-    assert_eq!(dlq.len(), 1, "{dlq:?}");
-    assert_eq!(dlq[0].reason, "wake_failed");
-    assert_eq!(dlq[0].event_payload, Some(json!({"seq": 1})));
-}
-
-/// Review finding 1: with `history.jsonl` unwritable, a failed wake is still one failure and one
+/// Review finding 1: with tick history unwritable, a failed wake is still one failure and one
 /// dead-letter entry, and a successful wake is not dead-lettered or counted as a failure at all.
 /// Before, the scheduler took the history error for a tick that recorded nothing and ran
 /// `record_tick_error` on top of what the tick had already committed.
@@ -2608,7 +2450,7 @@ async fn unwritable_history_does_not_double_count_or_dead_letter_a_committed_tic
     let dir = tempfile::tempdir().unwrap();
     let managed = event_trigger(dir.path(), "evt-nohist-sched", "github.release");
     let store = managed.store.clone();
-    std::fs::create_dir(store.dir().join("history.jsonl")).unwrap();
+    reject_history(&store);
     let fail_wake = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
     let scheduler = TriggerScheduler::new(
@@ -2635,7 +2477,7 @@ async fn unwritable_history_does_not_double_count_or_dead_letter_a_committed_tic
         .await
         .expect("a committed tick is a report, not an error");
     assert!(matches!(reports[0].outcome, TickOutcome::WakeFailed { .. }));
-    let dlq = store.recent_dlq(10).unwrap();
+    let dlq = store.recent_dlq_tail(10).unwrap().entries;
     assert_eq!(dlq.len(), 1, "one failure, one dead-letter entry: {dlq:?}");
     assert_eq!(dlq[0].reason, "wake_failed");
     assert_eq!(store.load_state().unwrap().consecutive_failures, 1);
@@ -2651,7 +2493,7 @@ async fn unwritable_history_does_not_double_count_or_dead_letter_a_committed_tic
         "{reports:?}"
     );
     assert_eq!(
-        store.recent_dlq(10).unwrap().len(),
+        store.recent_dlq_tail(10).unwrap().entries.len(),
         1,
         "an event whose wake succeeded must not be dead-lettered"
     );
@@ -2699,7 +2541,7 @@ impl TriggerExecutor for HangingExecutor {
 /// Findings 6 and 7b: shutdown stays responsive while a wake is in flight. A graceful request
 /// lets it run, an abort cancels it, and either way no accepted event is dropped.
 #[tokio::test]
-async fn shutdown_aborts_in_flight_tick_and_dead_letters_queued_events() {
+async fn shutdown_aborts_in_flight_tick_and_retains_unstarted_deliveries() {
     let dir = tempfile::tempdir().unwrap();
     let managed = event_trigger(dir.path(), "evt-slow", "github.release");
     let store = managed.store.clone();
@@ -2716,26 +2558,21 @@ async fn shutdown_aborts_in_flight_tick_and_dead_letters_queued_events() {
         .unwrap(),
     );
 
-    let (in_tx, mut in_rx) = tokio::sync::mpsc::channel(16);
+    let inbox = scheduler.inbox();
     let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
     let (abort_tx, abort_rx) = tokio::sync::watch::channel(false);
     let sched_bg = scheduler.clone();
-    let run = tokio::spawn(async move {
-        let res = sched_bg
-            .run(&mut in_rx, ShutdownSignals::new(shut_rx, abort_rx))
-            .await;
-        (res, in_rx)
-    });
+    let run =
+        tokio::spawn(async move { sched_bg.run(ShutdownSignals::new(shut_rx, abort_rx)).await });
 
     for seq in 1..=3 {
-        in_tx
-            .send(IncomingWebhookEvent {
+        inbox
+            .submit(IncomingWebhookEvent {
                 source: "github".into(),
                 event_name: "github.release".into(),
                 payload: json!({"seq": seq}),
                 received_at: None,
             })
-            .await
             .unwrap();
     }
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -2756,7 +2593,7 @@ async fn shutdown_aborts_in_flight_tick_and_dead_letters_queued_events() {
 
     // Abort: the loop returns promptly even though the tick would never finish.
     abort_tx.send(true).unwrap();
-    let (res, _in_rx) = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+    let res = tokio::time::timeout(std::time::Duration::from_secs(5), run)
         .await
         .expect("abort must end the run loop promptly")
         .unwrap();
@@ -2767,18 +2604,20 @@ async fn shutdown_aborts_in_flight_tick_and_dead_letters_queued_events() {
         "no new tick may start while stopping"
     );
 
-    let dlq = store.recent_dlq(10).unwrap();
+    let dlq = store.recent_dlq_tail(10).unwrap().entries;
     let got: Vec<(String, Value)> = dlq
         .iter()
         .map(|e| (e.reason.clone(), e.event_payload.clone().unwrap()))
         .collect();
+    assert_eq!(got, vec![("aborted".to_string(), json!({"seq": 1})),]);
     assert_eq!(
-        got,
-        vec![
-            ("aborted".to_string(), json!({"seq": 1})),
-            ("shutdown".to_string(), json!({"seq": 2})),
-            ("shutdown".to_string(), json!({"seq": 3})),
-        ]
+        inbox
+            .pending()
+            .unwrap()
+            .iter()
+            .map(|p| p.payload["seq"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![2, 3]
     );
     let events = drain_events(&mut events_rx);
     assert!(events.iter().any(|e| matches!(
@@ -2793,40 +2632,58 @@ async fn shutdown_aborts_in_flight_tick_and_dead_letters_queued_events() {
             .iter()
             .filter(|e| matches!(e, TriggerEngineEvent::EventDeadLettered { .. }))
             .count(),
-        3
+        1
     );
 }
 
-/// Finding 6: events still queued when the scheduler is told to stop go to the dead-letter queue.
 #[tokio::test]
-async fn queued_events_are_dead_lettered_when_run_starts_already_stopped() {
+async fn shutdown_before_dispatch_resumes_from_the_journal() {
     let dir = tempfile::tempdir().unwrap();
     let managed = event_trigger(dir.path(), "evt-queued", "github.release");
     let store = managed.store.clone();
     let scheduler = TriggerScheduler::new(vec![managed], Arc::new(BrokenExecutor), None).unwrap();
 
-    let (in_tx, mut in_rx) = tokio::sync::mpsc::channel(16);
+    let inbox = scheduler.inbox();
     for seq in 1..=2 {
-        in_tx
-            .send(IncomingWebhookEvent {
+        inbox
+            .submit(IncomingWebhookEvent {
                 source: "github".into(),
                 event_name: "github.release".into(),
                 payload: json!({"seq": seq}),
                 received_at: None,
             })
-            .await
             .unwrap();
     }
     let (_shut_tx, shut_rx) = tokio::sync::watch::channel(true);
     scheduler
-        .run(&mut in_rx, ShutdownSignals::graceful_only(shut_rx))
+        .run(ShutdownSignals::new(
+            shut_rx,
+            tokio::sync::watch::channel(false).1,
+        ))
         .await
         .unwrap();
 
-    let dlq = store.recent_dlq(10).unwrap();
-    assert_eq!(dlq.len(), 2, "{dlq:?}");
-    assert!(dlq.iter().all(|e| e.reason == "shutdown"));
-    assert_eq!(dlq[1].event_payload, Some(json!({"seq": 2})));
+    assert!(store.recent_dlq_tail(10).unwrap().entries.is_empty());
+    assert_eq!(inbox.pending().unwrap().len(), 2);
+    drop(inbox);
+    drop(scheduler);
+    let resumed = TriggerScheduler::new(
+        vec![event_trigger(dir.path(), "evt-queued", "github.release")],
+        Arc::new(BrokenExecutor),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        resumed
+            .run_once(time::OffsetDateTime::now_utc())
+            .await
+            .len(),
+        2
+    );
+    let dlq = store.recent_dlq_tail(10).unwrap().entries;
+    assert_eq!(dlq.len(), 2);
+    assert!(dlq.iter().all(|e| e.reason == "tick_error"));
+    assert_eq!(dlq[1].event_payload, Some(json!({"seq":2})));
 }
 
 /// Finding 8: a tick that overlaps another gives up at once and says so; it does not queue
@@ -2868,10 +2725,15 @@ async fn overlapping_tick_reports_busy_without_waiting() {
     assert!(report.dead_lettered);
     assert_eq!(wakes.load(Ordering::SeqCst), 0);
     assert!(
-        managed.store.recent_history(10).unwrap().is_empty(),
+        managed
+            .store
+            .recent_history_tail(10)
+            .unwrap()
+            .entries
+            .is_empty(),
         "a busy tick must not touch state or history"
     );
-    let dlq = managed.store.recent_dlq(10).unwrap();
+    let dlq = managed.store.recent_dlq_tail(10).unwrap().entries;
     assert_eq!(dlq.len(), 1);
     assert_eq!(dlq[0].reason, "busy");
 
@@ -3140,42 +3002,52 @@ async fn non_matching_event_keeps_failure_counters_backoff_and_held_cursor() {
     assert_eq!(state.cursor_state, json!({"at": at(60).unix_timestamp()}));
 }
 
-/// Review finding 3: a sender that outlives the webhook listener must not be able to queue an
-/// event after the shutdown drain. The channel is closed before it is drained, so such a send
-/// fails (the client is told 503) instead of being accepted and dropped with the receiver.
 #[tokio::test]
-async fn events_sent_after_the_shutdown_drain_are_refused_not_dropped() {
+async fn a_late_admission_survives_its_listener_and_reopens_with_the_original_targets() {
     let dir = tempfile::tempdir().unwrap();
-    let managed = event_trigger(dir.path(), "evt-late", "github.release");
-    let store = managed.store.clone();
-    let scheduler = TriggerScheduler::new(vec![managed], Arc::new(BrokenExecutor), None).unwrap();
-    let event = |seq: u32| IncomingWebhookEvent {
+    let watcher = |name: &str| {
+        TriggerScheduler::new(
+            vec![event_trigger(dir.path(), name, "github.release")],
+            Arc::new(BrokenExecutor),
+            None,
+        )
+    };
+    let scheduler = watcher("original").unwrap();
+    let late = scheduler.inbox();
+    drop(scheduler);
+    late.submit(IncomingWebhookEvent {
         source: "github".into(),
         event_name: "github.release".into(),
-        payload: json!({"seq": seq}),
+        payload: json!({"seq":2}),
         received_at: None,
-    };
-
-    let (in_tx, mut in_rx) = tokio::sync::mpsc::channel(16);
-    // A connection task still holding a sender clone after the listener has gone.
-    let late_sender = in_tx.clone();
-    in_tx.try_send(event(1)).unwrap();
-    let (_shut_tx, shut_rx) = tokio::sync::watch::channel(true);
-    scheduler
-        .run(&mut in_rx, ShutdownSignals::graceful_only(shut_rx))
-        .await
-        .unwrap();
-
-    assert!(
-        late_sender.try_send(event(2)).is_err(),
-        "a send after the drain must be refused, not accepted and lost"
-    );
-    let dlq = store.recent_dlq(10).unwrap();
-    assert_eq!(dlq.len(), 1, "{dlq:?}");
-    assert_eq!(dlq[0].event_payload, Some(json!({"seq": 1})));
+    })
+    .unwrap();
+    assert!(watcher("replacement").is_err());
+    drop(late);
+    let changed = watcher("replacement").unwrap();
+    assert!(changed.run_once(time::OffsetDateTime::now_utc()).await[0]
+        .as_ref()
+        .unwrap_err()
+        .contains("original definition"));
+    assert_eq!(changed.inbox().pending().unwrap().len(), 1);
+    drop(changed);
+    let restored = watcher("original").unwrap();
     assert_eq!(
-        scheduler.dead_letter_queued_events(&mut in_rx, "shutdown"),
-        0
+        restored
+            .run_once(time::OffsetDateTime::now_utc())
+            .await
+            .len(),
+        1
+    );
+    assert!(restored.inbox().pending().unwrap().is_empty());
+    assert_eq!(
+        restored.triggers()[0]
+            .store
+            .recent_dlq_tail(10)
+            .unwrap()
+            .entries[0]
+            .event_payload,
+        Some(json!({"seq":2}))
     );
 }
 
@@ -3427,6 +3299,8 @@ async fn wake_that_never_concluded_is_counted_as_a_failure_by_the_next_tick() {
         Some(t0.unix_timestamp())
     );
 
+    drop(store);
+    let store = TriggerStore::open(dir.path().join("state")).unwrap();
     // The next tick finds the unfinished wake and counts it, before backing off as usual.
     let next = tick(
         &spec,
@@ -3444,11 +3318,14 @@ async fn wake_that_never_concluded_is_counted_as_a_failure_by_the_next_tick() {
     );
     assert_eq!(next.consecutive_failures, 1);
     assert!(next.failure_alert, "{next:?}");
-    let hist = store.recent_history(10).unwrap();
+    let hist = store.recent_history_tail(10).unwrap().entries;
     assert_eq!(hist.len(), 2, "{hist:?}");
     assert_eq!(hist[0].outcome, bee::trigger::TickOutcomeKind::WakeFailed);
     assert_eq!(hist[0].wake_status.as_deref(), Some("interrupted"));
     assert!(hist[0].failure_alert);
+    let dlq = store.recent_dlq_tail(10).unwrap().entries;
+    assert_eq!(dlq[0].reason, "interrupted");
+    assert_eq!(dlq[0].event_payload, Some(json!({"seq":1})));
     assert_eq!(hist[1].outcome, bee::trigger::TickOutcomeKind::Suppressed);
 
     // Counted once.
@@ -3578,7 +3455,7 @@ async fn lock_held_past_the_threshold_is_reported_as_stuck() {
         "{busy:?}"
     );
     assert!(!busy.failure_alert);
-    assert!(store.recent_history(10).unwrap().is_empty());
+    assert!(store.recent_history_tail(10).unwrap().entries.is_empty());
 
     // At the threshold: reported loudly.
     let stuck = tick_at!(threshold);
@@ -3602,7 +3479,7 @@ async fn lock_held_past_the_threshold_is_reported_as_stuck() {
         serde_json::to_value(&stuck).unwrap()["outcome"]["kind"],
         "lock_stuck"
     );
-    let hist = store.recent_history(10).unwrap();
+    let hist = store.recent_history_tail(10).unwrap().entries;
     assert_eq!(hist.len(), 1, "{hist:?}");
     assert!(hist[0].failure_alert);
     assert!(
@@ -3790,13 +3667,13 @@ async fn workflow_wake_ending_failed_or_running_is_a_failed_wake_with_cursor_hel
         );
         assert_eq!(state.consecutive_failures, 1);
         assert_eq!(state.consecutive_wake_failures, 1);
-        let hist = store.recent_history(10).unwrap();
+        let hist = store.recent_history_tail(10).unwrap().entries;
         assert_eq!(hist.len(), 1);
         assert_eq!(hist[0].outcome, bee::trigger::TickOutcomeKind::WakeFailed);
         assert_eq!(hist[0].wake_status.as_deref(), Some(status));
         assert_eq!(hist[0].workflow_status.as_deref(), Some(status));
         assert_eq!(hist[0].workflow_run_id.as_deref(), Some("r-9"));
-        let dlq = store.recent_dlq(10).unwrap();
+        let dlq = store.recent_dlq_tail(10).unwrap().entries;
         assert_eq!(dlq.len(), 1);
         assert_eq!(dlq[0].reason, "wake_failed");
     }
@@ -4127,4 +4004,497 @@ fn cli_trigger_tick_honors_user_config_ceiling() {
         stderr.contains("probe.workdir") && stderr.contains("outside containment root"),
         "expected probe.workdir containment refusal from user ceiling, got: {stderr}"
     );
+}
+
+#[test]
+fn controller_suppresses_tick_and_watch_before_claiming_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let program = write_file(
+        root,
+        "guard.toml",
+        include_str!("../crates/orchestrator/examples/wake.toml"),
+    );
+    let spec = write_file(
+        root,
+        "poll.toml",
+        include_str!("../crates/orchestrator/examples/poll.toml"),
+    );
+    let run = |mode: &str, state: &str, extra: &[&str], guard: bool| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_bee"));
+        cmd.current_dir(root)
+            .env_clear()
+            .env("HOME", root)
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .args([
+                "trigger",
+                mode,
+                "--host",
+                "--quiet",
+                "--json",
+                "--state-dir",
+                state,
+            ])
+            .args(extra)
+            .arg(&spec);
+        if guard {
+            cmd.arg("--workflows").arg(&program);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(
+            out.status.success(),
+            guard,
+            "{} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for extra in [&["--force", "--dry-run"][..], &["--force"], &["--force"]] {
+        let report: Value = serde_json::from_str(&run("tick", "tick", extra, true)).unwrap();
+        assert_eq!(report["outcome"]["by"], "workflow", "{report}");
+        assert_eq!(report["outcome"]["reason"], "Maintenance in progress");
+        assert_eq!(report["llm_called"], false);
+        if extra.len() == 2 {
+            let db = bee_orchestrator::journal::Journal::open_read_only(
+                &root.join("tick/.events/journal.sqlite3"),
+            )
+            .unwrap();
+            assert!(!db.has_program().unwrap());
+            assert!(db.timeline(1).is_err());
+            assert!(db.recent_ticks(1).unwrap().entries.is_empty());
+        }
+    }
+    run("tick", "tick", &["--force"], false);
+    let watched = run("watch", "watch", &["--once"], true);
+    assert!(watched.contains("Maintenance in progress"), "{watched}");
+    for path in ["tick", "watch/guarded"] {
+        let store = TriggerStore::open(root.join(path)).unwrap();
+        let state = store.load_state().unwrap();
+        assert!(state.wake_timestamps.is_empty());
+        assert_eq!(state.cursor_state, json!({"seen":true}));
+        let db = bee_orchestrator::journal::Journal::open_read_only(
+            &store.dir().join(".events/journal.sqlite3"),
+        )
+        .unwrap();
+        assert_eq!(db.timeline(1).unwrap()["evaluations"], 1);
+        assert!(db.timeline(2).is_err());
+    }
+    // The saved trigger state must still require its controller if the journal disappears.
+    std::fs::rename(root.join("tick/.events"), root.join("lost")).unwrap();
+    run("tick", "tick", &["--force"], false);
+    std::fs::write(
+        &program,
+        "[[before]]\nname='allow'\neffect='wake'\nscript='return {action:\"continue\"};'\n",
+    )
+    .unwrap();
+    let preview: Value =
+        serde_json::from_str(&run("tick", "preview", &["--force", "--dry-run"], true)).unwrap();
+    assert_eq!(
+        preview["outcome"]["kind"], "dry_run_would_wake",
+        "{preview}"
+    );
+    let db = bee_orchestrator::journal::Journal::open_read_only(
+        &root.join("preview/.events/journal.sqlite3"),
+    )
+    .unwrap();
+    assert!(!db.has_program().unwrap());
+    assert!(db.timeline(1).is_err());
+    assert!(db.recent_ticks(1).unwrap().entries.is_empty());
+}
+
+fn reject_history(store: &TriggerStore) {
+    rusqlite::Connection::open(store.dir().join(".events/journal.sqlite3")).unwrap().execute_batch("CREATE TRIGGER reject_history BEFORE INSERT ON orch_trigger_log WHEN NEW.dlq=0 BEGIN SELECT RAISE(ABORT,'history fault'); END;").unwrap();
+}
+
+// Terminate the child without running any journal or scheduler cleanup.
+#[allow(clippy::exit)]
+fn exit_delivery_child() -> ! {
+    std::process::exit(79)
+}
+struct CrashDelivery(&'static str);
+#[async_trait::async_trait]
+impl TriggerExecutor for CrashDelivery {
+    async fn execute_tick(
+        &self,
+        spec: &TriggerSpec,
+        store: &TriggerStore,
+        opts: &TickOptions,
+    ) -> Result<TickReport, String> {
+        let second = spec.trigger.name == "second";
+        if second && self.0 == "claimed" {
+            exit_delivery_child()
+        }
+        let result = tick(
+            spec,
+            store,
+            &ToolRegistry::new(),
+            &mut Sandbox::host(vec![]),
+            opts,
+            |_| async {
+                if second && self.0 == "wake" {
+                    exit_delivery_child()
+                }
+                ok_wake()
+            },
+        )
+        .await;
+        if second && self.0 == "settled" {
+            result.as_ref().unwrap();
+            exit_delivery_child()
+        }
+        result
+    }
+}
+
+fn crash_scheduler(root: &std::path::Path, point: &'static str) -> TriggerScheduler<CrashDelivery> {
+    let triggers = ["first", "second", "third"]
+        .into_iter()
+        .map(|name| event_trigger(root, name, "github.release"))
+        .collect();
+    TriggerScheduler::new(triggers, Arc::new(CrashDelivery(point)), None).unwrap()
+}
+
+async fn post_delivery(scheduler: &TriggerScheduler<CrashDelivery>) -> u16 {
+    let config = WebhookConfig::from_toml(
+        r#"
+        [[sources]]
+        name="github"
+        event="github.release"
+        delivery_id_header="X-Delivery"
+        [sources.auth]
+        kind="bearer"
+        secret_env="TEST_TOKEN"
+    "#,
+    )
+    .unwrap()
+    .resolve_with_env(|_| Some("test-ingress-secret".into()))
+    .unwrap();
+    let listener = WebhookServer::bind("127.0.0.1:0".parse().unwrap(), config, scheduler.inbox())
+        .await
+        .unwrap();
+    let addr = listener.local_addr();
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(listener.serve(rx));
+    let status = reqwest::Client::new()
+        .post(format!("http://{addr}/webhooks/github"))
+        .bearer_auth("test-ingress-secret")
+        .header("X-Delivery", "release-123")
+        .body(r#"{"seq":123}"#)
+        .send()
+        .await
+        .unwrap()
+        .status();
+    stop.send(true).unwrap();
+    task.await.unwrap().unwrap();
+    status.as_u16()
+}
+
+#[tokio::test]
+async fn durable_webhook_survives_process_exit_at_each_delivery_boundary() {
+    const ROOT: &str = "BEE_TEST_DELIVERY_CRASH_ROOT";
+    const POINT: &str = "BEE_TEST_DELIVERY_CRASH_POINT";
+    let points = ["accepted", "claimed", "wake", "settled"];
+    if let Some(root) = std::env::var_os(ROOT) {
+        let point = points
+            .into_iter()
+            .find(|&p| p == std::env::var(POINT).unwrap())
+            .unwrap();
+        let scheduler = crash_scheduler(std::path::Path::new(&root), point);
+        assert_eq!(post_delivery(&scheduler).await, 202);
+        if point == "accepted" {
+            exit_delivery_child()
+        }
+        scheduler.run_once(time::OffsetDateTime::now_utc()).await;
+        panic!("did not reach crash point {point}")
+    }
+    for point in points {
+        let tmp = tempfile::tempdir().unwrap();
+        let output=std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","trigger_workflows::durable_webhook_survives_process_exit_at_each_delivery_boundary","--nocapture"])
+            .env(ROOT,tmp.path()).env(POINT,point).output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(79),
+            "{point}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let scheduler = crash_scheduler(tmp.path(), "resume");
+        assert_eq!(post_delivery(&scheduler).await, 409);
+        assert_eq!(scheduler.inbox().pending().unwrap().len(), 1);
+        let reports = scheduler.run_once(time::OffsetDateTime::now_utc()).await;
+        assert_eq!(
+            reports.len(),
+            if point == "accepted" { 3 } else { 1 },
+            "{point}: {reports:?}"
+        );
+        assert!(reports.iter().all(Result::is_ok));
+        assert!(scheduler.inbox().pending().unwrap().is_empty());
+        assert!(scheduler
+            .run_once(time::OffsetDateTime::now_utc())
+            .await
+            .is_empty());
+        for t in scheduler.triggers() {
+            let history = t.store.recent_history_tail(10).unwrap().entries;
+            let dlq = t.store.recent_dlq_tail(10).unwrap().entries;
+            let second = t.spec.trigger.name == "second";
+            if second && matches!(point, "claimed" | "wake") {
+                assert_eq!(dlq.len(), 1);
+                assert_eq!(dlq[0].event_payload, Some(json!({"seq":123})));
+                assert_eq!(
+                    dlq[0].reason,
+                    if point == "claimed" {
+                        "delivery_uncertain"
+                    } else {
+                        "interrupted"
+                    }
+                );
+                assert_eq!(history.len(), usize::from(point == "wake"));
+            } else {
+                assert!(dlq.is_empty());
+                assert_eq!(history.len(), 1);
+                assert_eq!(history[0].outcome, bee::trigger::TickOutcomeKind::Woken);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_inbox_write_returns_503_and_identical_retry_can_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let scheduler = crash_scheduler(dir.path(), "resume");
+    let db = rusqlite::Connection::open(dir.path().join(".trigger-inbox/journal.sqlite3")).unwrap();
+    db.execute_batch("CREATE TRIGGER disk_fault BEFORE INSERT ON orch_push BEGIN SELECT RAISE(ABORT,'write fault'); END;").unwrap();
+    assert_eq!(post_delivery(&scheduler).await, 503);
+    assert!(scheduler.inbox().pending().unwrap().is_empty());
+    for table in ["orch_push_keys", "orch_push_rates"] {
+        assert_eq!(
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+    db.execute_batch("DROP TRIGGER disk_fault").unwrap();
+    assert_eq!(post_delivery(&scheduler).await, 202);
+    assert_eq!(post_delivery(&scheduler).await, 409);
+    assert_eq!(scheduler.inbox().pending().unwrap().len(), 1);
+}
+
+struct GateExecutor(tokio::sync::mpsc::UnboundedSender<(String, tokio::sync::oneshot::Sender<()>)>);
+#[async_trait::async_trait]
+impl TriggerExecutor for GateExecutor {
+    async fn execute_tick(
+        &self,
+        spec: &TriggerSpec,
+        _store: &TriggerStore,
+        _opts: &TickOptions,
+    ) -> Result<TickReport, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.0.send((spec.trigger.name.clone(), tx)).unwrap();
+        rx.await.unwrap();
+        Err("controlled failure".into())
+    }
+}
+
+#[tokio::test]
+async fn scheduler_bounds_work_serializes_each_trigger_and_wakes_for_new_arrivals() {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        let triggers = ["slow", "other", "third"]
+            .map(|n| event_trigger(dir.path(), n, n))
+            .to_vec();
+        let scheduler = Arc::new(
+            TriggerScheduler::with_limits(triggers, Arc::new(GateExecutor(tx)), None, 2, 4)
+                .unwrap(),
+        );
+        let inbox = scheduler.inbox();
+        let submit = |name: &str, n: u32| {
+            inbox.submit(IncomingWebhookEvent {
+                source: "test".into(),
+                event_name: name.into(),
+                payload: json!({"n":n}),
+                received_at: None,
+            })
+        };
+        submit("slow", 1).unwrap();
+        submit("slow", 2).unwrap();
+        let (stop, rx) = tokio::sync::watch::channel(false);
+        let worker = scheduler.clone();
+        let task = tokio::spawn(async move {
+            worker
+                .run(ShutdownSignals::new(
+                    rx,
+                    tokio::sync::watch::channel(false).1,
+                ))
+                .await
+        });
+        let (name, slow) = starts.recv().await.unwrap();
+        assert_eq!(name, "slow");
+        submit("other", 3).unwrap();
+        submit("third", 4).unwrap();
+        assert!(submit("third", 5).is_err());
+        let (name, other) = starts.recv().await.unwrap();
+        assert_eq!(name, "other");
+        tokio::task::yield_now().await;
+        assert!(starts.try_recv().is_err());
+        other.send(()).unwrap();
+        let (name, third) = starts.recv().await.unwrap();
+        assert_eq!(name, "third");
+        stop.send(true).unwrap();
+        slow.send(()).unwrap();
+        third.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        assert!(starts.try_recv().is_err());
+        let pending = inbox.pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].payload, json!({"n":2}));
+        let db =
+            rusqlite::Connection::open(dir.path().join(".trigger-inbox/journal.sqlite3")).unwrap();
+        assert!(!db
+            .query_row("SELECT claimed FROM orch_push", [], |r| r.get::<_, bool>(0))
+            .unwrap());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cron_and_pushes_compete_for_the_same_worker_by_priority() {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        let mut cron = event_trigger(dir.path(), "timer", "temp");
+        cron.spec.trigger.event = None;
+        cron.spec.trigger.schedule = Some("* * * * *".into());
+        let mut urgent = event_trigger(dir.path(), "urgent", "urgent");
+        urgent.spec.trigger.priority = 10;
+        let scheduler = TriggerScheduler::with_limits(
+            vec![cron, urgent],
+            Arc::new(GateExecutor(tx)),
+            None,
+            1,
+            2,
+        )
+        .unwrap();
+        scheduler
+            .inbox()
+            .submit(IncomingWebhookEvent {
+                source: "test".into(),
+                event_name: "urgent".into(),
+                payload: json!({}),
+                received_at: None,
+            })
+            .unwrap();
+        let task =
+            tokio::spawn(async move { scheduler.run_once(time::OffsetDateTime::now_utc()).await });
+        for expected in ["urgent", "timer"] {
+            let (name, release) = starts.recv().await.unwrap();
+            assert_eq!(name, expected);
+            assert!(starts.try_recv().is_err());
+            release.send(()).unwrap();
+        }
+        assert_eq!(task.await.unwrap().len(), 2);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn committed_stage_recovers_the_trigger_cursor_after_a_lost_handoff() {
+    use bee::{
+        trigger::execute_workflow_wake,
+        workflow::{ValidateOptions as WorkflowValidate, WorkflowRunOptions},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let store = TriggerStore::open(&path).unwrap();
+    let workflow = write_file(
+        dir.path(),
+        "handoff.toml",
+        include_str!("fixtures/orchestration/write-once.toml"),
+    );
+    let spec = TriggerSpec::from_toml(
+        &format!(
+            r#"
+[trigger]
+name="handoff"
+event="source"
+[probe]
+policy="/dev/null"
+script="return {{ wake: inputs.state.done !== true, next_state: {{done:true}} }};"
+tools=[]
+[wake]
+workflow={workflow:?}
+"#
+        ),
+        Some(dir.path().to_owned()),
+    )
+    .unwrap();
+    let registry = ToolRegistry::new();
+    let mut sandbox = Sandbox::host(vec![]);
+    let opts = TickOptions {
+        event: Some(json!({"id":"first"})),
+        ..Default::default()
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let workflows = store.workflows().clone();
+    let workdir = dir.path().to_owned();
+    let id = {
+        let task = tick(
+            &spec,
+            &store,
+            &registry,
+            &mut sandbox,
+            &opts,
+            move |ctx| async move {
+                let outcome = execute_workflow_wake(
+                    &workflow,
+                    &ctx,
+                    WorkflowRunOptions {
+                        workdir: Some(workdir),
+                        checkpoint_store: Some(workflows),
+                        validate_opts: WorkflowValidate {
+                            skip_policy_compile: true,
+                        },
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                tx.send(outcome.workflow_run_id.unwrap()).unwrap();
+                std::future::pending::<Result<WakeOutcome, String>>().await
+            },
+        );
+        tokio::select! {r=task=>panic!("unexpected tick {r:?}"), id=rx=>id.unwrap()}
+    };
+    drop(store);
+    let reopened = TriggerStore::open(&path).unwrap();
+    tick(
+        &spec,
+        &reopened,
+        &registry,
+        &mut sandbox,
+        &opts,
+        |_| async { panic!("repeated wake") },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reopened.load_state().unwrap().cursor_state,
+        json!({"done":true})
+    );
+    assert_eq!(std::fs::read(dir.path().join("effects")).unwrap(), b"x");
+    let history = reopened.recent_history_tail(10).unwrap();
+    assert_eq!(
+        history
+            .entries
+            .iter()
+            .filter(|r| r.workflow_run_id.as_ref() == Some(&id))
+            .count(),
+        1
+    );
+    assert!(reopened.recent_dlq_tail(10).unwrap().entries.is_empty());
 }

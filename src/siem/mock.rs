@@ -27,8 +27,6 @@ pub struct MockBackend {
     sources: Vec<LogSource>,
     latencies: BTreeMap<String, Duration>,
     queue: Mutex<VecDeque<Result<QueryPage, TelemetryError>>>,
-    alerts_response: Option<Result<Vec<AlertRecord>, TelemetryError>>,
-    rules_response: Option<Result<Vec<DeployedRule>, TelemetryError>>,
     recorded: Mutex<Vec<RecordedQuery>>,
 }
 
@@ -53,8 +51,6 @@ impl MockBackend {
             sources: Vec::new(),
             latencies: BTreeMap::new(),
             queue: Mutex::new(VecDeque::new()),
-            alerts_response: None,
-            rules_response: None,
             recorded: Mutex::new(Vec::new()),
         }
     }
@@ -79,22 +75,6 @@ impl MockBackend {
             .lock()
             .expect("mock backend queue")
             .push_back(response);
-        self
-    }
-
-    pub fn with_alerts_response(
-        mut self,
-        response: Result<Vec<AlertRecord>, TelemetryError>,
-    ) -> Self {
-        self.alerts_response = Some(response);
-        self
-    }
-
-    pub fn with_rules_response(
-        mut self,
-        response: Result<Vec<DeployedRule>, TelemetryError>,
-    ) -> Self {
-        self.rules_response = Some(response);
         self
     }
 
@@ -158,21 +138,14 @@ impl TelemetryBackend for MockBackend {
     async fn list_alerts(
         &self,
         _window: Option<&QueryWindow>,
-        limit: u32,
+        _limit: u32,
     ) -> Result<Vec<AlertRecord>, TelemetryError> {
         self.capabilities.require("alert_query")?;
-        match &self.alerts_response {
-            Some(Ok(alerts)) => Ok(alerts.iter().take(limit as usize).cloned().collect()),
-            Some(Err(e)) => Err(e.clone()),
-            None => Ok(Vec::new()),
-        }
+        Ok(Vec::new())
     }
 
     async fn list_rules(&self) -> Result<Vec<DeployedRule>, TelemetryError> {
         self.capabilities.require("rule_list")?;
-        match &self.rules_response {
-            Some(res) => res.clone(),
-            None => Ok(Vec::new()),
-        }
+        Ok(Vec::new())
     }
 }

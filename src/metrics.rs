@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use crate::provider::{StopReason, Usage};
+use crate::provider::Usage;
 
 pub mod pricing;
 pub mod report;
@@ -153,14 +153,17 @@ impl CallRecord {
     }
 }
 
-/// The stop reason as the string stored in a record.
-pub fn stop_label(stop: &StopReason) -> &'static str {
-    match stop {
-        StopReason::EndTurn => "end_turn",
-        StopReason::ToolUse => "tool_use",
-        StopReason::MaxTokens => "max_tokens",
-        StopReason::Other(_) if stop.is_refusal() => "refusal",
-        StopReason::Other(_) => "other",
+pub use bee_orchestrator::projection::stop_label;
+impl bee_orchestrator::projection::ModelObserver for Recorder {
+    fn observe(&self, call: bee_orchestrator::projection::ModelCall<'_>) {
+        self.record(
+            call.model,
+            call.usage,
+            call.latency_ms,
+            call.ttft_ms,
+            call.stop,
+            call.outcome,
+        )
     }
 }
 
@@ -168,10 +171,9 @@ pub fn stop_label(stop: &StopReason) -> &'static str {
 /// `~/.local/state/bee/metrics/events.jsonl`. Creates the parent directory. `None` if neither
 /// `XDG_STATE_HOME` nor `HOME` is set.
 pub fn metrics_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    let dir = base.join("bee").join("metrics");
+    let dir = bee_userspace::os::paths::Root::State
+        .current()?
+        .join("metrics");
     create_private_dir(&dir);
     Some(dir.join("events.jsonl"))
 }

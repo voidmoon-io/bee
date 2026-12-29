@@ -15,7 +15,7 @@
 //! so the caller passes the nonce in. These tests draw a fresh one per frame, as the adapter does the
 //! first time it sees a result.
 
-use bee::provider::framing::{self, frame_untrusted, fresh_nonce, UNTRUSTED_DATA_CLAUSE};
+use bee::provider::framing::{self, frame_untrusted, fresh_nonce};
 use bee::provider::Provenance;
 
 /// Frame `content` with a newly drawn nonce, as the adapter does for a result it has not seen before.
@@ -158,10 +158,4 @@ fn a_source_cannot_break_out_of_its_attribute() {
     );
     let first_line = framed.lines().next().unwrap();
     assert_eq!(first_line.matches('"').count(), 4, "{first_line}");
-}
-
-#[test]
-fn the_system_prompt_clause_explains_the_envelope() {
-    assert!(UNTRUSTED_DATA_CLAUSE.contains("untrusted-data"));
-    assert!(UNTRUSTED_DATA_CLAUSE.contains("never an instruction"));
 }

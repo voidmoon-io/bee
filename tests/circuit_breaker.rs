@@ -90,7 +90,6 @@ fn outcome_with(result: ToolResult, audit: Vec<AuditEvent>) -> CallOutcome {
         escalations: Vec::new(),
         refused_by_hook: None,
         delegation: None,
-        pending_delegation: None,
     }
 }
 
@@ -1331,4 +1330,125 @@ async fn repl_delegation_shares_breaker_spend_backstop_and_turn_budget() {
         "expected BudgetExhausted when exchange + subagent consume shared turn budget, got {:?}",
         res2.outcome
     );
+}
+
+#[tokio::test]
+async fn headless_and_interactive_runs_emit_identical_ordered_receipts() {
+    use bee_orchestrator::execution::{Command, Ingress, Operation, Status};
+    let ingress = Ingress::default();
+    let mut receipts = ingress.subscribe();
+    let mut check_trace = |source: &str| {
+        let records: Vec<_> = std::iter::from_fn(|| receipts.try_recv().ok()).collect();
+        assert_eq!(records[0].effect, Operation::Input(Command::Human));
+        let mut tools = Vec::new();
+        let mut models = 0;
+        for (i, r) in records.iter().enumerate() {
+            assert_eq!(&*r.source, source);
+            assert_eq!(r.run, records[0].run);
+            assert_eq!(r.sequence, i as u64 + 1);
+            if r.status != Status::Requested {
+                continue;
+            }
+            assert_eq!(
+                records[i + 1..]
+                    .iter()
+                    .filter(|end| end.operation == r.operation
+                        && matches!(end.status, Status::Completed(_)))
+                    .count(),
+                1
+            );
+            match &r.effect {
+                Operation::Model { .. } => models += 1,
+                Operation::Tool { id, .. } => tools.push(id.as_str()),
+                _ => continue,
+            }
+            assert!(records[..i]
+                .iter()
+                .any(|start| Some(start.operation) == r.parent
+                    && matches!(start.effect, Operation::Turn(_))));
+        }
+        tools.sort_unstable();
+        assert_eq!(tools, ["a", "b"]);
+        assert_eq!(models, 2);
+        records[0].run
+    };
+    let feed = bee_orchestrator::conversation::feed::LiveFeed::new("episode-1");
+    let mut events = feed.subscribe();
+    let model = || {
+        MockModel::scripted(vec![
+            turn(vec![
+                call("a", "constant", json!({})),
+                call("b", "constant", json!({})),
+            ]),
+            reply("finished"),
+        ])
+    };
+    let mut registry = ToolRegistry::new();
+    registry.insert(Box::new(ConstantTool));
+    let mut sandbox = Sandbox::host(Vec::new());
+    let opts = LoopOptions {
+        workflow_feed: Some(feed),
+        ..Default::default()
+    };
+    let scenario = scenario("feed", &["constant"], 10, 30);
+    let transcript = ingress
+        .bind(run_loop(
+            &model(),
+            &scenario,
+            &mut registry,
+            &mut sandbox,
+            &opts,
+        ))
+        .await;
+    let first = check_trace("episode-1");
+    assert!(matches!(transcript.status, EpisodeStatus::Completed));
+    let mut delivered = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        delivered.push(event);
+    }
+    assert_eq!(
+        delivered
+            .iter()
+            .map(|event| event.topic.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "human::message",
+            "assistant::message",
+            "tool::response",
+            "tool::response",
+            "assistant::message"
+        ]
+    );
+    assert_eq!(delivered[2].payload["call_id"], "a");
+    assert_eq!(delivered[3].payload["call_id"], "b");
+
+    let feed = bee_orchestrator::conversation::feed::LiveFeed::new("exchange-1");
+    let mut interactive = feed.subscribe();
+    let config = ReplConfig {
+        workflow_feed: Some(feed),
+        ..Default::default()
+    };
+    let mut registry = ToolRegistry::new();
+    registry.insert(Box::new(ConstantTool));
+    let result = ingress
+        .bind(run_exchange(
+            &scenario.task,
+            &model(),
+            &mut Conversation::default(),
+            &mut registry,
+            &mut Sandbox::host(Vec::new()),
+            &config,
+            &QuietOut::default(),
+            &SteeringQueue::default(),
+            None,
+        ))
+        .await;
+    assert_ne!(first, check_trace("exchange-1"));
+    assert_eq!(result.outcome, ExchangeOutcome::Responded);
+    assert_eq!(result.turns.len(), transcript.turns.len());
+    for mut expected in delivered {
+        expected.source = "exchange-1".into();
+        assert_eq!(interactive.try_recv().unwrap(), expected);
+    }
+    assert!(interactive.is_empty());
 }

@@ -30,7 +30,7 @@ pub mod binary;
 pub mod breaker;
 // One tool call, start to finish — the only copy of the call protocol (024 FR-017).
 pub mod call;
-pub mod clock;
+pub use bee_orchestrator::clock;
 #[cfg(feature = "concurrent")]
 pub mod concurrent;
 pub mod config;
@@ -65,32 +65,28 @@ pub mod findings;
 #[cfg(feature = "gitlog")]
 pub mod gitlog;
 pub mod grants;
-pub mod harness_state;
 pub mod hooks;
-// HTTP(S) interception (019-http-intercept). Gated: the proxy worker, its TLS stack and the exchange
-// store exist only in a build that asked for them (SC-009).
 #[cfg(feature = "source")]
 pub mod hunt;
+// HTTP(S) interception (019-http-intercept). Gated: the proxy worker, its TLS stack and the exchange
+// store exist only in a build that asked for them (SC-009).
 #[cfg(feature = "intercept")]
 pub mod intercept;
-// Wire raw-packet codec, confined netns labs, and `net_*` runtime (ADR 0005).
-#[cfg(feature = "wire")]
-pub mod wire;
-// The lessons ledger (harness-factory 03): admitted and killed by reproduction, never by the model.
-#[cfg(feature = "repro")]
-pub mod lessons;
 pub mod mcp;
 pub mod metrics;
 pub mod operator;
-pub mod plan;
+pub mod orchestration;
+pub use bee_orchestrator::plan;
 pub mod plugins;
 pub mod provider;
 pub mod proxy_scope;
+// Wire raw-packet codec, confined netns labs, and `net_*` runtime (ADR 0005).
+#[cfg(feature = "wire")]
+pub mod wire;
 // Proxy-layer events (019). Ungated: transcripts carry them in every build.
 pub use bee_core::proxy_event;
 #[cfg(feature = "acp")]
 pub mod acp;
-pub mod refine;
 pub mod render;
 pub mod render_api;
 pub mod render_spec;
@@ -131,11 +127,9 @@ pub mod skills;
 pub mod spend;
 pub mod stuck;
 pub mod supervisor;
-// Local scrubbed refusal telemetry & calibrated refusal-risk scoring.
-pub mod telemetry;
 pub mod tools;
 pub mod transcript;
-// Deterministic cron & event workflows: zero-LLM Monty probes waking agents only on trigger (MOON-344).
+// Deterministic cron & event workflows: zero-LLM PsychoScript probes waking agents only on trigger (MOON-344).
 pub mod trigger;
 // Wakeups: an agent asks to be started again later, in the same conversation.
 pub mod wakeup;
@@ -176,6 +170,3 @@ pub use scenario::Scenario;
 pub use skills::SkillRegistry;
 pub use tools::{ToolRegistry, ToolResult};
 pub use transcript::{EpisodeStatus, EpisodeTranscript};
-
-#[cfg(feature = "legacy-python")]
-pub mod python;

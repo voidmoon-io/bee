@@ -164,7 +164,7 @@ fn default_max_concurrent() -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StageKind {
-    /// Zero-LLM bounded Monty `codemode` script or typed `bee` tool call.
+    /// Zero-LLM bounded PsychoScript `codemode` script or typed `bee` tool call.
     Deterministic,
     /// Attenuated subagent stage drawing from the shared workflow `Budget` and `SpendCap`.
     Agent,
@@ -198,11 +198,10 @@ pub struct StageSpec {
     /// Optional inline deterministic script (`kind = "deterministic"`; TypeScript by default).
     #[serde(default)]
     pub script: Option<String>,
-    /// Optional path to a deterministic script file (`kind = "deterministic"`; `.py` infers Python
-    /// unless `language` is set).
+    /// Optional TypeScript file for a deterministic stage.
     #[serde(default)]
     pub script_file: Option<PathBuf>,
-    /// Script runtime for deterministic stages (`"ts"` default, or deprecated `"python"` / `"py"`).
+    /// Optional TypeScript language tag.
     #[serde(default)]
     pub language: Option<String>,
     /// Optional direct typed `bee` tool invocation (`kind = "deterministic"`, e.g. `search`, `scan`, `repro_run`, `ast_grep`, `cvss`).
@@ -246,7 +245,7 @@ pub struct StageSpec {
     /// Per-stage timeout in seconds (bounded by shared workflow deadline).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
-    /// Max tool calls inside a deterministic Monty script (default: 32).
+    /// Max tool calls inside a deterministic PsychoScript script (default: 32).
     #[serde(default)]
     pub max_calls: Option<u32>,
     /// Minimal typed JSON schema enforced on this stage's output (and on each `foreach` item).
@@ -1334,9 +1333,9 @@ name = "exit-gate-ok"
 entry = "a"
 [stages.a]
 kind = "agent"
-tools = ["read_file", "feedback"]
-required_tools = ["feedback"]
-exit_prompt = "Leave concise harness feedback before finishing."
+tools = ["read_file", "list_directory"]
+required_tools = ["list_directory"]
+exit_prompt = "List files before finishing."
 task = "Analyze repo"
 "#;
         WorkflowSpec::from_toml(ok)
@@ -1367,7 +1366,7 @@ entry = "a"
 [stages.a]
 kind = "agent"
 tools = ["read_file"]
-required_tools = ["feedback"]
+required_tools = ["list_directory"]
 task = "Analyze repo"
 "#;
         assert!(matches!(
@@ -1430,8 +1429,8 @@ default = false
 kind = "agent"
 provider = "fast"
 model = "claude-haiku-4-5"
-tools = ["read_file", "feedback"]
-required_tools = ["feedback"]
+tools = ["read_file", "list_directory"]
+required_tools = ["list_directory"]
 task = "Inspect target"
 "#;
         let spec = WorkflowSpec::from_toml(toml).unwrap();

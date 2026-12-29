@@ -75,24 +75,21 @@ pub enum HistoryError {
 /// Pure resolver for the sessions directory: `$XDG_STATE_HOME/bee/sessions` when `XDG_STATE_HOME`
 /// is set and non-empty, else `$HOME/.local/state/bee/sessions`.
 pub fn sessions_dir_from(xdg_state_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
-    if let Some(xdg) = xdg_state_home.filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("bee").join("sessions"));
-    }
-    let home = home.filter(|v| !v.is_empty())?;
+    use bee_userspace::os::paths::{Platform, Root};
     Some(
-        PathBuf::from(home)
-            .join(".local")
-            .join("state")
-            .join("bee")
+        Root::State
+            .resolve(Platform::Linux, xdg_state_home, home)?
             .join("sessions"),
     )
 }
 
 /// Default sessions directory from the process environment.
 pub fn default_sessions_dir() -> Option<PathBuf> {
-    let xdg = std::env::var_os("XDG_STATE_HOME");
-    let home = std::env::var_os("HOME");
-    sessions_dir_from(xdg.as_deref(), home.as_deref())
+    Some(
+        bee_userspace::os::paths::Root::State
+            .current()?
+            .join("sessions"),
+    )
 }
 
 /// Validate that a session id is safe as a single filename stem inside the sessions directory.

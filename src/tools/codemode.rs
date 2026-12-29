@@ -1,4 +1,4 @@
-//! First-class TypeScript codemode tool (PsychoScript primary, Monty Python deprecated).
+//! First-class TypeScript codemode tool (PsychoScript).
 //!
 //! Shared between regular interactive/headless sessions (`ToolRegistry` in-memory suspend/resume)
 //! and durable sessions (`src/session/driver/codemode.rs` SQLite-checkpointed suspend/resume):
@@ -76,7 +76,7 @@ Use `await Promise.all([tools.a(...), tools.b(...)])` or `await call_tools([{{ n
 For more, await them in chunks: `const out = []; for (let i = 0; i < paths.length; i += {MAX_BATCH_CALLS}) out.push(...await Promise.all(paths.slice(i, i + {MAX_BATCH_CALLS}).map(path => tools.read_file({{ path }}))));`. \
 `return <value>` finishes the script with a JSON-serializable result. Nested `codemode` calls work up to {MAX_DEPTH} levels. \
 Shared limits across all levels: at most {MAX_CALLS} inner calls and {MAX_RUNS} VM invocations. \
-`language` defaults to `\"ts\"` (`\"typescript\"`/`\"js\"` aliases); pass `language: \"python\"` explicitly for Python scripts (Monty 1.7, opt-in via `--features legacy-python`), which support `await tools.<name>(...)` (dict or kwargs), `await asyncio.gather(...)`, synchronous `data.parse`/`lift`/`extract`/`query`/`to`/`describe`/`pipeline`, and legacy sync `call_tool(\"name\", {{...}})` / `call_tools([...])`.{mcp_note}\n\n```ts\n{ts_decls}\n```"
+Use TypeScript or JavaScript.{mcp_note}\n\n```ts\n{ts_decls}\n```"
         ),
         parameters: json!({
             "type": "object",
@@ -84,7 +84,7 @@ Shared limits across all levels: at most {MAX_CALLS} inner calls and {MAX_RUNS} 
                 "source": {
                     "type": "string",
                     "maxLength": MAX_SOURCE_BYTES,
-                    "description": "TypeScript (default) or legacy Python script body. In TypeScript, use top-level `await` and `return <value>`."
+                    "description": "TypeScript script body. In TypeScript, use top-level `await` and `return <value>`."
                 },
                 "inputs": {
                     "type": "object",
@@ -92,8 +92,8 @@ Shared limits across all levels: at most {MAX_CALLS} inner calls and {MAX_RUNS} 
                 },
                 "language": {
                     "type": "string",
-                    "enum": ["ts", "typescript", "js", "python"],
-                    "description": "Script language. Defaults to \"ts\" (TypeScript via PsychoScript). \"python\" is deprecated."
+                    "enum": ["ts", "typescript", "js"],
+                    "description": "Script language. Defaults to \"ts\" (TypeScript via PsychoScript)."
                 }
             },
             "required": ["source"],
@@ -164,6 +164,39 @@ pub(crate) struct Scope {
 }
 
 impl Scope {
+    /// Both call lifecycles plan the next batch against current grants.
+    /// A script, denied tool or exhausted allowance is a scheduling barrier.
+    pub(crate) fn parallel_width(
+        &self,
+        registry: &ToolRegistry,
+        calls: &[crate::script::ProposedCall],
+        budget: &InMemoryBudget,
+    ) -> usize {
+        use bee_orchestrator::dispatch::{next_segment, Lane};
+        let remaining = MAX_CALLS.saturating_sub(budget.calls) as usize;
+        if remaining < 2 {
+            return 0;
+        }
+        next_segment(
+            calls,
+            0,
+            remaining.min(crate::call::MAX_PARALLEL_TOOLS),
+            1,
+            |call| {
+                let name = call.name.as_str();
+                if !matches!(name, "codemode" | "vbash")
+                    && self.allows(registry, name)
+                    && crate::call::can_parallelize_name(registry, name)
+                {
+                    Lane::Parallel
+                } else {
+                    Lane::Exclusive
+                }
+            },
+        )
+        .map_or(0, |segment| segment.end)
+    }
+
     pub(crate) fn codemode() -> Self {
         Self { plugin: None }
     }
@@ -328,36 +361,39 @@ pub(crate) fn completed_result(
         out.data = Some(value);
         return out;
     }
-    let mut payload = json!({
+    let payload = json!({
         "status": "completed",
         "language": language.label(),
         "value": value,
     });
-    if language.is_deprecated() {
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert(
-                "deprecation_warning".into(),
-                Value::String("Python codemode is deprecated; prefer TypeScript (default).".into()),
-            );
-        }
-    }
     let summary = serde_json::to_string(&payload).unwrap_or_default();
     let mut out = ToolResult::ok(summary);
     out.data = Some(value);
     out
 }
 
-fn provenance_rank(p: &Provenance) -> u8 {
-    match p {
-        Provenance::Harness => 0,
-        Provenance::Child => 1,
-        Provenance::Remote { .. } => 2,
-    }
-}
-
+/// Monotonically merge inner tool provenance into a script's taint (`Harness < Child < Remote`).
+/// Two distinct remote sources collapse into `"codemode:remote"` so combined remote data is never
+/// misattributed solely to the first source.
 pub fn merge_provenance(target: &mut Provenance, incoming: &Provenance) {
-    if provenance_rank(incoming) > provenance_rank(target) {
-        *target = incoming.clone();
+    match (&*target, incoming) {
+        (_, Provenance::Harness) => {}
+        (Provenance::Harness, Provenance::Child) => {
+            *target = Provenance::Child;
+        }
+        (Provenance::Child | Provenance::Remote { .. }, Provenance::Child) => {}
+        (Provenance::Harness | Provenance::Child, Provenance::Remote { source }) => {
+            *target = Provenance::Remote {
+                source: source.clone(),
+            };
+        }
+        (Provenance::Remote { source: existing }, Provenance::Remote { source }) => {
+            if existing != source && existing != "codemode:remote" {
+                *target = Provenance::Remote {
+                    source: "codemode:remote".into(),
+                };
+            }
+        }
     }
 }
 
@@ -487,22 +523,7 @@ fn execute_in_memory_level<'a>(
                     let mut results = Vec::with_capacity(calls.len());
                     let mut i = 0usize;
                     while i < calls.len() {
-                        let remaining_budget = MAX_CALLS.saturating_sub(budget.calls) as usize;
-                        let par_run = if remaining_budget >= 2
-                            && is_in_memory_parallel_eligible(registry, &scope, &calls[i].name)
-                        {
-                            calls[i..]
-                                .iter()
-                                .take_while(|p| {
-                                    is_in_memory_parallel_eligible(registry, &scope, &p.name)
-                                })
-                                .count()
-                                .min(crate::call::MAX_PARALLEL_TOOLS)
-                                .min(remaining_budget)
-                        } else {
-                            0
-                        };
-
+                        let par_run = scope.parallel_width(registry, &calls[i..], budget);
                         if par_run >= 2 {
                             enum SlotEntry {
                                 Done(Box<ToolResult>),
@@ -542,7 +563,7 @@ fn execute_in_memory_level<'a>(
                                     SlotEntry::Done(_) => None,
                                 })
                                 .collect();
-                            let par_results = futures_util::future::join_all(futs).await;
+                            let par_results = bee_orchestrator::children::join_admitted(futs).await;
                             let mut par_iter = par_results.into_iter();
                             for entry in &mut entries {
                                 let res = match entry {
@@ -584,12 +605,6 @@ fn execute_in_memory_level<'a>(
             }
         }
     })
-}
-
-fn is_in_memory_parallel_eligible(registry: &ToolRegistry, scope: &Scope, name: &str) -> bool {
-    !registry.is_script_tool(name)
-        && scope.allows(registry, name)
-        && crate::call::can_parallelize_name(registry, name)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -785,27 +800,20 @@ mod tests {
     }
 
     #[test]
-    fn parse_args_defaults_to_ts_and_requires_explicit_python_flag() {
+    fn parse_args_defaults_to_ts_and_rejects_python() {
         let ts = parse_args(&json!({
             "source": "const r = await tools.read_file({ path: 'a' }); return r.text;"
         }))
         .expect("ts parses");
         assert_eq!(ts.language, ScriptLanguage::TypeScript);
-        assert!(!ts.language.is_deprecated());
 
-        // Even Python-looking source defaults to TS unless `language: "python"` is explicit (H2/H3).
+        // Even Python-looking source defaults to TS without language inference.
         let unflagged = parse_args(&json!({
             "source": "a = call_tool('bash', {'command': 'ls; pwd'})"
         }))
         .expect("defaults to ts");
         assert_eq!(unflagged.language, ScriptLanguage::TypeScript);
 
-        let explicit_py = parse_args(&json!({
-            "source": "a = call_tool('read_file', {'path': 'a'})\na['content']",
-            "language": "python"
-        }))
-        .expect("explicit python parses");
-        assert_eq!(explicit_py.language, ScriptLanguage::Python);
-        assert!(explicit_py.language.is_deprecated());
+        assert!(parse_args(&json!({"source":"1","language":"python"})).is_err());
     }
 }

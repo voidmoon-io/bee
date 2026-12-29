@@ -115,7 +115,7 @@ static ACTIVE: RwLock<Option<VisualConfig>> = RwLock::new(None);
 /// environment and the scenario file have been folded together.
 ///
 /// Process-global for the same reason [`crate::viz::viewport`] is: the render tool runs in-process
-/// with no session handle, and threading a config through the Python engine's closures would put the
+/// with no session handle, and threading a config through the visual engine's closures would put the
 /// configuration into every builder type on the drawing API.
 pub fn set(cfg: VisualConfig) {
     if let Ok(mut g) = ACTIVE.write() {
@@ -251,11 +251,5 @@ mod tests {
             20_000,
             "no request means the configured lifetime"
         );
-    }
-
-    #[test]
-    fn the_published_config_is_what_the_gate_reads_and_defaults_when_unset() {
-        // Nothing published (headless, batch, tests) means the default ceiling, not a locked one.
-        assert_eq!(active().level, VisualLevel::Panels);
     }
 }

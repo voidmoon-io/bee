@@ -41,7 +41,7 @@ pub(super) struct Grants {
 /// operator about each within-ceiling request (006). Without a policy there is nothing to widen,
 /// and nothing is asked. When both a policy and a ceiling are present, the base policy is first
 /// attenuated against the ceiling (`ceiling.derive(base)`) so every subsequent step — advisories,
-/// sandbox compilation, Interceptor, SIEM, MCP, guidance, and lessons — operates strictly within
+/// sandbox compilation, Interceptor, SIEM, MCP, and guidance — operates strictly within
 /// the ceiling. With a policy, each skill directory becomes readable, so bundled resources resolve,
 /// and a granted scanner's report directory becomes writable (FR-010).
 pub(super) async fn resolve_grants(
@@ -238,7 +238,7 @@ fn resolve_policy_rule_forms(
             }
         }
     } else if trimmed == "~" || trimmed.starts_with("~/") {
-        if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        if let Some(home) = bee_userspace::os::paths::home() {
             let p = if let Some(rest) = trimmed.strip_prefix("~/") {
                 home.join(rest)
             } else {
@@ -264,8 +264,7 @@ fn resolve_policy_rule_forms(
     out
 }
 
-/// Deny tool-scope access to a custom `[security] findings_dir` (and its `<findings_dir>/lessons`
-/// subdirectory), matching the `PROTECTED_DEFAULTS` guarantee for `.bee/findings`.
+/// Deny tool-scope access to a custom `[security] findings_dir` and all descendants, matching the `PROTECTED_DEFAULTS` guarantee for `.bee/findings`.
 ///
 /// Human verdicts in the finding ledger are never writable by an agent (`CONTEXT.md`). When the
 /// operator moves the ledger outside `.bee/` via `[security] findings_dir`, removing any subpath
@@ -308,7 +307,7 @@ pub(super) fn protect_findings_dir(
     }
 
     // Strip any subpath rules beneath `findings_dir` so longest-prefix match cannot carve out
-    // write/read access to `ledger.jsonl`, `view.json`, or `lessons/` over the directory Deny.
+    // write/read access to `ledger.jsonl`, `view.json`, or `archive/` over the directory Deny.
     policy.filesystem.retain(|raw_key, _| {
         let forms =
             resolve_policy_rule_forms(raw_key, workdir_lex.as_deref(), workdir_canon.as_deref());
@@ -676,7 +675,7 @@ mod tests {
         let workdir = dir.path().join("repo");
         let custom_findings = dir.path().join("external-findings");
         std::fs::create_dir_all(&workdir).unwrap();
-        std::fs::create_dir_all(custom_findings.join("lessons")).unwrap();
+        std::fs::create_dir_all(custom_findings.join("archive")).unwrap();
 
         let mut p = empty_policy();
         p.filesystem
@@ -690,7 +689,7 @@ mod tests {
         );
         p.filesystem.insert(
             custom_findings
-                .join("lessons")
+                .join("archive")
                 .to_string_lossy()
                 .into_owned(),
             Access::Write,
@@ -709,7 +708,7 @@ mod tests {
         assert!(
             !p.filesystem
                 .keys()
-                .any(|k| k.contains("ledger.jsonl") || k.contains("lessons")),
+                .any(|k| k.contains("ledger.jsonl") || k.contains("archive")),
             "subpath grants beneath findings_dir must be stripped: {:?}",
             p.filesystem
         );

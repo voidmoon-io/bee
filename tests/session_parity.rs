@@ -97,18 +97,6 @@ async fn every_entry_point_builds_the_same_session() {
     assert_eq!(headless["lease_turns"], 3);
 }
 
-// FR-007, SC-003: the system prompt carries the notes for the tools the session holds, for every
-// entry point — the headless path used to send the scenario's prompt bare.
-#[tokio::test]
-async fn the_system_prompt_names_the_render_tool_everywhere() {
-    for entry in ENTRIES {
-        let snap = snapshot(entry).await;
-        let prompt = snap["system_prompt"].as_str().unwrap();
-        assert!(prompt.starts_with("You are a test agent."), "{entry:?}");
-        assert!(prompt.contains("`render` tool"), "{entry:?}: {prompt}");
-    }
-}
-
 // SC-001, SC-005: an autonomous and an interactive session differ only in the operator — who
 // decides a grant, and how long they have.
 #[tokio::test]

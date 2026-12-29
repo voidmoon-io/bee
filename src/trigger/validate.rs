@@ -1,6 +1,6 @@
 //! Static offline validation for declarative trigger specs (MOON-344).
 //!
-//! Validates cron/event syntax, read-only probe tool bounds, Monty script compilation, MCP config,
+//! Validates cron/event syntax, read-only probe tool bounds, PsychoScript script compilation, MCP config,
 //! and static policy compilation + ceiling attenuation (`probe_policy ⊆ ceiling` and
 //! `action_policy ⊆ ceiling`) without executing the probe or touching kernel state.
 //!

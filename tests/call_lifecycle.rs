@@ -1002,13 +1002,13 @@ async fn nested_codemode_runs_before_and_after_tool_hooks() {
     use bee::hooks::{Flow, LoopHook, StepEvent, StepEventKind};
     use std::sync::Mutex;
 
-    struct BlockPythonCodemode {
+    struct BlockMarkedCodemode {
         before_names: Arc<Mutex<Vec<String>>>,
         after_names: Arc<Mutex<Vec<String>>>,
     }
 
     #[async_trait::async_trait]
-    impl LoopHook for BlockPythonCodemode {
+    impl LoopHook for BlockMarkedCodemode {
         fn observes(&self, kind: StepEventKind) -> bool {
             matches!(
                 kind,
@@ -1019,10 +1019,8 @@ async fn nested_codemode_runs_before_and_after_tool_hooks() {
             match ev {
                 StepEvent::BeforeToolCall(c) => {
                     self.before_names.lock().unwrap().push(c.name.clone());
-                    if c.name == "codemode"
-                        && c.arguments.get("language").and_then(|v| v.as_str()) == Some("python")
-                    {
-                        Flow::Deny("python codemode forbidden".into())
+                    if c.name == "codemode" && c.arguments["inputs"]["blocked"] == true {
+                        Flow::Deny("marked codemode forbidden".into())
                     } else {
                         Flow::Continue
                     }
@@ -1043,7 +1041,7 @@ async fn nested_codemode_runs_before_and_after_tool_hooks() {
     let config = LoopEscalation {
         base: base.clone(),
         ceiling: ceiling.clone(),
-        hooks: vec![Box::new(BlockPythonCodemode {
+        hooks: vec![Box::new(BlockMarkedCodemode {
             before_names: before_names.clone(),
             after_names: after_names.clone(),
         })],
@@ -1054,12 +1052,12 @@ async fn nested_codemode_runs_before_and_after_tool_hooks() {
     let mut sb = Sandbox::host(Vec::new());
     let mut registry = bee::tools::registry_for(&["codemode".into()], None);
 
-    // 1. Nested python codemode must be denied by BeforeToolCall.
+    // 1. Marked nested codemode must be denied by BeforeToolCall.
     let call_deny = ToolCall {
         id: "outer-deny".into(),
         name: "codemode".into(),
         arguments: serde_json::json!({
-            "source": "const r = await tools.codemode({ language: 'python', source: '1 + 1' }); return { ok: r.ok, text: r.text };"
+            "source": "const r = await tools.codemode({ inputs: { blocked: true }, source: 'return 1 + 1' }); return { ok: r.ok, text: r.text };"
         }),
         signature: None,
     };
@@ -1090,7 +1088,7 @@ async fn nested_codemode_runs_before_and_after_tool_hooks() {
         data["text"]
             .as_str()
             .unwrap_or("")
-            .contains("refused by hook: python codemode forbidden"),
+            .contains("refused by hook: marked codemode forbidden"),
         "{data:?}"
     );
     assert_eq!(

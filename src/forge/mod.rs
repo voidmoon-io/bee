@@ -361,27 +361,20 @@ async fn execute(req: WorkerRequest) -> Result<Vec<ApiResponse>, String> {
             .clamp(1, MAX_TIMEOUT_SECS),
     );
     let client = build_client(timeout)?;
-    let mut set = tokio::task::JoinSet::new();
-    for (idx, call) in req.calls.into_iter().enumerate() {
+    use futures_util::FutureExt;
+    let mut work = Vec::new();
+    for call in req.calls {
         let cred = match call.service {
             Service::Github => req.github.clone(),
             Service::Linear => req.linear.clone(),
         };
         let client = client.clone();
-        set.spawn(async move { (idx, one_call(&client, call, cred).await) });
+        work.push(async move { one_call(&client, call, cred).await });
     }
-    let mut out: Vec<Option<ApiResponse>> = Vec::new();
-    while let Some(joined) = set.join_next().await {
-        let (idx, resp) = joined.map_err(|e| format!("call task failed: {e}"))?;
-        if out.len() <= idx {
-            out.resize(idx + 1, None);
-        }
-        out[idx] = Some(resp);
-    }
-    Ok(out
-        .into_iter()
-        .map(|r| r.unwrap_or_else(|| ApiResponse::transport_error("call did not run")))
-        .collect())
+    std::panic::AssertUnwindSafe(bee_orchestrator::children::join_admitted(work))
+        .catch_unwind()
+        .await
+        .map_err(|_| "call task panicked".to_owned())
 }
 
 fn header_str(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {

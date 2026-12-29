@@ -25,20 +25,20 @@ The `enforce` feature is **opt-in** so the default workspace build stays free of
   configurable OpenAI-compatible, Gemini thought signatures, 1h prompt-cache TTL), and
   `FailoverModel` (multi-provider failover + durable quota parking).
 - `tools` — scoped file/search/bash tools (plus background `job_*` jobs), `render`, `plan`,
-  `status`, `harness_state`, `task` delegation, `codemode`, and opt-in security/HTTP/MCP tools.
+  `status`, `task` delegation, `codemode`, and opt-in security/HTTP/MCP tools.
 - `sandbox` & `supervisor` — the `Host` / `Enforced` (eBPF-LSM, Landlock+seccomp, Seatbelt) seam
   and shared scope supervisor across episodes, batches, proxy scopes, and subagents.
 - `episode` & `repl` — the bee-owned turn loops, progress-based circuit breaker (`breaker`),
   context budget / spillover / precomputed compaction (`context`), milestone plans (`plan`),
-  shadow workspace snapshots (`snapshot`), living lessons (`lessons`), and durable SQLite driver (`session`).
-- `workflow`, `trigger`, & `refine` — declarative multi-stage workflows, zero-LLM TypeScript (or legacy Monty) cron/event
-  triggers, and the `$5`-capped offline refinement cycle.
+  shadow workspace snapshots (`snapshot`), and durable SQLite driver (`session`).
+- `workflow` and `trigger` — declarative multi-stage workflows and zero-LLM TypeScript cron/event
+  triggers.
 - `tui` & `acp` — the full-screen ratatui front-end (`bee repl`) and Agent Client Protocol server (`bee acp`).
 - `transcript` & `metrics` — `EpisodeTranscript`, head+tail truncation, step-class telemetry, and credit pacing.
 - `scenario` / `config` — declarative TOML inputs (Constitution IV).
 
 The commands that drive all of this — `bee run`, `bee repl`, `bee acp`, `bee workflow`, `bee trigger`,
-`bee refine`, `bee harness`, `bee metrics`, `bee credits`, `bee findings`, `bee http`, `bee mcp` — live
+`bee metrics`, `bee credits`, `bee findings`, `bee http`, `bee mcp` — live
 in `src/app/`, reached only from `src/main.rs`. Library and application are one package because the
 library has one consumer (ADR-0002).
 
@@ -48,8 +48,8 @@ library has one consumer (ADR-0002).
 # Offline, deterministic (host — no kernel, no network)
 cargo test
 
-# Live provider smoke (host — network, no enforcement; skipped when absent)
-cargo test --test core live_smoke:: -- --nocapture
+# Live provider smoke (host — network, no enforcement; opted in via --ignored)
+cargo test --test core live_smoke:: -- --ignored --nocapture
 
 # One episode via the CLI (mock provider — no key needed). `--host` is required on a build
 # without enforcement: bee refuses to run unenforced unless you say so.

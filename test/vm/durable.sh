@@ -8,30 +8,19 @@ KEY=${KEY:-$HOME/.ssh/ac-matrix-vm}
 TARGET="ubuntu@vmi/$VM/$NS"
 SSHOPTS=(--identity-file="$KEY" --local-ssh-opts="-o StrictHostKeyChecking=no" --local-ssh-opts="-o UserKnownHostsFile=/dev/null")
 guest() { virtctl ssh "$TARGET" "${SSHOPTS[@]}" -c "$1"; }
-BUILD=$(mktemp)
-trap 'rm -f "$BUILD"' EXIT
-if ! cargo test --offline --features durable-sessions,enforce --test durable_kernel --no-run --message-format=json > "$BUILD"; then
-  python3 - "$BUILD" <<'PYERR'
-import json, sys
-with open(sys.argv[1]) as f:
-    for line in f:
-        record = json.loads(line)
-        if record.get("reason") == "compiler-message":
-            print(record["message"].get("rendered", ""), file=sys.stderr)
-PYERR
-  exit 1
-fi
-BIN=$(python3 - "$BUILD" <<'PY'
-import json, sys
-with open(sys.argv[1]) as f:
-    matches = [r["executable"] for line in f if (r := json.loads(line)).get("reason") == "compiler-artifact" and r.get("target", {}).get("name") == "durable_kernel" and r.get("executable")]
-if len(matches) != 1:
-    raise SystemExit("expected exactly one durable_kernel executable")
-print(matches[0])
-PY
-)
-virtctl scp "$BIN" "$TARGET:/home/ubuntu/bee-durable-kernel-test" "${SSHOPTS[@]}"
-status=0
-guest 'chmod +x /home/ubuntu/bee-durable-kernel-test && sudo /home/ubuntu/bee-durable-kernel-test --ignored kernel_recovery_ --nocapture --test-threads=1' || status=$?
-guest 'rm -f /home/ubuntu/bee-durable-kernel-test'
-exit "$status"
+stage=$(mktemp -d)
+remote=''
+cleanup() {
+    if [[ $remote =~ ^/home/ubuntu/bee-durable\.[A-Za-z0-9]+$ ]]; then
+        guest "sudo rm -rf -- '$remote'" || echo "Could not remove $remote" >&2
+    fi
+    rm -rf -- "$stage"
+}
+trap cleanup EXIT
+bash test/vm/build-kernel.sh "$stage" durable_kernel
+remote=$(guest 'mktemp -d /home/ubuntu/bee-durable.XXXXXXXX')
+[[ $remote =~ ^/home/ubuntu/bee-durable\.[A-Za-z0-9]+$ ]] || exit 1
+for file in "$stage/bee" "$stage/durable_kernel" test/vm/remote-durable.sh; do
+    virtctl scp "$file" "$TARGET:$remote/${file##*/}" "${SSHOPTS[@]}"
+done
+guest "chmod +x '$remote/bee' '$remote/durable_kernel' && sudo timeout 20m bash '$remote/remote-durable.sh'"

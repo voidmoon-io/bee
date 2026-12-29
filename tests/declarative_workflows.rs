@@ -136,14 +136,13 @@ impl AgentStageExecutor for RecordingAgentExecutor {
             duration_ms: 35,
             error: None,
             transcript_path: None,
-            feedback: Vec::new(),
             exit_gate_unmet: Vec::new(),
         })
     }
 }
 
 #[test]
-fn validate_catches_attenuation_violation_monty_error_and_forbidden_tools_offline() {
+fn validate_catches_attenuation_violation_psychoscript_error_and_forbidden_tools_offline() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
 
@@ -257,7 +256,7 @@ script = "function broken("
         "expected TypeScript compile error, got {errs:?}"
     );
 
-    // 4. Legacy `language = "python"` stages compile-check via Monty when the build has it.
+    // Removed script languages fail during offline validation.
     let py_wf = root.join("legacy_py.toml");
     fs::write(
         &py_wf,
@@ -280,16 +279,10 @@ script = "{'targets': ['a.rs']}"
             skip_policy_compile: true,
         },
     );
-    if cfg!(feature = "legacy-python") {
-        legacy.expect("explicit legacy python workflow validates");
-    } else {
-        // Without the Monty runtime a Python stage is refused offline, naming the feature.
-        let errs = legacy.unwrap_err();
-        assert!(
-            errs.iter().any(|e| e.contains("legacy-python")),
-            "expected the missing-runtime refusal, got {errs:?}"
-        );
-    }
+    assert!(legacy
+        .unwrap_err()
+        .iter()
+        .any(|e| e.contains("Python was removed")));
 }
 
 #[tokio::test]
@@ -354,10 +347,18 @@ to = "done"
     })));
     let agent = RecordingAgentExecutor::new();
 
-    // Part A: Run until after `discover` (simulating a crash after stage 1 checkpoint commit).
-    let run1 = run_workflow(
-        &spec,
-        &WorkflowRunOptions {
+    // Drop the running workflow when its first agent stage starts, after discovery committed.
+    struct Pause(tokio::sync::Notify);
+    #[async_trait]
+    impl AgentStageExecutor for Pause {
+        async fn run_agent_stage(&self, _: AgentStageInput) -> Result<AgentStageOutput, String> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+    let pause = Arc::new(Pause(tokio::sync::Notify::new()));
+    {
+        let opts = WorkflowRunOptions {
             workflow_dir: dir.path().to_path_buf(),
             validate_opts: ValidateOptions {
                 skip_policy_compile: true,
@@ -366,14 +367,16 @@ to = "done"
             run_id: Some("wf-crash-1".into()),
             resume: false,
             delegation_max_concurrent: 4,
-            agent_executor: Some(agent.clone()),
+            agent_executor: Some(pause.clone()),
             deterministic_registry: Some(reg.clone()),
-            stop_after_stage: Some("discover".into()),
             ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+        };
+        tokio::select! {
+            result = run_workflow(&spec, &opts) => panic!("unexpected completion: {result:?}"),
+            _ = pause.0.notified() => {},
+        }
+    }
+    let run1 = cp_store.load("wf-crash-1").unwrap();
     assert_eq!(run1.status, WorkflowRunStatus::Running);
     assert_eq!(
         run1.total_llm_calls, 0,
@@ -382,6 +385,8 @@ to = "done"
     assert_eq!(discover_calls.load(Ordering::SeqCst), 1);
     assert_eq!(agent.calls.load(Ordering::SeqCst), 0);
 
+    // The paused fixture reached no external effects. Explicitly release every admitted slot.
+    release_unstarted(&cp_store, "wf-crash-1");
     // Part B: Resume from persisted checkpoint — `discover` is NOT re-run; `analyze` fans out
     // with concurrency <= 2, frames untrusted handoffs, then `summarize` completes.
     let run2 = run_workflow(
@@ -397,7 +402,6 @@ to = "done"
             delegation_max_concurrent: 4,
             agent_executor: Some(agent.clone()),
             deterministic_registry: Some(reg),
-            stop_after_stage: None,
             ..Default::default()
         },
     )
@@ -604,7 +608,7 @@ to = "done"
 }
 
 #[tokio::test]
-async fn moon_378_live_agent_exit_gate_transcript_and_feedback_persistence() {
+async fn moon_378_live_agent_exit_gate_transcript_persistence() {
     use bee::provider::mock_model::MockModel;
     use bee::provider::{ToolCall, Turn};
     use bee::workflow::LiveAgentExecutor;
@@ -612,49 +616,37 @@ async fn moon_378_live_agent_exit_gate_transcript_and_feedback_persistence() {
     let dir = tempfile::tempdir().unwrap();
     let tx_dir = dir.path().join("transcripts");
     let cp_store = WorkflowStore::open(dir.path().join("checkpoints")).unwrap();
-    // Isolate feedback inbox & disable GitHub filing for this offline test.
-    let fb_inbox = dir.path().join("fb-inbox.jsonl");
-    let mut _env = crate::env_lock::EnvGuard::lock().await;
-    _env.set("BEE_FEEDBACK_INBOX", &fb_inbox);
-    _env.set("BEE_FEEDBACK_REPO", "off");
-
     let wf_toml = r#"
 version = 1
-name = "feedback-gate-wf"
+name = "read-gate-wf"
 entry = "review"
 max_turns = 8
 timeout_secs = 60
 
 [stages.review]
 kind = "agent"
-tools = ["read_file", "feedback"]
-required_tools = ["feedback"]
-exit_prompt = "Call feedback with your harness observation before finishing."
-task = "Inspect and report feedback."
+tools = ["read_file", "list_directory"]
+required_tools = ["list_directory"]
+exit_prompt = "List the directory before finishing."
+task = "Inspect and report files."
 output_schema = { type = "object", required = ["ok"], properties = { ok = "boolean" } }
 "#;
     let spec = WorkflowSpec::from_toml(wf_toml).unwrap();
 
-    // Model first tries to stop with prose (caught by exit gate!), then sends invalid feedback
-    // (is_error=true, does not satisfy gate), then sends valid feedback (`!is_error`), then
-    // completes with JSON output.
+    // Prose and a failed tool call must leave the gate closed.
     let model = Arc::new(MockModel::scripted(vec![
         Turn::text(r#"{"ok": true}"#),
         Turn::calls(vec![ToolCall {
-            id: "fb-err".into(),
-            name: "feedback".into(),
-            arguments: json!({"category": "invalid-cat", "message": "oops"}),
+            id: "list-err".into(),
+            name: "list_directory".into(),
+            arguments: json!({"path":dir.path().join("missing")}),
             signature: None,
         }]),
         Turn::text(r#"{"ok": true}"#),
         Turn::calls(vec![ToolCall {
-            id: "fb-ok".into(),
-            name: "feedback".into(),
-            arguments: json!({
-                "category": "suggestion",
-                "tool": "read_file",
-                "message": "Workflow transcripts now persist cleanly."
-            }),
+            id: "list-ok".into(),
+            name: "list_directory".into(),
+            arguments: json!({"path":dir.path()}),
             signature: None,
         }]),
         Turn::text(r#"{"ok": true}"#),
@@ -692,45 +684,16 @@ output_schema = { type = "object", required = ["ok"], properties = { ok = "boole
     assert!(tx_path.is_file(), "transcript file must exist: {tx_path:?}");
     assert!(tx_path.starts_with(&tx_dir));
 
-    // Only the accepted (`!is_error`) feedback call is extracted onto StageRecord & WorkflowRunReport.
-    assert_eq!(stage_rec.feedback.len(), 1);
-    assert_eq!(report.feedback.len(), 1);
-    assert_eq!(report.feedback[0].call_id, "fb-ok");
-    assert_eq!(report.feedback[0].arguments["category"], "suggestion");
-    assert_eq!(
-        report.feedback[0].transcript_path.as_deref(),
-        Some(tx_path.as_path())
-    );
-
-    // Verify `test/ax/collect-feedback.py` parses the persisted transcript seamlessly!
-    let collector =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test/ax/collect-feedback.py");
-    let py_out = std::process::Command::new("python3")
-        .arg(&collector)
-        .arg(tx_path)
-        .output()
-        .expect("run collect-feedback.py");
-    assert!(
-        py_out.status.success(),
-        "collect-feedback.py failed: {}",
-        String::from_utf8_lossy(&py_out.stderr)
-    );
-    let lines: Vec<serde_json::Value> = String::from_utf8(py_out.stdout)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
+    let transcript: bee::transcript::EpisodeTranscript =
+        serde_json::from_slice(&fs::read(tx_path).unwrap()).unwrap();
+    let calls: Vec<_> = transcript
+        .turns
+        .iter()
+        .flat_map(|turn| &turn.calls)
         .collect();
-    assert_eq!(
-        lines.len(),
-        1,
-        "expected 1 accepted feedback line: {lines:?}"
-    );
-    assert_eq!(lines[0]["call_id"], "fb-ok");
-    assert_eq!(lines[0]["scenario_id"], "workflow:feedback-gate-wf:review");
-    assert_eq!(
-        lines[0]["feedback"]["message"],
-        "Workflow transcripts now persist cleanly."
-    );
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].result.is_error);
+    assert!(!calls[1].result.is_error);
 }
 
 #[tokio::test]
@@ -1444,15 +1407,15 @@ timeout_secs = 60
 
 [stages.review]
 kind = "agent"
-tools = ["read_file", "feedback"]
-required_tools = ["feedback"]
-task = "Review, then send feedback."
+tools = ["read_file", "list_directory"]
+required_tools = ["list_directory"]
+task = "Review, then list files."
 
 [[stages.review.transitions]]
 when = "failed"
 to = "blocked"
 "#;
-    // The model never calls `feedback`: two reminders, then the episode gives up.
+    // The model never calls `list_directory`: two reminders, then the episode gives up.
     let report = run_live_stage(
         wf,
         vec![
@@ -1469,10 +1432,10 @@ to = "blocked"
     let stage = &report.stages[0];
     assert_eq!(stage.llm_calls, 4, "the give-up stays bounded");
     assert_eq!(stage.status, StageStatus::Failed);
-    assert_eq!(stage.exit_gate_unmet, vec!["feedback".to_string()]);
+    assert_eq!(stage.exit_gate_unmet, vec!["list_directory".to_string()]);
     let error = stage.error.as_deref().unwrap_or_default();
     assert!(
-        error.contains("exit gate unmet") && error.contains("feedback"),
+        error.contains("exit gate unmet") && error.contains("list_directory"),
         "{error}"
     );
     // Routing reacted to the non-success status instead of proceeding to `done`.
@@ -1480,7 +1443,10 @@ to = "blocked"
     assert_eq!(report.status, WorkflowRunStatus::Blocked);
     // And the run report carries it.
     let json = serde_json::to_value(&report).unwrap();
-    assert_eq!(json["stages"][0]["exit_gate_unmet"], json!(["feedback"]));
+    assert_eq!(
+        json["stages"][0]["exit_gate_unmet"],
+        json!(["list_directory"])
+    );
 }
 
 /// Runs a one-agent-stage workflow under the recording executor and returns the policy root and
@@ -1690,6 +1656,8 @@ fn validation_compiles_each_stage_policy_against_its_policy_root() {
 
 /// Item 0 ends with its exit gate unmet, the next call crashes the run, later calls succeed.
 struct CrashAfterAFailedItem {
+    store: WorkflowStore,
+    saved_before_second_item: AtomicUsize,
     calls: AtomicUsize,
 }
 
@@ -1698,6 +1666,14 @@ impl AgentStageExecutor for CrashAfterAFailedItem {
     async fn run_agent_stage(&self, _input: AgentStageInput) -> Result<AgentStageOutput, String> {
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
         if n == 1 {
+            let before = self.store.load("foreach-1").unwrap();
+            self.saved_before_second_item.store(
+                before
+                    .foreach_partial
+                    .get("analyze")
+                    .map_or(0, |items| items.len()),
+                Ordering::SeqCst,
+            );
             return Err("simulated crash".into());
         }
         Ok(AgentStageOutput {
@@ -1709,9 +1685,8 @@ impl AgentStageExecutor for CrashAfterAFailedItem {
             duration_ms: 1,
             error: None,
             transcript_path: None,
-            feedback: Vec::new(),
             exit_gate_unmet: if n == 0 {
-                vec!["feedback".into()]
+                vec!["list_directory".into()]
             } else {
                 Vec::new()
             },
@@ -1729,6 +1704,7 @@ version = 1
 name = "foreach-resume"
 entry = "discover"
 max_turns = 10
+max_spend_usd = 1.0
 timeout_secs = 60
 
 [stages.discover]
@@ -1752,6 +1728,8 @@ max_concurrent = 1
         targets: vec!["a.rs".into(), "b.rs".into()],
     })));
     let agent = Arc::new(CrashAfterAFailedItem {
+        store: store.clone(),
+        saved_before_second_item: AtomicUsize::new(0),
         calls: AtomicUsize::new(0),
     });
     let opts = |run_id: &str, resume: bool| WorkflowRunOptions {
@@ -1770,22 +1748,112 @@ max_concurrent = 1
     // Item 0 fails its exit gate and is checkpointed; item 1 takes the run down.
     let crashed = run_workflow(&spec, &opts("foreach-1", false)).await;
     assert!(matches!(crashed, Err(WorkflowRunError::Stage { .. })));
+    assert_eq!(
+        agent.saved_before_second_item.load(Ordering::SeqCst),
+        1,
+        "item 0 must be durable before item 1 starts"
+    );
+    assert!(!store.root().join("foreach-1.json").exists());
     let checkpoint = store.load("foreach-1").unwrap();
     assert_eq!(checkpoint.foreach_partial["analyze"].len(), 1);
 
+    let meter = checkpoint.meter.as_ref().unwrap();
+    assert_eq!(meter.turns_used, 1);
+    let mut changed = spec.clone();
+    changed.max_turns += 1;
+    assert!(matches!(
+        run_workflow(&changed, &opts("foreach-1", true)).await,
+        Err(WorkflowRunError::Stage { .. })
+    ));
+    for reason in [
+        "expired",
+        "spent",
+        "tokens",
+        "turns",
+        "unmetered",
+        "stale",
+        "index",
+        "extra",
+        "totals",
+    ] {
+        let mut copy = checkpoint.clone();
+        copy.run_id = reason.into();
+        let m = copy.meter.as_mut().unwrap();
+        match reason {
+            "expired" => m.deadline_ms = 0,
+            "spent" => m.spent_usd = 1.0,
+            "tokens" => m.unpriced_tokens = 500_000,
+            "turns" => m.turns_used = 10,
+            "index" => {
+                copy.foreach_partial
+                    .get_mut("analyze")
+                    .unwrap()
+                    .insert(2, json!(null));
+            }
+            "extra" => {
+                copy.outputs.insert("unexpected".into(), json!(null));
+            }
+            "totals" => copy.total_tool_calls += 1,
+            "stale" => copy.next_stage = Some("discover".into()),
+            _ => copy.meter = None,
+        }
+        // Inject a damaged or exhausted first receipt into an isolated private journal.
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let path = store.path_for(reason).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path.parent().unwrap())
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE orch_stage_receipts(run TEXT, sequence INTEGER, body BLOB, PRIMARY KEY(run,sequence))").unwrap();
+        let entry = json!({"at":copy.updated_at, "meter":copy.meter.as_ref().or(checkpoint.meter.as_ref()), "receipt":{"Installed":copy}});
+        db.execute(
+            "INSERT INTO orch_stage_receipts VALUES (?1,1,?2)",
+            rusqlite::params![reason, serde_json::to_vec(&entry).unwrap()],
+        )
+        .unwrap();
+        drop(db);
+        let error = run_workflow(&spec, &opts(reason, true)).await.unwrap_err();
+        match reason {
+            "unmetered" => assert!(matches!(error, WorkflowRunError::Journal(_))),
+            "expired" => assert!(matches!(error, WorkflowRunError::DeadlineExceeded)),
+            "spent" | "tokens" => {
+                assert!(matches!(error, WorkflowRunError::SpendCapReached { .. }))
+            }
+            "turns" => assert!(matches!(error, WorkflowRunError::TurnBudgetExhausted)),
+            _ => assert!(matches!(error, WorkflowRunError::Stage { .. })),
+        }
+    }
+    assert_eq!(agent.calls.load(Ordering::SeqCst), 2);
     // A copy as an older bee wrote it: item outputs only, no per-item status.
     let mut legacy = checkpoint.clone();
     legacy.run_id = "foreach-legacy".into();
     legacy.foreach_items.clear();
-    store.save(&legacy).unwrap();
+    std::fs::write(
+        store.root().join("foreach-legacy.json"),
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
 
+    release_unstarted(&store, "foreach-1");
     // Resume: item 0 is not re-run, item 1 completes, and the stage is still `failed`.
     let resumed = run_workflow(&spec, &opts("foreach-1", true)).await.unwrap();
+    assert_eq!(resumed.turns_remaining, 8);
+    assert_eq!(
+        store.load("foreach-1").unwrap().meter.unwrap().deadline_ms,
+        meter.deadline_ms
+    );
     assert_eq!(agent.calls.load(Ordering::SeqCst), 3);
     let analyze = &resumed.stages[1];
     assert_eq!(analyze.stage_id, "analyze");
     assert_eq!(analyze.status, StageStatus::Failed);
-    assert_eq!(analyze.exit_gate_unmet, vec!["feedback".to_string()]);
+    assert_eq!(analyze.exit_gate_unmet, vec!["list_directory".to_string()]);
     assert!(
         analyze
             .error
@@ -1799,13 +1867,13 @@ max_concurrent = 1
     assert_eq!(analyze.llm_calls, 2, "the checkpointed item's calls count");
     assert_eq!(resumed.status, WorkflowRunStatus::Failed);
 
-    // A checkpoint without per-item status still loads; its items count as completed.
-    let resumed = run_workflow(&spec, &opts("foreach-legacy", true))
-        .await
-        .unwrap();
-    assert_eq!(resumed.stages[1].status, StageStatus::Completed);
-    assert_eq!(resumed.stages[1].output, json!([{ "n": 0 }, { "n": 3 }]));
-    assert_eq!(resumed.status, WorkflowRunStatus::Completed);
+    // A JSON-only ID cannot resume or silently start over.
+    for resume in [true, false] {
+        assert!(run_workflow(&spec, &opts("foreach-legacy", resume))
+            .await
+            .is_err());
+    }
+    assert_eq!(agent.calls.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
@@ -2106,9 +2174,12 @@ script = "return { ok: true };"
     // Defense in depth: `run_workflow` with non-Host enforcement also refuses policy-less stages
     // even if `skip_policy_compile` was set.
     let spec = WorkflowSpec::from_path(&wf_path).unwrap().0;
+    let store = WorkflowStore::open(dir.path().join("state")).unwrap();
     let err = run_workflow(
         &spec,
         &WorkflowRunOptions {
+            run_id: Some("policy-refusal".into()),
+            checkpoint_store: Some(store.clone()),
             workflow_dir: dir.path().to_path_buf(),
             enforcement: bee::session::Enforcement::Kernel,
             validate_opts: ValidateOptions {
@@ -2124,6 +2195,12 @@ script = "return { ok: true };"
         err.to_string().contains("no effective policy"),
         "expected runtime policy-less stage refusal, got {err}"
     );
+    let db = bee_orchestrator::journal::Journal::open_read_only(
+        &store.path_for("policy-refusal").unwrap(),
+    )
+    .unwrap();
+    let timeline = db.stage_timeline("policy-refusal").unwrap().unwrap();
+    assert_eq!(timeline["uncertain"], json!([]));
 }
 
 #[tokio::test]
@@ -2275,7 +2352,7 @@ fn cli_workflow_run_honors_user_config_ceiling_and_attenuates_policy_against_cei
         "expected ceiling attenuation error, got: {stderr}"
     );
 
-    // 2. `bee run --workflow` with BOTH `--policy` and `--ceiling-policy` rejects `--policy`
+    // 2. `bee workflow run` with BOTH `--policy` and `--ceiling-policy` rejects `--policy`
     //    exceeding `--ceiling-policy` instead of dropping `--ceiling-policy`.
     let benign_wf = wf_dir.join("benign.toml");
     fs::write(
@@ -2289,7 +2366,7 @@ fn cli_workflow_run_honors_user_config_ceiling_and_attenuates_policy_against_cei
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join("empty-xdg"))
-        .args(["run", "--workflow"])
+        .args(["workflow", "run"])
         .arg(&benign_wf)
         .arg("--policy")
         .arg(&wide_pol)
@@ -2362,4 +2439,218 @@ script = "return await tools.codemode({ source: 'return { ok: true };' });"
         msg2.contains("codemode"),
         "expected deterministic script stage to reject codemode call, got: {msg2}"
     );
+}
+
+fn release_unstarted(store: &WorkflowStore, id: &str) {
+    let db =
+        bee_orchestrator::journal::Journal::open_read_only(&store.path_for(id).unwrap()).unwrap();
+    let timeline = db.stage_timeline(id).unwrap().unwrap();
+    let claims = timeline["uncertain"].as_array().unwrap();
+    assert!(!claims.is_empty());
+    for claim in claims {
+        store
+            .reconcile_stage(id, claim["sequence"].as_i64().unwrap(), None)
+            .unwrap();
+    }
+}
+
+#[test]
+fn phase24_receipts_replay_and_an_unfinished_legacy_cursor_is_fenced() {
+    use bee_orchestrator::journal::Journal;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("stage.toml"),
+        include_str!("fixtures/orchestration/write-once.toml"),
+    )
+    .unwrap();
+    let store = WorkflowStore::open(root.join("state")).unwrap();
+    let path = store.path_for("previous").unwrap();
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path.parent().unwrap())
+        .unwrap();
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE orch_stage_receipts(run TEXT NOT NULL,sequence INTEGER NOT NULL,body BLOB NOT NULL,PRIMARY KEY(run,sequence))").unwrap();
+    // Exact rows exported from the previous executable, including the definition hash.
+    for (seq, line) in include_str!("fixtures/orchestration/phase24-stage.jsonl")
+        .lines()
+        .enumerate()
+    {
+        db.execute(
+            "INSERT INTO orch_stage_receipts VALUES('previous',?1,?2)",
+            rusqlite::params![seq as i64 + 1, line.as_bytes()],
+        )
+        .unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_bee"))
+            .current_dir(root)
+            .args([
+                "workflow",
+                "run",
+                "stage.toml",
+                "--host",
+                "--resume",
+                "previous",
+                "--checkpoint-dir",
+                "state",
+            ])
+            .output()
+            .unwrap();
+        if seq == 0 {
+            assert!(!out.status.success());
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("uncertain stage"),
+                "{out:?}"
+            );
+        } else {
+            assert!(out.status.success(), "{out:?}");
+            let timeline = Journal::open_read_only(&path)
+                .unwrap()
+                .stage_timeline("previous")
+                .unwrap()
+                .unwrap();
+            assert_eq!(timeline["tool_calls"], 1);
+            assert_eq!(timeline["uncertain"], json!([]));
+        }
+        assert!(!root.join("effects").exists());
+    }
+}
+
+#[test]
+fn stage_recovery_after_process_death_and_lost_receipt_never_duplicates_a_write() {
+    use bee_orchestrator::journal::Journal;
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+        time::Instant,
+    };
+    for point in ["after-write", "after-tool", "after-stage"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let original = include_str!("fixtures/orchestration/write-once.toml");
+        let program = if point == "after-write" {
+            original.replace("printf x >> effects", "printf x >> effects; sleep 1")
+        } else {
+            original.into()
+        };
+        fs::write(root.join("stage.toml"), program).unwrap();
+        let store = WorkflowStore::open(root.join("state")).unwrap();
+        let path = store.path_for("once").unwrap();
+        let cmd = || {
+            let mut c = Command::new(env!("CARGO_BIN_EXE_bee"));
+            c.current_dir(root).arg("workflow");
+            c
+        };
+        let run = |flag: &str| {
+            let mut c = cmd();
+            c.args([
+                "run",
+                "stage.toml",
+                "--host",
+                flag,
+                "once",
+                "--checkpoint-dir",
+                "state",
+            ]);
+            c
+        };
+        if point == "after-tool" {
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(path.parent().unwrap())
+                .unwrap();
+            fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)
+                .unwrap();
+            drop(Journal::open_existing(&path).unwrap());
+            rusqlite::Connection::open(&path).unwrap().execute_batch("CREATE TRIGGER interrupt BEFORE INSERT ON orch_stage_receipts WHEN NEW.sequence=3 BEGIN SELECT RAISE(ABORT,'lost stage receipt'); END;").unwrap();
+        }
+        let mut child = run("--run-id")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        if point == "after-write" {
+            let started = Instant::now();
+            while fs::read(root.join("effects")).unwrap_or_default() != b"x" {
+                assert!(started.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            child.kill().unwrap();
+        }
+        assert_eq!(child.wait().unwrap().success(), point == "after-stage");
+        if point == "after-tool" {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute_batch("DROP TRIGGER interrupt")
+                .unwrap();
+        }
+        let timeline = Journal::open_read_only(&path)
+            .unwrap()
+            .stage_timeline("once")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            timeline["effects"][0]["settled"],
+            point != "after-write",
+            "{timeline}"
+        );
+        if point != "after-stage" {
+            assert!(!run("--resume").output().unwrap().status.success());
+            let claim = timeline["uncertain"][0]["sequence"].to_string();
+            let resolve = || {
+                let mut c = cmd();
+                c.args([
+                    "reconcile-stage",
+                    "--checkpoint-dir",
+                    "state",
+                    "once",
+                    &claim,
+                ]);
+                c
+            };
+            if point == "after-tool" {
+                assert!(!resolve()
+                    .arg("--no-effect")
+                    .output()
+                    .unwrap()
+                    .status
+                    .success());
+            }
+            let mut child = resolve()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            write!(child.stdin.take().unwrap(),"{}",json!({"status":"completed","output":{"verified":true},"tool_calls":1,"llm_calls":0,"duration_ms":1,"spent_usd":0.0,"unpriced_tokens":0})).unwrap();
+            assert!(child.wait().unwrap().success());
+            assert!(!resolve()
+                .arg("--no-effect")
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
+        for _ in 0..2 {
+            let out = run("--resume").output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+                    ["total_tool_calls"],
+                1
+            );
+        }
+        assert_eq!(fs::read(root.join("effects")).unwrap(), b"x");
+    }
 }

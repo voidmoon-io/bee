@@ -172,7 +172,9 @@ impl SystemResolver {
         let root = std::env::current_dir()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| ".".into());
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
+        let home = bee_paths::home()
+            .and_then(|p| p.into_os_string().into_string().ok())
+            .unwrap_or_else(|| "/root".into());
         SystemResolver { root, home }
     }
 
@@ -216,7 +218,9 @@ impl SystemResolver {
         } else {
             root_str.to_string()
         };
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
+        let home = bee_paths::home()
+            .and_then(|p| p.into_os_string().into_string().ok())
+            .unwrap_or_else(|| "/root".into());
         Ok(SystemResolver { root, home })
     }
 }

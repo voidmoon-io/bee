@@ -2,7 +2,7 @@ namespace bee_models
 
 /// Planted bugs for fail-first mutation gates (`verify.breaks`) over `bee`'s durable-session
 /// commit gate, activation fencing, receipt publication gate, and recovery policies
-/// (`src/session/durable/mod.rs` and `src/session/durable/types.rs`).
+/// (`crates/orchestrator/src/session/mod.rs` and `crates/orchestrator/src/session/types.rs`).
 @derive(Copy, Eq, Ord, Hash)
 enum DurableBug {
     None,

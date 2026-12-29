@@ -16,7 +16,9 @@ impl HostResolver {
     pub fn new(project_root: &Path) -> Self {
         HostResolver {
             root: project_root.display().to_string(),
-            home: std::env::var("HOME").unwrap_or_else(|_| "/root".into()),
+            home: bee_paths::home()
+                .and_then(|p| p.into_os_string().into_string().ok())
+                .unwrap_or_else(|| "/root".into()),
         }
     }
 }

@@ -52,7 +52,6 @@ pub const DEFAULT_TOOLS: &[&str] = &[
     "codemode",
     "ask_user",
     "task",
-    "feedback",
     // Adds no capability: a created tool composes only tools the session already holds.
     "tool_create",
 ];
@@ -115,14 +114,7 @@ pub fn default_tools_for(policy: Option<&Policy>) -> Vec<String> {
         push(name);
     }
     #[cfg(feature = "repro")]
-    for name in [
-        "repro_run",
-        "lesson_propose",
-        "lesson_recheck",
-        "lesson_contradict",
-    ] {
-        push(name);
-    }
+    push("repro_run");
     #[cfg(feature = "scanners")]
     push("scan");
     #[cfg(feature = "consult")]
@@ -191,7 +183,7 @@ pub struct EffectiveConfig {
     pub providers: std::collections::BTreeMap<String, ProviderConfig>,
     /// Operator-only `[provider.failover]` chain and retry bounds (MOON-348).
     pub failover: bee::config::FailoverConfig,
-    /// Operator-only `[provider.routing]` refusal-aware reactive + pre-flight routing rules.
+    /// Operator-only `[provider.routing]` refusal-aware reactive routing rules.
     pub routing: bee::config::RefusalRoutingConfig,
     /// Operator-only `[provider.quota_park]` durable parking thresholds (MOON-348).
     #[cfg_attr(not(test), allow(dead_code))]
@@ -226,8 +218,6 @@ pub struct EffectiveConfig {
     pub context: file::ContextSection,
     /// `[stuck]` from every layer, merged key by key (025 US2). Validated when a session starts.
     pub stuck: file::StuckSection,
-    /// `[lessons]` from every layer, merged key by key; a project layer may only turn `write` off.
-    pub lessons: file::LessonsSection,
     /// `[delegation]` (018): set by a trusted layer, only ever lowered by a project one.
     pub delegation: file::DelegationSection,
     /// `[acp]` (026), from trusted layers only, merged key by key.
@@ -248,8 +238,6 @@ pub struct EffectiveConfig {
     pub breaker: bee::breaker::BreakerConfig,
     /// Operator-only `[siem]` telemetry backend configuration (MOON-360 / MOON-361).
     pub siem: bee::siem_config::SiemConfig,
-    /// Operator-only `[telemetry]` local scrubbed refusal telemetry settings.
-    pub telemetry: bee::config::TelemetryConfig,
 }
 
 /// One thing bee needs and does not have, with the places it could come from.
@@ -369,7 +357,6 @@ struct Merged {
     context: file::ContextSection,
     window_tokens_untrusted: bool,
     stuck: file::StuckSection,
-    lessons: file::LessonsSection,
     delegation: file::DelegationSection,
     acp: file::AcpSection,
     accounts: bee::delegate::Accounts,
@@ -379,7 +366,6 @@ struct Merged {
     snapshots: Option<bool>,
     breaker: bee::breaker::BreakerConfig,
     siem: bee::siem_config::SiemConfig,
-    telemetry: Option<bee::config::TelemetryConfig>,
 }
 
 impl Merged {
@@ -397,9 +383,7 @@ impl Merged {
                     m.failover = Some(failover.clone());
                 }
                 if let Some(routing) = &p.routing {
-                    let mut r = routing.clone();
-                    r.model_dir = r.model_dir.as_ref().map(|dir| layer.resolve_path(dir));
-                    m.routing = Some(r);
+                    m.routing = Some(routing.clone());
                 }
                 if let Some(quota_park) = p.quota_park {
                     m.quota_park = Some(quota_park);
@@ -549,16 +533,6 @@ impl Merged {
                     m.stuck.narrowed_by(s)
                 };
             }
-            if let Some(l) = &c.lessons {
-                let mut l = l.clone();
-                l.repository = l.repository.as_ref().map(|p| layer.resolve_path(p));
-                m.lessons = if layer.origin.is_trusted() {
-                    std::mem::take(&mut m.lessons).merge(l)
-                } else {
-                    // An untrusted repository may turn lessons off or lower caps, never widen them.
-                    std::mem::take(&mut m.lessons).narrowed_by(l)
-                };
-            }
             if let Some(d) = c.delegation {
                 m.delegation = if layer.origin.is_trusted() {
                     file::DelegationSection {
@@ -607,12 +581,6 @@ impl Merged {
             // Operator-only: a project layer carrying `[siem]` was refused before this point.
             if let Some(s) = &c.siem {
                 m.siem = std::mem::take(&mut m.siem).merge(s.clone());
-            }
-            // Operator-only: a project layer carrying `[telemetry]` was refused before this point.
-            if let Some(t) = &c.telemetry {
-                let mut t = t.clone();
-                t.path = t.path.as_ref().map(|p| layer.resolve_path(p));
-                m.telemetry = Some(t);
             }
         }
 
@@ -903,7 +871,6 @@ pub fn resolve_from_layers(
         }
     }
     let routing = m.routing.clone().unwrap_or_default();
-    routing.validate().map_err(ResolveError::Routing)?;
     for alias in routing.referenced_aliases() {
         if !providers.contains_key(alias) {
             return Err(ResolveError::Routing(format!(
@@ -911,7 +878,6 @@ pub fn resolve_from_layers(
             )));
         }
     }
-    let telemetry = m.telemetry.clone().unwrap_or_default();
     let quota_park = m.quota_park.unwrap_or_default();
 
     // f016: an untrusted project configuration (.bee/config.toml) must never become execution
@@ -1016,7 +982,6 @@ pub fn resolve_from_layers(
         security: m.security.unwrap_or_default(),
         context,
         stuck: m.stuck,
-        lessons: m.lessons,
         delegation: m.delegation,
         acp: m.acp,
         accounts: m.accounts,
@@ -1026,7 +991,6 @@ pub fn resolve_from_layers(
         snapshots: m.snapshots.unwrap_or(false),
         breaker: m.breaker,
         siem: m.siem,
-        telemetry,
     })
 }
 

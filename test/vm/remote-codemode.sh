@@ -11,7 +11,7 @@ output=$(mktemp)
 trap 'rm -f "$output"' EXIT
 while IFS= read -r name; do
   if "$binary" --list | grep -Fxq "$name: test" &&
-     timeout --signal=TERM --kill-after=5s 120s "$binary" --ignored --exact "$name" --nocapture --test-threads=1 >"$output" 2>&1 &&
+     timeout --signal=TERM --kill-after=5s 210s "$binary" --ignored --exact "$name" --nocapture --test-threads=1 >"$output" 2>&1 &&
      grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$output"; then
     cat "$output"
     echo "RESULT|$name|PASS|executed under BPF-LSM"

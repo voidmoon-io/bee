@@ -1,12 +1,14 @@
 //! Deterministic cron & event workflows (`bee trigger`, MOON-344).
 //!
 //! Probes external state (files, git history, scoped `web_fetch`, MCP servers) using a bounded,
-//! zero-LLM Monty `codemode` script under a read-only `probe_policy`, waking an LLM agent under
+//! zero-LLM PsychoScript `codemode` script under a read-only `probe_policy`, waking an LLM agent under
 //! `action_policy` ONLY when a deterministic trigger condition fires and passes cooldown/rate-limit
 //! checks. Untrusted probe payloads enter the woken agent strictly inside nonced `<untrusted-data>`
 //! envelopes.
 
-pub mod cron;
+pub use bee_orchestrator::trigger::cron;
+mod inbox;
+pub use inbox::TriggerInbox;
 pub mod probe;
 pub mod runner;
 pub mod scheduler;
@@ -32,8 +34,7 @@ pub use scheduler::{
 };
 pub use spec::{ProbeSpec, TriggerMeta, TriggerSpec, WakeSpec, PROBE_ALLOWED_TOOLS};
 pub use store::{
-    DeadLetterEntry, JsonlTail, TickHistoryEntry, TickOutcomeKind, TriggerLock, TriggerState,
-    TriggerStore, DEFAULT_DLQ_MAX_BYTES, DEFAULT_DLQ_ROTATED_FILES,
+    DeadLetterEntry, TickHistoryEntry, TickOutcomeKind, TriggerLock, TriggerState, TriggerStore,
 };
 pub use validate::{
     check_probe_policy_read_only, load_probe_mcp_policy_confined, resolve_probe_dirs,

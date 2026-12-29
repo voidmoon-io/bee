@@ -1,0 +1,10 @@
+[[before]]
+name = "maintenance-window"
+effect = "wake"
+script = '''
+const verdict = inputs.envelope.payload.verdict;
+if (verdict.payload && verdict.payload.maintenance === true) {
+    return {action: "stop", reason: "Maintenance in progress"};
+}
+return {action: "continue"};
+'''

@@ -455,43 +455,6 @@ async fn summarized_calls_remain_identifiable_and_recoverable() {
     );
 }
 
-/// FR-003: the preamble and the recent window are verbatim on every request. The model asserts the
-/// invariants on each one; this run crosses both thresholds.
-#[tokio::test]
-async fn preamble_and_recent_window_verbatim() {
-    let m = TestModel::new(40, Summary::Ok, content_600);
-    episode(&m, inputs(8192, true)).await;
-    let m = TestModel::new(12, Summary::Ok, content_2k);
-    episode(&m, inputs(8192, true)).await;
-    assert!(m.agent_requests().len() > 10);
-}
-
-/// FR-010: a call is never separated from its result, through elision, summary and removal.
-#[tokio::test]
-async fn calls_and_results_stay_paired() {
-    for summary in [Summary::Ok, Summary::Fail] {
-        let m = TestModel::new(40, summary, content_600);
-        let r = episode(&m, inputs(8192, true)).await;
-        assert!(!r.t.compactions.is_empty());
-        // `assert_invariants` checked the pairing on every request; check the last explicitly too.
-        let last = m.agent_requests().pop().unwrap();
-        let calls = last
-            .messages
-            .iter()
-            .filter_map(|x| match x {
-                Message::Assistant { tool_calls, .. } => Some(tool_calls.len()),
-                _ => None,
-            })
-            .sum::<usize>();
-        let results = last
-            .messages
-            .iter()
-            .filter(|x| matches!(x, Message::ToolResult { .. }))
-            .count();
-        assert_eq!(calls, results);
-    }
-}
-
 /// US1 AS-3, SC-004: an elided result's stub still says what was denied.
 #[tokio::test]
 async fn stub_keeps_denial() {

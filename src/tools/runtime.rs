@@ -37,7 +37,7 @@ pub enum EffectClass {
     /// `changed: false` (`write_file`, `edit_file`, `ensure_line`).
     ConvergentWrite,
     /// Append/upsert keyed by stable identity: repeats deduplicate cleanly and report
-    /// `changed: false` (`record_finding`, `cvss`, `hunt_checkpoint`, `lesson_propose`).
+    /// `changed: false` (`record_finding`, `cvss`, `hunt_checkpoint`).
     IdempotentAppend,
     /// Arbitrary external or shell side effects (`bash`, `repro_run`, `scan`, `web_fetch`,
     /// MCP tools). Never replayed on crash unless explicitly journaled.

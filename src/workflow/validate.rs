@@ -1,6 +1,6 @@
 //! Offline static validation for declarative multi-stage workflows (MOON-351).
 //!
-//! Verifies DAG soundness, typed schemas, Monty script compilation, compiled feature/tool
+//! Verifies DAG soundness, typed schemas, PsychoScript script compilation, compiled feature/tool
 //! availability, and **static policy attenuation (`stage_policy ⊆ parent`) for every stage**
 //! before any kernel scope or LLM call exists.
 
@@ -688,22 +688,9 @@ pub(crate) fn path_denied_by_compiled_policy(compiled: &CompiledPolicy, target: 
     matches!(best_prefix, Some((_, AccessMode::DENY)))
 }
 
-/// Resolve which bounded script runtime executes a deterministic stage (`TypeScript` by default;
-/// explicit `language = "python"` or a `.py` `script_file` selects the deprecated Monty fallback).
+/// Validate the deterministic stage language before execution.
 pub fn resolve_stage_language(stage: &StageSpec) -> Result<crate::script::ScriptLanguage, String> {
-    if let Some(raw) = &stage.language {
-        return crate::script::ScriptLanguage::parse(Some(raw));
-    }
-    if stage
-        .script_file
-        .as_deref()
-        .and_then(|p| p.extension())
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
-    {
-        return Ok(crate::script::ScriptLanguage::Python);
-    }
-    Ok(crate::script::ScriptLanguage::TypeScript)
+    crate::script::ScriptLanguage::for_file(stage.language.as_deref(), stage.script_file.as_deref())
 }
 
 /// Load a deterministic stage's script source, confining `script_file` inside `workflow_dir`

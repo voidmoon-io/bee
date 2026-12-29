@@ -1,6 +1,6 @@
 //! The top of a model turn (024 FR-028–FR-030, FR-032, research R6).
 //!
-//! Both loops call [`turn_start`] once per model turn, before the model is asked anything. It is the
+//! Both conversation adapters call [`turn_start`] once per model turn, before the model is asked anything. It is the
 //! one consumer of [`StepEvent::TurnStart`]: hooks may release leases there, leases whose lifetime in
 //! model turns has run out expire there (D3), the scope narrows when either happened, and the MCP tool
 //! list is refreshed when a server said it changed. 024 PR5 moves it onto the session.

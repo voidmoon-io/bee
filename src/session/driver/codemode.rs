@@ -1,4 +1,4 @@
-//! The driver owns admission and effects; Python only proposes calls. A batch is admitted
+//! The driver owns admission and effects; TypeScript only proposes calls. A batch is admitted
 //! atomically and resumes with ordered results. A nested script runs as its parent's child.
 use super::core::composition::{
     ScriptEvent, ScriptParent, ScriptPhase, ScriptResume, ScriptSpec, MAX_DEPTH,
@@ -39,8 +39,7 @@ fn script_scope(registry: &ToolRegistry, outer: &ToolCall) -> Result<(Scope, Val
     ))
 }
 
-const MAX_RUNS: u32 = 64;
-const MAX_CALLS: u32 = 32;
+use crate::tools::codemode::{merge_provenance, MAX_CALLS, MAX_RUNS};
 
 fn catalog(registry: &ToolRegistry) -> Vec<ToolSchema> {
     registry.codemode_catalog()
@@ -184,9 +183,7 @@ impl Cursor {
                 || root.spec.name != cursor.outer.name
                 || root.spec.kind != WorkKind::Tool
                 || root.spec.recovery != RecoveryPolicy::Reconcile
-                // A script plugin is always TypeScript.
-                || (cursor.outer.name != "codemode"
-                    && cursor.spec.runtime != crate::script::psychoscript::RUNTIME_ID)
+                || cursor.spec.runtime != script::psychoscript::RUNTIME_ID
                 || root.spec.input["call"] != serde_json::to_value(&cursor.outer)?
                 || cursor.spec != script.spec
                 || cursor.spec.deadline_ms > active.deadline_ms
@@ -295,11 +292,7 @@ impl Driver {
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
-        fingerprint(&(
-            crate::script::psychoscript::RUNTIME_ID,
-            crate::script::PYTHON_RUNTIME_ID,
-            contracts,
-        ))
+        fingerprint(&(crate::script::psychoscript::RUNTIME_ID, contracts))
     }
 
     async fn script_event(&mut self, event: ScriptEvent) -> Result<(), DriverError> {
@@ -360,24 +353,9 @@ impl Driver {
             return Err(DriverError::Incompatible);
         }
         let deadline_ms = root_spec.deadline_ms;
-        // A plugin is always TypeScript, even under a Python script; its arguments are its own.
-        let explicit_lang = outer.arguments.get("language").and_then(Value::as_str);
-        let language = if scope.plugin.is_some() {
-            ScriptLanguage::TypeScript
-        } else if explicit_lang.map(str::trim).is_some_and(|s| !s.is_empty()) {
-            ScriptLanguage::parse(explicit_lang).unwrap_or(ScriptLanguage::TypeScript)
-        } else if parent.is_some() {
-            self.active()
-                .scripts
-                .last()
-                .and_then(|p| ScriptLanguage::from_runtime_id(&p.spec.runtime))
-                .unwrap_or(ScriptLanguage::TypeScript)
-        } else {
-            ScriptLanguage::TypeScript
-        };
         let spec = ScriptSpec {
             source_input_sha256: fingerprint(&input)?,
-            runtime: language.runtime_id().into(),
+            runtime: script::psychoscript::RUNTIME_ID.into(),
             compatibility: compatibility.into(),
             deadline_ms,
             max_calls: MAX_CALLS,
@@ -530,11 +508,9 @@ impl Driver {
         active_policy: &mut Option<crate::grants::ActivePolicy>,
     ) -> Result<Advance, DriverError> {
         let cursor = self.cursor().clone();
-        let Some(language) = ScriptLanguage::from_runtime_id(&cursor.spec.runtime) else {
-            return Err(DriverError::Incompatible);
-        };
+        let language = ScriptLanguage::TypeScript;
         let (scope, input) = script_scope(registry, &cursor.outer)?;
-        if cursor.spec.runtime != language.runtime_id()
+        if cursor.spec.runtime != script::psychoscript::RUNTIME_ID
             || cursor.spec.compatibility != compatibility
             || cursor.spec.source_input_sha256 != fingerprint(&input)?
         {
@@ -789,12 +765,19 @@ impl Driver {
                 arguments,
                 snapshot,
             }) => {
-                self.script_admit(vec![(name, arguments)], false, snapshot, registry, output)
-                    .await
+                self.script_admit(
+                    vec![(name, arguments)],
+                    false,
+                    snapshot,
+                    registry,
+                    sandbox,
+                    output,
+                )
+                .await
             }
             Ok(Response::Batch { calls, snapshot }) => {
                 let calls = calls.into_iter().map(|c| (c.name, c.arguments)).collect();
-                self.script_admit(calls, true, snapshot, registry, output)
+                self.script_admit(calls, true, snapshot, registry, sandbox, output)
                     .await
             }
             Ok(Response::Complete { value }) if scope.plugin.is_some() => {
@@ -803,22 +786,11 @@ impl Driver {
             }
             Ok(Response::Complete { value }) => {
                 // The result is data, never an envelope that can forge a receipt or terminal signal.
-                let mut payload = json!({
+                let payload = json!({
                     "status": "completed",
                     "language": language.label(),
                     "value": value,
                 });
-                if language.is_deprecated() {
-                    if let Some(obj) = payload.as_object_mut() {
-                        obj.insert(
-                            "deprecation_warning".into(),
-                            Value::String(
-                                "Python codemode is deprecated; prefer TypeScript (default)."
-                                    .into(),
-                            ),
-                        );
-                    }
-                }
                 let mut result = ToolResult::ok(serde_json::to_string(&payload)?);
                 result.data = Some(value);
                 self.script_finish(result, output).await
@@ -837,6 +809,7 @@ impl Driver {
         batch: bool,
         snapshot: Vec<u8>,
         registry: &ToolRegistry,
+        sandbox: &mut Sandbox,
         output: &dyn ReplOutput,
     ) -> Result<Advance, DriverError> {
         let cursor = self.cursor().clone();
@@ -870,6 +843,11 @@ impl Driver {
                 arguments,
                 signature: None,
             };
+            Box::pin(self.direct_nested(&call, index, sandbox, output)).await?;
+            calls.push(call);
+        }
+        // No child operation or parallel executor is admitted until the whole batch passes.
+        for call in &calls {
             // A nested plugin's own timeout shortens its deadline, as at the root.
             let deadline = registry
                 .plugin(&call.name)
@@ -879,7 +857,7 @@ impl Driver {
                         .saturating_add(t.saturating_mul(1000))
                         .min(cursor.spec.deadline_ms)
                 });
-            let mut spec = registry.durable_spec(&call, &self.compatibility, deadline)?;
+            let mut spec = registry.durable_spec(call, &self.compatibility, deadline)?;
             if call.name == "codemode" || registry.is_script_tool(&call.name) {
                 // The nested owner reconciles its own pure worker like the root does.
                 spec.recovery = RecoveryPolicy::Reconcile;
@@ -887,7 +865,6 @@ impl Driver {
             let child = OperationId(self.journal().next_operation);
             self.journal_mut().next_operation = child.0.checked_add(1).ok_or(core::Error::Limit)?;
             children.push((child, spec));
-            calls.push(call);
         }
         let reference = self
             .storage
@@ -1039,9 +1016,7 @@ impl Driver {
             owner.child_delivered();
             DeliveredNext::Again
         } else {
-            if let Step::Tools { next, .. } = &mut self.active_mut().step {
-                *next += 1;
-            }
+            self.active_mut().settle_tool()?;
             DeliveredNext::Done
         };
         self.save().await?;
@@ -1203,33 +1178,6 @@ impl Driver {
             .await?;
         }
         Ok(())
-    }
-}
-
-/// Monotonically merge inner tool provenance into a script's taint (`Harness < Child < Remote`).
-fn merge_provenance(
-    target: &mut crate::provider::Provenance,
-    incoming: &crate::provider::Provenance,
-) {
-    use crate::provider::Provenance;
-    match (&*target, incoming) {
-        (_, Provenance::Harness) => {}
-        (Provenance::Harness, Provenance::Child) => {
-            *target = Provenance::Child;
-        }
-        (Provenance::Child | Provenance::Remote { .. }, Provenance::Child) => {}
-        (Provenance::Harness | Provenance::Child, Provenance::Remote { source }) => {
-            *target = Provenance::Remote {
-                source: source.clone(),
-            };
-        }
-        (Provenance::Remote { source: existing }, Provenance::Remote { source }) => {
-            if existing != source && existing != "codemode:remote" {
-                *target = Provenance::Remote {
-                    source: "codemode:remote".into(),
-                };
-            }
-        }
     }
 }
 

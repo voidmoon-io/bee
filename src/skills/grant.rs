@@ -52,21 +52,7 @@ pub(crate) fn parse_access(word: &str) -> Result<Access, String> {
     }
 }
 
-/// The more-permissive of two access levels (Write > Read > Deny), for widening a base grant.
-fn more_permissive(a: Access, b: Access) -> Access {
-    fn rank(x: Access) -> u8 {
-        match x {
-            Access::Deny => 0,
-            Access::Read => 1,
-            Access::Write => 2,
-        }
-    }
-    if rank(a) >= rank(b) {
-        a
-    } else {
-        b
-    }
-}
+use bee_orchestrator::hooks::more_permissive;
 
 /// Resolve every skill's capability request against `base` and `ceiling`, putting within-ceiling
 /// requests to `operator` and recording a beyond-ceiling one there unasked. Skills without a `requires` block are instructions-only and skipped.

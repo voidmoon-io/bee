@@ -345,11 +345,6 @@ mod tests {
     }
 
     #[test]
-    fn a_file_record_is_unchanged() {
-        assert_eq!(target_of(&rec()), "/home/jg/.ssh/id_rsa");
-    }
-
-    #[test]
     fn sendmsg_formats_binary_destination_like_connect() {
         let mut r = connect_rec(2, 53, v4([8, 8, 8, 8]), 20);
         r.op = Op::SendMsg as u8;

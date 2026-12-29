@@ -87,10 +87,6 @@ pub struct FileConfig {
     /// end a run sooner or remind the model, never widen what it may do.
     #[serde(default)]
     pub stuck: Option<StuckSection>,
-    /// The lessons ledger (harness-factory 04). Not operator-only, but a project layer can only turn
-    /// the lesson writer **off**: the writer spends model turns.
-    #[serde(default)]
-    pub lessons: Option<LessonsSection>,
     /// Delegation limits (018 US4). Not operator-only, but a project layer can only **lower** them:
     /// they bound how many scopes and how much spend one session can multiply into.
     #[serde(default)]
@@ -128,10 +124,6 @@ pub struct FileConfig {
     /// names backend endpoints and credential environment variables.
     #[serde(default)]
     pub siem: Option<bee::siem_config::SiemConfig>,
-    /// Local scrubbed refusal telemetry (`[telemetry]`). **Operator-only** — an untrusted
-    /// repository may never redirect telemetry storage or turn on prompt text retention.
-    #[serde(default)]
-    pub telemetry: Option<bee::config::TelemetryConfig>,
 }
 
 /// The `[repl]` table: interactive REPL opt-ins (MOON-350).
@@ -214,9 +206,6 @@ pub use bee::context::ContextConfig as ContextSection;
 
 /// The `[stuck]` table (025 contracts/config.md), shared with scenario files like `[context]`.
 pub use bee::stuck::StuckConfig as StuckSection;
-
-/// The `[lessons]` table (harness-factory 04).
-pub use bee::security::LessonsConfig as LessonsSection;
 
 /// The `[security]` table — where findings are recorded and how a granted scanner is configured.
 ///
@@ -409,12 +398,6 @@ impl FileConfig {
             found.push((
                 "[siem]",
                 "it configures telemetry backend endpoints and credential environment variables",
-            ));
-        }
-        if self.telemetry.is_some() {
-            found.push((
-                "[telemetry]",
-                "a repository may not configure local refusal telemetry paths or prompt text retention",
             ));
         }
         found
@@ -672,9 +655,27 @@ pub fn load(path: &Path, origin: Origin) -> Result<Option<Layer>, LoadError> {
     let Some(text) = read_config_file(path, origin)? else {
         return Ok(None);
     };
-    let config: FileConfig = toml::from_str(&text).map_err(|source| LoadError::Parse {
-        path: path.to_path_buf(),
-        source,
+    let config: FileConfig = toml::from_str(&text).map_err(|source| {
+        if let Ok(table) = toml::from_str::<toml::Table>(&text) {
+            let removed = ["telemetry", "lessons"]
+                .into_iter()
+                .filter(|key| table.contains_key(*key))
+                .map(|key| format!("[{key}]"))
+                .collect::<Vec<_>>();
+            if !removed.is_empty() {
+                return LoadError::Invalid {
+                    path: path.to_path_buf(),
+                    detail: format!(
+                        "remove obsolete configuration sections {} before starting Bee",
+                        removed.join(", ")
+                    ),
+                };
+            }
+        }
+        LoadError::Parse {
+            path: path.to_path_buf(),
+            source,
+        }
     })?;
 
     if !origin.is_trusted() {
@@ -688,18 +689,6 @@ pub fn load(path: &Path, origin: Origin) -> Result<Option<Layer>, LoadError> {
         }
         if let Some(policy_path) = config.policy.as_ref().and_then(|p| p.path.as_deref()) {
             validate_project_path(path, "[policy] path", policy_path).map_err(|detail| {
-                LoadError::Invalid {
-                    path: path.to_path_buf(),
-                    detail,
-                }
-            })?;
-        }
-        if let Some(repo_path) = config
-            .lessons
-            .as_ref()
-            .and_then(|l| l.repository.as_deref())
-        {
-            validate_project_path(path, "[lessons] repository", repo_path).map_err(|detail| {
                 LoadError::Invalid {
                     path: path.to_path_buf(),
                     detail,
@@ -1006,6 +995,16 @@ mod tests {
     }
 
     #[test]
+    fn migration_error_lists_removed_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "config.toml", "[telemetry]\n[lessons]\n");
+        assert!(load(&path, Origin::User)
+            .unwrap_err()
+            .to_string()
+            .contains("remove obsolete configuration sections [telemetry], [lessons]"));
+    }
+
+    #[test]
     fn an_unknown_section_is_rejected_rather_than_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let path = write(dir.path(), "config.toml", "[sesion]\nbudget = 3\n");
@@ -1026,7 +1025,6 @@ mod tests {
             ("[[credits.anthropic.grant]]\namount_usd = 200\ngranted = \"2026-10-27\"\nexpires = \"2026-11-30\"\n", "[credits]"),
             ("[[hooks.commands]]\nevents = [\"before_tool_call\"]\nprogram = \"/bin/true\"\n", "[[hooks.commands]]"),
             ("[sandbox]\nbackend = \"host\"\n", "[sandbox]"),
-            ("[telemetry]\nstore_scrubbed_text = true\n", "[telemetry]"),
         ] {
             let path = write(dir.path(), "config.toml", body);
             let err = load(&path, Origin::Project).unwrap_err();
@@ -1160,19 +1158,11 @@ selector = '{app="tetragon"}'
             "[policy]\npath = \"../policies/dev.toml\"\n",
         );
         assert!(load(&ok_policy, Origin::Project).unwrap().is_some());
-        let ok_repo = write(
-            &repo,
-            ".bee/config.toml",
-            "[lessons]\nrepository = \"../src\"\n",
-        );
-        assert!(load(&ok_repo, Origin::Project).unwrap().is_some());
 
         // Absolute paths and `..` traversal above the project root are refused.
         for body in [
             "[policy]\npath = \"/etc/passwd\"\n",
             "[policy]\npath = \"../../outside.toml\"\n",
-            "[lessons]\nrepository = \"/etc\"\n",
-            "[lessons]\nrepository = \"../../other-repo\"\n",
         ] {
             let path = write(&repo, ".bee/config.toml", body);
             let err = load(&path, Origin::Project).unwrap_err();
@@ -1271,7 +1261,7 @@ selector = '{app="tetragon"}'
         let cfg = write(
             &repo,
             ".bee/config.toml",
-            "[lessons]\nrepository = \"nonexistent/../link\"\n",
+            "[policy]\npath = \"nonexistent/../link\"\n",
         );
         let err = load(&cfg, Origin::Project).unwrap_err();
         assert!(

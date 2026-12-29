@@ -67,25 +67,7 @@ pub struct ContextInputs {
     pub max_tokens: Option<u32>,
 }
 
-/// The size of the request about to be sent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Prepared {
-    pub estimate_tokens: u32,
-    pub sent_bytes: usize,
-    /// What a summary call made while preparing cost (FR-013): the loop adds it to the session's
-    /// usage. The events themselves come from [`ContextManager::take_events`].
-    pub summary_usage: Option<Usage>,
-    /// True when `summary_usage` came from a background precomputed summary whose cost was
-    /// already charged to `SpendCap` and logged under `"compaction_precompute"` (MOON-347).
-    pub summary_already_billed: bool,
-}
-
-/// The request cannot be brought within the context budget (FR-002, FR-014).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContextExhausted {
-    pub detail: String,
-}
-
+pub use budget::{ContextExhausted, Prepared};
 /// One session's context budget and the state that keeps it (data-model.md). Both loops hold one and
 /// call it at the same points: [`prepare`](Self::prepare) before each model request,
 /// [`observe`](Self::observe) after it, and [`cap`](Self::cap) on each tool result they push.
@@ -135,7 +117,7 @@ pub struct ContextManager {
     precompute: PrecomputeSlot,
     /// Single-use slot sharing a resolved request-local context delivery between sizing and send.
     prepared_delivery: PreparedDeliverySlot,
-    /// Live authorities (plan, jobs, lessons) consulted when building typed checkpoint catalogs
+    /// Live authorities (plan and jobs) consulted when building typed checkpoint catalogs
     /// and checking post-checkpoint staleness.
     authorities: Arc<Mutex<CheckpointAuthorities>>,
     /// Active typed checkpoint + one-shot delta state shared with [`CheckpointChangesContributor`].
@@ -305,11 +287,6 @@ impl ContextManager {
         self.prepared_delivery.take(key)
     }
 
-    /// Drop any unused captured delivery.
-    pub fn clear_prepared_delivery(&mut self) {
-        self.prepared_delivery.clear();
-    }
-
     /// The bytes of one tool result the model may receive: the smaller of the configured byte cap and
     /// a share of the budget (FR-020).
     pub fn result_cap(&self) -> usize {
@@ -419,10 +396,6 @@ impl ContextManager {
         std::mem::take(&mut self.events)
     }
 
-    fn tokens(&self, bytes: usize) -> u32 {
-        budget::tokens(bytes, self.ratio)
-    }
-
     /// `share` of the budget, in bytes at the current ratio.
     fn share_bytes(&self, share: f32) -> usize {
         (f64::from(self.working_tokens()) * f64::from(share) * f64::from(self.ratio)) as usize
@@ -490,36 +463,6 @@ impl ContextManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .jobs = Some(Arc::clone(jobs));
-    }
-
-    /// Supply a live lesson-state lookup `(id -> (text, state_label))` for typed checkpoints and
-    /// staleness detection.
-    pub fn track_lesson_states(&mut self, loader: checkpoint::LessonStateLoader) {
-        self.authorities
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .lesson_states = Some(loader);
-    }
-
-    /// Track a durable [`crate::lessons::Ledger`] so typed checkpoints can cite active lessons and
-    /// alert the model if a cited lesson later transitions to `suspect` or `dead`.
-    #[cfg(feature = "repro")]
-    pub fn track_lessons_ledger(&mut self, ledger: &crate::lessons::Ledger) {
-        let ledger = ledger.clone();
-        self.track_lesson_states(Arc::new(move || {
-            let Ok(view) = ledger.fold() else {
-                return BTreeMap::new();
-            };
-            view.lessons
-                .into_iter()
-                .map(|l| (l.id, (l.text, l.state.label().to_string())))
-                .collect()
-        }));
-    }
-
-    /// Shared handle to this manager's active checkpoint staleness tracker.
-    pub fn staleness_tracker(&self) -> CheckpointStalenessTracker {
-        self.staleness.clone()
     }
 
     /// Build a [`CheckpointChangesContributor`] bound to this manager's active checkpoint and
@@ -703,37 +646,9 @@ impl ContextManager {
         deadline: Instant,
         turn: u32,
     ) -> Result<Prepared, ContextExhausted> {
-        let mut summary_usage = None;
-        let mut summary_already_billed = false;
-        if self.cfg.compaction {
-            let (usage, billed) = self.compact(convo, tools, model, deadline, turn).await;
-            summary_usage = usage;
-            summary_already_billed = billed;
-        }
-        let sent_bytes =
-            budget::estimate_bytes(convo, tools).saturating_add(delivery.suffix_bytes());
-        let media_tokens = budget::estimate_media_tokens(convo);
-        let estimate_tokens = self.tokens(sent_bytes).saturating_add(media_tokens);
-        self.last_media_tokens = media_tokens;
-        if estimate_tokens > self.budget.tokens() {
-            return Err(ContextExhausted {
-                detail: format!(
-                    "the next request is about {estimate_tokens} tokens; the context budget is {} \
-                     ({}-token window less {} for the reply)",
-                    self.budget.tokens(),
-                    self.budget.window,
-                    self.budget.reply_reserve
-                ),
-            });
-        }
-        Ok(Prepared {
-            estimate_tokens,
-            sent_bytes,
-            summary_usage,
-            summary_already_billed,
-        })
+        self.prepare_sized(convo, tools, delivery.suffix_bytes(), model, deadline, turn)
+            .await
     }
-
     /// Like [`prepare_with_delivery`](Self::prepare_with_delivery), sizing against the delivery
     /// previously captured in [`PreparedDeliverySlot`] under `key` without consuming it yet.
     pub async fn prepare_with_captured_delivery(
@@ -749,36 +664,34 @@ impl ContextManager {
             .prepared_delivery
             .peek(key)
             .map_or(0, ContextDelivery::suffix_bytes);
-        let mut summary_usage = None;
-        let mut summary_already_billed = false;
-        if self.cfg.compaction {
-            let (usage, billed) = self.compact(convo, tools, model, deadline, turn).await;
-            summary_usage = usage;
-            summary_already_billed = billed;
-        }
-        let sent_bytes = budget::estimate_bytes(convo, tools).saturating_add(suffix_bytes);
-        let media_tokens = budget::estimate_media_tokens(convo);
-        let estimate_tokens = self.tokens(sent_bytes).saturating_add(media_tokens);
-        self.last_media_tokens = media_tokens;
-        if estimate_tokens > self.budget.tokens() {
-            return Err(ContextExhausted {
-                detail: format!(
-                    "the next request is about {estimate_tokens} tokens; the context budget is {} \
-                     ({}-token window less {} for the reply)",
-                    self.budget.tokens(),
-                    self.budget.window,
-                    self.budget.reply_reserve
-                ),
-            });
-        }
-        Ok(Prepared {
-            estimate_tokens,
-            sent_bytes,
+        self.prepare_sized(convo, tools, suffix_bytes, model, deadline, turn)
+            .await
+    }
+    async fn prepare_sized(
+        &mut self,
+        convo: &mut Conversation,
+        tools: &[ToolSchema],
+        suffix_bytes: usize,
+        model: &dyn Model,
+        deadline: Instant,
+        turn: u32,
+    ) -> Result<Prepared, ContextExhausted> {
+        let (summary_usage, summary_already_billed) = if self.cfg.compaction {
+            self.compact(convo, tools, model, deadline, turn).await
+        } else {
+            (None, false)
+        };
+        self.last_media_tokens = budget::estimate_media_tokens(convo);
+        budget::prepare(
+            budget::estimate_bytes(convo, tools).saturating_add(suffix_bytes),
+            self.last_media_tokens,
+            self.ratio,
+            self.budget.window,
+            self.budget.reply_reserve,
             summary_usage,
             summary_already_billed,
-        })
+        )
     }
-
     /// Cancel and discard any pending or cached background precomputed compaction (MOON-347).
     pub fn cancel_precompute(&mut self) {
         self.precompute.cancel();

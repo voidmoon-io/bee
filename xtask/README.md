@@ -124,7 +124,7 @@ Puppeteer driver reads it from there, so there is no second list to keep in sync
 ## Design notes
 
 **`viz-web` does not depend on the bee application package, on purpose.** That crate's tree is tokio, rig-core,
-aya, crossterm and monty; none of it compiles to wasm32. So the scenes are self-contained
+aya, crossterm and PsychoScript; none of it compiles to wasm32. So the scenes are self-contained
 reproductions: the same ratatui widget calls, and the tachyonfx constructors copied out of
 `src/tui/effects.rs` argument for argument — same `GRADIENT_LEN`, same `RANDOMNESS`,
 same `Motion` mapping, same two composites, same durations.

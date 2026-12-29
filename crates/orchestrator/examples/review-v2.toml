@@ -1,0 +1,25 @@
+version = 2
+migrate_from = 1
+
+[[on]]
+name = "review"
+origin = "push"
+source = "inbox"
+topic = "requested"
+signals = ["approved"]
+
+[on.workflow]
+tools = []
+max_calls = 1
+max_evaluations = 2
+source = '''
+const migration = inputs.migration;
+if (migration) {
+  return {version:2, item:migration.state.item, ok:migration.result.payload.ok, from:migration.from};
+}
+const item = inputs.envelope.payload.item;
+const vote = await tools.wait_for_event({
+  topic:"approved", call_id:inputs.envelope.id, checkpoint:{item:item}
+});
+return {version:2, item:item, ok:vote.payload.ok};
+'''

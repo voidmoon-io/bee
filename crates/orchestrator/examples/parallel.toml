@@ -1,0 +1,26 @@
+[[on]]
+name = "reviews"
+origin = "push"
+source = "inbox"
+topic = "start"
+signals = ["vote"]
+
+[on.workflow]
+source = '''
+return await tools.call_workflow({join:[
+  {name:"review", payload:"left"},
+  {name:"review", payload:"right"}
+]});
+'''
+tools = []
+max_calls = 4
+max_evaluations = 6
+
+[on.workflow.children.review]
+source = '''
+const vote = await tools.wait_for_event({topic:"vote", call_id:inputs.envelope.payload});
+return vote.payload.value;
+'''
+tools = []
+max_calls = 1
+max_evaluations = 2

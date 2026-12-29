@@ -16,7 +16,7 @@ snapshot is a degenerate case of a live panel — one with no further updates.
 
 | Layer | Current shape |
 |---|---|
-| Authoring | Model writes a script; TypeScript/PsychoScript by default, Monty Python deprecated |
+| Authoring | Model writes a script; TypeScript/PsychoScript |
 | Output | A pure-serde `RenderOutcome`: inline widget, named panel upserts, one takeover |
 | Widgets | bar/line/scatter/area charts, heatmap, sparkline, table, gauge, dot grid, log tail, text, markdown, ASCII art, separator, layout, grid, sprite, animation |
 | Targets | inline chat, named panel (replace in place, optional TTL), full-screen takeover |

@@ -578,12 +578,6 @@ fn is_vbash_allowed(registry: &ToolRegistry, scope: &Scope, name: &str) -> bool 
     name != "vbash" && name != "codemode" && scope.allows(registry, name)
 }
 
-fn is_vbash_parallel_eligible(registry: &ToolRegistry, scope: &Scope, name: &str) -> bool {
-    is_vbash_allowed(registry, scope, name)
-        && !registry.is_script_tool(name)
-        && crate::call::can_parallelize_name(registry, name)
-}
-
 async fn dispatch_vbash_guest_call(
     registry: &ToolRegistry,
     scope: &Scope,
@@ -631,20 +625,7 @@ async fn dispatch_vbash_guest_batch(
     let mut results = Vec::with_capacity(calls.len());
     let mut i = 0usize;
     while i < calls.len() {
-        let remaining_budget = MAX_CALLS.saturating_sub(budget.calls) as usize;
-        let par_run = if remaining_budget >= 2
-            && is_vbash_parallel_eligible(registry, scope, &calls[i].name)
-        {
-            calls[i..]
-                .iter()
-                .take_while(|p| is_vbash_parallel_eligible(registry, scope, &p.name))
-                .count()
-                .min(crate::call::MAX_PARALLEL_TOOLS)
-                .min(remaining_budget)
-        } else {
-            0
-        };
-
+        let par_run = scope.parallel_width(registry, &calls[i..], budget);
         if par_run >= 2 {
             enum SlotEntry {
                 Done(Box<ToolResult>),
@@ -685,7 +666,7 @@ async fn dispatch_vbash_guest_batch(
                     SlotEntry::Done(_) => None,
                 })
                 .collect();
-            let par_results = futures_util::future::join_all(futs).await;
+            let par_results = bee_orchestrator::children::join_admitted(futs).await;
             let mut par_iter = par_results.into_iter();
             for entry in &mut entries {
                 let res = match entry {

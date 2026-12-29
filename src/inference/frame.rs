@@ -20,7 +20,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::sync::Semaphore;
 
 use crate::provider::framing::{frame_untrusted, fresh_nonce};
 use crate::provider::{Conversation, Message, Model, Provenance, ToolChoice};
@@ -211,7 +210,13 @@ pub async fn run_frame(
 
         let call_res = tokio::time::timeout(
             req.timeout,
-            model.complete_with_choice(&convo, &[], Some(&ToolChoice::None)),
+            bee_orchestrator::execution::complete(
+                bee_orchestrator::execution::Purpose::Inference,
+                model,
+                &convo,
+                &[],
+                Some(&ToolChoice::None),
+            ),
         )
         .await;
 
@@ -367,31 +372,36 @@ pub async fn run_map(
     #[cfg(feature = "findings")] evidence: Option<crate::evidence::EvidenceStore>,
 ) -> Vec<FrameResult> {
     let permits = max_concurrency.clamp(1, MAX_MAP_CONCURRENCY);
-    let sem = Arc::new(Semaphore::new(permits));
-    let futs = items.into_iter().map(|item| {
-        let sem = Arc::clone(&sem);
-        let budget = budget.clone();
-        #[cfg(feature = "findings")]
-        let evidence = evidence.clone();
-        async move {
-            let _permit = sem.acquire_owned().await.expect("semaphore open");
+    let futs = items
+        .into_iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let budget = budget.clone();
             #[cfg(feature = "findings")]
-            {
-                run_frame(
-                    item.model.as_ref(),
-                    item.request,
-                    &budget,
-                    evidence.as_ref(),
-                )
-                .await
-            }
-            #[cfg(not(feature = "findings"))]
-            {
-                run_frame(item.model.as_ref(), item.request, &budget).await
-            }
-        }
-    });
-    futures_util::future::join_all(futs).await
+            let evidence = evidence.clone();
+            bee_orchestrator::execution::child(
+                bee_orchestrator::children::Child::Inference(idx),
+                async move {
+                    #[cfg(feature = "findings")]
+                    {
+                        run_frame(
+                            item.model.as_ref(),
+                            item.request,
+                            &budget,
+                            evidence.as_ref(),
+                        )
+                        .await
+                    }
+                    #[cfg(not(feature = "findings"))]
+                    {
+                        run_frame(item.model.as_ref(), item.request, &budget).await
+                    }
+                },
+                |r| (r.status == FrameStatus::Completed).into(),
+            )
+        })
+        .collect();
+    bee_orchestrator::children::join(futs, permits).await
 }
 
 #[cfg(feature = "findings")]

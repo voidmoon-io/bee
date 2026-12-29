@@ -2,11 +2,14 @@
 use clap::Args;
 use std::path::PathBuf;
 
-#[derive(Args, Debug, Default)]
+#[derive(Args, Debug, Default, Clone)]
 pub struct DurableArgs {
     /// Persist the session in this absolute, private directory (requires durable-sessions).
     #[arg(long, requires = "session_id")]
     pub session_dir: Option<PathBuf>,
+    /// Explicit trusted PsychoScript subscription program for this durable session.
+    #[arg(long, requires = "session_dir")]
+    pub workflows: Option<PathBuf>,
     /// Stable session identity; must match the directory on reopen.
     #[arg(long, requires = "session_dir")]
     pub session_id: Option<String>,
@@ -25,6 +28,16 @@ pub struct DurableArgs {
     pub wait_on_park: bool,
 }
 impl DurableArgs {
+    pub fn system_prompt(&self, cfg: &super::config::EffectiveConfig, built: &str) -> String {
+        if self.session_dir.is_some() {
+            cfg.system
+                .clone()
+                .unwrap_or_else(super::run::default_system_prompt)
+        } else {
+            built.to_owned()
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.session_dir.is_some() && !cfg!(feature = "durable-sessions") {
             return Err(
@@ -36,6 +49,20 @@ impl DurableArgs {
         }
         Ok(())
     }
+    #[cfg(feature = "durable-sessions")]
+    pub async fn open_interactive(
+        &self,
+        cfg: &super::config::EffectiveConfig,
+        enforcement: bee::session::Enforcement,
+    ) -> Result<Option<std::sync::Arc<bee::session::driver::Session>>, String> {
+        let policies = if enforcement == bee::session::Enforcement::Host {
+            vec![]
+        } else {
+            cfg.policy.iter().chain(&cfg.ceiling).collect()
+        };
+        self.open(cfg, &cfg.tools, &cfg.security, &policies).await
+    }
+
     #[cfg(feature = "durable-sessions")]
     pub async fn open(
         &self,
@@ -69,16 +96,31 @@ impl DurableArgs {
                     .into(),
             );
         }
-        if cfg.policy.as_ref().is_some_and(|p| p.http.is_some()) {
+        if policies.iter().any(|p| p.http.is_some()) {
             return Err("durable sessions do not yet support HTTP interception".into());
         }
-        let compatibility = bee::session::driver::fingerprint(&serde_json::json!({
+        let program = self
+            .workflows
+            .as_deref()
+            .map(super::workflow::read_program)
+            .transpose()?;
+        let mut config = serde_json::json!({
             "provider": cfg.provider, "tools": tools, "security": security,
             "policies": policies,
             "cwd": std::env::current_dir().map_err(|e| e.to_string())?,
             "visual": (cfg.visual.level, cfg.visual.animations, cfg.visual.takeover_ttl_secs),
-        }))
-        .map_err(|e| e.to_string())?;
+        });
+        if let Some(program) = &program {
+            // Versioned observers are pinned by the journal. Synchronous decisions
+            // remain part of the session identity across deployments.
+            config["workflows"] = if program.version.is_some() {
+                serde_json::json!({"versioned":true,"controllers":program.controllers()})
+            } else {
+                serde_json::to_value(program).map_err(|e| e.to_string())?
+            };
+        }
+        let compatibility =
+            bee::session::driver::fingerprint(&config).map_err(|e| e.to_string())?;
         let session = bee::session::driver::Session::open(
             path.clone(),
             bee::session::durable::SessionId(
@@ -89,6 +131,9 @@ impl DurableArgs {
         )
         .await
         .map_err(|e| e.to_string())?;
+        if let Some(program) = program {
+            session.install_program(program).await?;
+        }
         session
             .set_quota_park(cfg.quota_park, self.wait_on_park)
             .await;

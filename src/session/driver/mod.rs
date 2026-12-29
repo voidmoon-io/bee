@@ -1,8 +1,14 @@
 //! Opt-in shared durable conversation driver. SQLite and the core have one serialized owner.
 //! UI callbacks are observations of committed state; admission IDs survive process restarts.
-mod budget;
+use bee_orchestrator::session::budget;
 mod codemode;
+mod control;
 mod conversation;
+use bee_orchestrator::subscriptions::inbox::{self, CommittedFeed, CommittedSource};
+pub use inbox::WorkflowEvents;
+pub type WorkflowInbox<'a> = inbox::WorkflowInbox<'a, Session>;
+pub type WorkflowInboxError = inbox::WorkflowInboxError<DriverError>;
+pub(crate) mod delegation;
 mod execution;
 mod executor;
 pub mod journal;
@@ -12,7 +18,7 @@ mod recovery;
 mod retention;
 mod storage;
 mod types;
-mod wake;
+
 pub use budget::{Budget, Charge, Reservation};
 pub use presentation::{exchange, run_episode, RunBinding};
 pub use retention::Retention;
@@ -27,7 +33,7 @@ pub trait Observer: Send + Sync {
 }
 
 use crate::evidence::EvidenceStore;
-use crate::provider::{Conversation, Message, Model, StreamEvent, Turn};
+use crate::provider::{Conversation, Message, Model, Turn};
 use crate::repl::ReplOutput;
 use crate::session::durable::{self as core, store::Submission, *};
 use crate::tools::{ToolRegistry, ToolResult};
@@ -56,6 +62,8 @@ pub enum DriverError {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error("workflow decision interrupted: {0}")]
+    Workflow(#[from] crate::orchestration::RuntimeError),
     #[error("session storage owner stopped; reopen the session")]
     StorageClosed,
     #[error("durable session configuration changed; reopen with compatible current configuration")]
@@ -103,7 +111,8 @@ pub fn fingerprint(value: &impl serde::Serialize) -> Result<String, DriverError>
 }
 pub fn request_id() -> Result<String, DriverError> {
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|error| DriverError::Refused(error.to_string()))?;
+    bee_userspace::hardening::fill_random_bytes(&mut bytes)
+        .map_err(|error| DriverError::Refused(error.to_string()))?;
     Ok(format!("{:032x}", u128::from_le_bytes(bytes)))
 }
 
@@ -134,16 +143,85 @@ fn conversation_full_reason(bytes: u64, limit: u64) -> String {
 /// deadlines and quota-park windows deterministically without wall-clock sleeps.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
+// Only subscribers need a replay buffer. Keep it under the feed lock so a slow
+// subscriber can reconnect while the driver is waiting on a model or tool.
+struct SessionFeed {
+    feed: CommittedFeed,
+    replay: Option<Vec<Message>>,
+}
+impl SessionFeed {
+    fn commit(&mut self, messages: &[Message]) {
+        if let Some(replay) = &mut self.replay {
+            replay.extend_from_slice(&messages[replay.len()..]);
+        }
+        self.feed.commit(messages);
+    }
+
+    fn subscribe(&self, after: usize) -> Result<WorkflowEvents, DriverError> {
+        self.feed
+            .subscribe(self.replay.as_deref().unwrap_or_default(), after)
+            .ok_or_else(|| DriverError::Refused("workflow cursor exceeds session history".into()))
+    }
+}
+
 /// Shared by the driver and UI. Sending a control queues it; only the driver's acknowledgement
 /// means it was durably admitted. The bounded queue rejects overload rather than dropping input.
 pub struct Session {
+    files: crate::tools::files::FileObservationCache,
+    events: Arc<Mutex<SessionFeed>>,
     driver: tokio::sync::Mutex<Driver>,
     controls: mpsc::Sender<Control>,
-    current: Arc<Mutex<Option<String>>>,
+    current: tokio::sync::watch::Sender<Option<String>>,
     resume: Option<String>,
     evidence: EvidenceStore,
 }
+#[async_trait::async_trait]
+impl CommittedSource for Session {
+    type Error = DriverError;
+    async fn source(&self) -> String {
+        self.events
+            .lock()
+            .expect("session feed")
+            .feed
+            .source()
+            .into()
+    }
+    async fn subscribe(&self, after: usize) -> Result<WorkflowEvents, DriverError> {
+        {
+            let events = self.events.lock().expect("session feed");
+            if events.replay.is_some() {
+                return events.subscribe(after);
+            }
+        }
+        let driver = self.driver.lock().await;
+        let mut events = self.events.lock().expect("session feed");
+        let position = events.feed.activity().borrow().position;
+        events.replay.get_or_insert_with(|| {
+            driver
+                .journal
+                .as_ref()
+                .map_or_else(Vec::new, |j| j.conversation.messages[..position].to_vec())
+        });
+        events.subscribe(after)
+    }
+}
 impl Session {
+    /// Watch committed counts without copying message bodies to a second store.
+    pub async fn activity(
+        &self,
+    ) -> tokio::sync::watch::Receiver<bee_orchestrator::projection::Activity> {
+        self.events.lock().expect("session feed").feed.activity()
+    }
+    pub async fn workflow_events(&self, after: usize) -> Result<WorkflowEvents, DriverError> {
+        self.subscribe(after).await
+    }
+    pub async fn bind_workflows<'a>(
+        &'a self,
+        runtime: &'a crate::orchestration::Runtime,
+    ) -> Result<WorkflowInbox<'a>, WorkflowInboxError> {
+        WorkflowInbox::bind(self, runtime).await
+    }
+
     pub async fn open(
         path: PathBuf,
         id: SessionId,
@@ -171,7 +249,7 @@ impl Session {
     ) -> Result<Arc<Self>, DriverError> {
         let evidence = EvidenceStore::for_session(path.join("evidence"), &id)?;
         let (storage, snapshot, activation, inbox, archived) =
-            storage::Storage::open(path, id, observer).await?;
+            storage::Storage::open(path.clone(), id, observer.clone()).await?;
         let mut journal: Option<Journal> = snapshot
             .driver()
             .cloned()
@@ -191,9 +269,10 @@ impl Session {
         } else if !snapshot.operations().is_empty() {
             return Err(DriverError::Incompatible);
         }
-        if journal.as_ref().is_some_and(|j| {
-            j.version != types::JOURNAL_VERSION || j.compatibility != compatibility
-        }) {
+        if journal
+            .as_ref()
+            .is_some_and(|j| j.compatibility != compatibility)
+        {
             return Err(DriverError::Incompatible);
         }
         if let Some(active) = journal.as_mut().and_then(|j| j.active.as_mut()) {
@@ -208,58 +287,93 @@ impl Session {
             }
             evidence.admit_committed(&journal.receipts);
         }
-        let resume = resume
-            .or_else(|| {
-                journal
-                    .as_ref()
-                    .and_then(|j| j.active.as_ref().map(|a| a.request_id.clone()))
-            })
-            .or_else(|| {
-                inbox
-                    .iter()
-                    .find(|s| {
-                        matches!(
-                            serde_json::from_value::<Input>(s.input.clone()),
-                            Ok(Input::Submission { .. })
-                        ) && journal
-                            .as_ref()
-                            .is_none_or(|j| !j.finished.contains_key(&s.request_id))
-                    })
-                    .map(|s| s.request_id.clone())
-            });
+        let resume = resume.or_else(|| unfinished(journal.as_ref(), &inbox).map(str::to_owned));
         let (controls, rx) = mpsc::channel(16);
-        let current = Arc::new(Mutex::new(None));
         let wall_ms = clock.as_ref().map_or_else(now_ms, |c| c());
         let clock_epoch_ms = wall_ms
             .max(snapshot.observed_ms())
             .max(journal.as_ref().map_or(0, |j| j.observed_ms));
+        let events = Arc::new(Mutex::new(SessionFeed {
+            replay: None,
+            feed: CommittedFeed::new(
+                snapshot.session().0.clone(),
+                journal
+                    .as_ref()
+                    .map_or(&[][..], |j| j.conversation.messages.as_slice()),
+            ),
+        }));
+        let files = crate::tools::files::FileObservationCache::new();
+        if let Some(j) = &journal {
+            for (path, sha) in &j.files {
+                files.record(path, sha.clone());
+            }
+        }
         let mut driver = Driver {
+            files: files.clone(),
+            program: None,
+            path,
+            observer,
+            is_child: false,
+            events: events.clone(),
             storage,
             state: State::open(snapshot, activation)?,
             journal,
             compatibility,
             inbox,
             controls: rx,
-            current: current.clone(),
             evidence: evidence.clone(),
             interrupted: false,
+            history_shown: false,
+            replay_consumed: false,
             clock,
             clock_epoch_ms,
             clock_start: std::time::Instant::now(),
             retention: Retention::default(),
             quota_park: crate::config::QuotaParkConfig::default(),
             wait_on_park: false,
-            lessons_digest: None,
         };
         driver.apply(Event::Activate { now_ms: wall_ms }).await?;
         Ok(Arc::new(Self {
+            files,
+            events,
             driver: tokio::sync::Mutex::new(driver),
             controls,
-            current,
+            current: tokio::sync::watch::channel(None).0,
             resume,
             evidence,
         }))
     }
+    /// Bind the operator-selected program before accepting the first submission.
+    pub async fn install_program(
+        &self,
+        program: crate::workflow::program::Program,
+    ) -> Result<(), String> {
+        let mut driver = self.driver.lock().await;
+        let root = driver.path.clone();
+        let id = driver.state.committed().session().0.clone();
+        let existing = driver.journal.is_some();
+        let application = tokio::task::spawn_blocking(move || {
+            crate::workflow::program::Application::open(root, program, Some(&id), existing)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        driver.program = Some(Arc::new(application));
+        Ok(())
+    }
+    /// The same tool surface and evidence namespace apply to every durable client.
+    pub fn bind_tools(&self, registry: &mut ToolRegistry) {
+        registry.enable_evidence(self.evidence());
+        self.bind_files(registry);
+    }
+
+    fn bind_files(&self, registry: &mut ToolRegistry) {
+        if !self.files.shared_with(&registry.deps().file_observations) {
+            let mut deps = (**registry.deps()).clone();
+            deps.file_observations = self.files.clone();
+            registry.set_deps(Arc::new(deps));
+        }
+    }
+
     pub fn evidence(&self) -> EvidenceStore {
         self.evidence.clone()
     }
@@ -277,11 +391,6 @@ impl Session {
         let mut driver = self.driver.lock().await;
         driver.quota_park = config;
         driver.wait_on_park = wait_on_park;
-    }
-    /// Set the framed `[harness-digest]` lessons user message for this durable session (MOON-352).
-    /// Injected as a user message at cold start / `--resume` so `system` stays byte-identical.
-    pub async fn set_lessons_digest(&self, digest: Option<String>) {
-        self.driver.lock().await.lessons_digest = digest;
     }
     /// Read the active submission's persisted quota-park state, if any.
     pub async fn parked_state(&self) -> Result<Option<ParkedState>, DriverError> {
@@ -313,6 +422,21 @@ impl Session {
     pub fn resume_request(&self) -> Option<&str> {
         self.resume.as_deref()
     }
+    /// A pending admission takes precedence over an optional completed replay.
+    pub fn resume_target(&self) -> Option<String> {
+        let driver = self.driver.try_lock().ok()?;
+        unfinished(driver.journal.as_ref(), &driver.inbox)
+            .map(str::to_owned)
+            .or_else(|| self.resume.clone().filter(|_| !driver.replay_consumed))
+    }
+
+    #[cfg(feature = "tui")]
+    pub(crate) fn has_unfinished(&self) -> bool {
+        self.driver
+            .try_lock()
+            .is_ok_and(|driver| unfinished(driver.journal.as_ref(), &driver.inbox).is_some())
+    }
+
     /// How much of the conversation limit the session has used. Durable sessions are not compacted
     /// (docs/durable-sessions-plan.md), so a session that reaches the limit takes no new
     /// submissions. Waits for a running submission to end; call it between submissions.
@@ -369,6 +493,7 @@ impl Session {
         } else if let Some(active) = journal.active.filter(|a| a.request_id == request) {
             Report {
                 request_id: active.request_id,
+                cancelled: false,
                 status: EpisodeStatus::InfraError {
                     detail: "interrupted submission; partial committed results".into(),
                 },
@@ -392,8 +517,7 @@ impl Session {
     }
     fn current_submission(&self) -> Result<String, DriverError> {
         self.current
-            .lock()
-            .map_err(|_| DriverError::Refused("session state lock poisoned".into()))?
+            .borrow()
             .clone()
             .ok_or_else(|| DriverError::Refused("no active submission".into()))
     }
@@ -407,6 +531,25 @@ impl Session {
     pub fn cancel(&self) -> Result<(), DriverError> {
         let parent = self.current_submission()?;
         self.send(Input::Cancel { parent })
+    }
+    #[cfg(feature = "acp")]
+    pub(crate) async fn cancel_prompt(&self) -> Result<(), DriverError> {
+        // ACP can receive cancellation before the prompt has acquired the driver.
+        // The caller races this wait against that same turn's completion.
+        let mut current = self.current.subscribe();
+        let parent = current
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| DriverError::StorageClosed)?
+            .clone()
+            .expect("active request");
+        self.controls
+            .send(Control {
+                id: request_id()?,
+                input: Input::Cancel { parent },
+            })
+            .await
+            .map_err(|_| DriverError::StorageClosed)
     }
     fn send(&self, input: Input) -> Result<(), DriverError> {
         self.controls
@@ -437,26 +580,98 @@ impl Session {
         if driver.interrupted {
             return Err(DriverError::Interrupted);
         }
-        driver.interrupted = true;
-        let result = driver
+        if let Some(program) = &driver.program {
+            program
+                .check_tools(registry)
+                .map_err(DriverError::Refused)?;
+        }
+        self.bind_files(registry);
+        // Finish the previous handoff before a later report can replace it.
+        driver.admit_observation().await?;
+        let workflow_timeout = limits.tool_timeout_ms.div_ceil(1000).max(1);
+        use bee_orchestrator::execution::{Command, Submission};
+        let mut input = Submission::new(
+            if text.is_some() {
+                Command::Human
+            } else {
+                Command::Resume
+            },
+            driver
+                .events
+                .lock()
+                .expect("session feed")
+                .feed
+                .source()
+                .to_owned(),
+        );
+        input.request = Some(request.into());
+        input.workspace = sandbox
+            .policy_root()
+            .or_else(|| sandbox.cwd())
+            .map(Into::into);
+        self.current.send_replace(Some(request.into()));
+        let result = input
             .run(
-                request, text, system, limits, model, registry, sandbox, output, hooks,
+                Box::pin(driver.run(
+                    request, text, system, limits, model, registry, sandbox, output, hooks,
+                )),
+                |result| {
+                    use bee_orchestrator::execution::Outcome;
+                    match result {
+                        Ok(_) => Outcome::Completed,
+                        Err(DriverError::Parked { .. }) => Outcome::Waiting,
+                        Err(DriverError::Unresolved(_)) => Outcome::Uncertain,
+                        Err(DriverError::Refused(_) | DriverError::Incompatible) => {
+                            Outcome::Refused
+                        }
+                        Err(
+                            DriverError::Cancelled
+                            | DriverError::Interrupted
+                            | DriverError::BinaryReplaced(_),
+                        ) => Outcome::Interrupted,
+                        Err(_) => Outcome::Failed,
+                    }
+                },
             )
             .await;
         if let Err(error @ DriverError::Unresolved(_)) = &result {
             driver.report_unresolved_scripts(error, output);
         }
-        // Failed storage or a dropped future cannot be resumed in memory. A retired request is
-        // refused before anything is admitted, so it leaves the session usable.
-        driver.interrupted = result.is_err()
-            && !matches!(
-                result,
-                Err(DriverError::Store(core::store::StoreError::Retired))
-                    | Err(DriverError::Parked { .. })
-            );
-        *self.current.lock().expect("current submission") = None;
+        if result.is_ok() && text.is_none() && self.resume_request() == Some(request) {
+            driver.replay_consumed = true;
+        }
+        driver.interrupted = driver.interrupted
+            && result.is_err()
+            && !matches!(result, Err(DriverError::Parked { .. }));
+        self.current.send_replace(None);
         while driver.controls.try_recv().is_ok() {
             output.error("input was not admitted: its submission already ended; submit it again");
+        }
+        // No workflow runs on history load. The submission has released its
+        // leases, and this lock keeps the sandbox exclusive until drain ends.
+        if let (Some(program), Ok((report, _))) = (&driver.program, &result) {
+            driver.admit_observation().await?;
+            if program.has_observers && report.publish_messages() {
+                Box::pin(program.drain(
+                    registry,
+                    sandbox,
+                    hooks.map_or(&[][..], |h| &h.hooks),
+                    workflow_timeout,
+                    |id, progress| {
+                        let status = match progress {
+                            crate::orchestration::Progress::Complete(_) => "completed",
+                            crate::orchestration::Progress::Paused => "paused",
+                            crate::orchestration::Progress::Waiting { .. } => "waiting",
+                            crate::orchestration::Progress::Sleeping { .. } => "sleeping",
+                        };
+                        output.info(&format!("workflow {id} {status}"));
+                    },
+                ))
+                .await
+                .map_err(|e| {
+                    DriverError::Refused(format!("workflow failed after submission commit: {e}"))
+                })?;
+            }
         }
         result
     }
@@ -480,7 +695,7 @@ pub fn tool_writable_path(
     let default_deny = policy.denies_unmatched_writes();
     let evidence = dir.join("evidence");
     // Receipt names are digests; both extremes stand in for any suffix rule over hex.
-    let candidates = [
+    let mut candidates = vec![
         dir.to_path_buf(),
         dir.join("session.sqlite3"),
         dir.join("session.sqlite3-wal"),
@@ -490,6 +705,30 @@ pub fn tool_writable_path(
         evidence.join(format!("{}.json", "f".repeat(64))),
         evidence,
     ];
+    // Check concrete descendant grants as well as the generated names used by
+    // segment, suffix and basename rules. A child may own its own observers.
+    for rule in &rules {
+        if let bee_core::FsPrimitive::Prefix { path, .. } = rule {
+            let p = std::path::Path::new(std::ffi::OsStr::from_bytes(path));
+            if p.starts_with(dir) {
+                candidates.push(p.to_owned());
+            }
+        }
+    }
+    for base in [
+        dir.to_owned(),
+        dir.join("child-0"),
+        dir.join(format!("child-{}", "f".repeat(64))),
+    ] {
+        candidates.push(base.clone());
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            candidates.push(base.join(format!("session.sqlite3{suffix}")));
+            candidates.push(base.join(format!(".session-events/journal.sqlite3{suffix}")));
+        }
+        candidates.push(base.join(".session-events"));
+        candidates.push(base.join("evidence"));
+        candidates.push(base.join(format!("evidence/{}.json", "0".repeat(64))));
+    }
     for path in candidates {
         let writable = bee_userspace::filesystem_allows_write(
             &rules,
@@ -504,25 +743,87 @@ pub fn tool_writable_path(
     Ok(None)
 }
 
+/// A committed inbox admission can precede the first snapshot of its active turn.
+fn unfinished<'a>(journal: Option<&'a Journal>, inbox: &'a [Submission]) -> Option<&'a str> {
+    if let Some(active) = journal.and_then(|j| j.active.as_ref()) {
+        return Some(&active.request_id);
+    }
+    inbox
+        .iter()
+        .find(|s| {
+            journal.is_none_or(|j| !j.finished.contains_key(&s.request_id))
+                && s.input["kind"] == "Submission"
+        })
+        .map(|s| s.request_id.as_str())
+}
+
 struct Driver {
+    files: crate::tools::files::FileObservationCache,
+    program: Option<Arc<crate::workflow::program::Application>>,
+    is_child: bool,
+    path: PathBuf,
+    observer: Option<Arc<dyn Observer>>,
+    events: Arc<Mutex<SessionFeed>>,
     storage: storage::Storage,
     state: State,
     journal: Option<Journal>,
     compatibility: String,
     inbox: Vec<Submission>,
     controls: mpsc::Receiver<Control>,
-    current: Arc<Mutex<Option<String>>>,
     evidence: EvidenceStore,
     interrupted: bool,
+    history_shown: bool,
+    replay_consumed: bool,
     clock: Option<Clock>,
     clock_epoch_ms: u64,
     clock_start: std::time::Instant,
     retention: Retention,
     quota_park: crate::config::QuotaParkConfig,
     wait_on_park: bool,
-    lessons_digest: Option<String>,
 }
+impl Report {
+    fn publish_messages(&self) -> bool {
+        !self.cancelled
+            && matches!(
+                self.status,
+                EpisodeStatus::Completed
+                    | EpisodeStatus::NoToolCalls
+                    | EpisodeStatus::Captured { .. }
+                    | EpisodeStatus::Finished { .. }
+            )
+    }
+}
+
 impl Driver {
+    async fn admit_observation(&self) -> Result<(), DriverError> {
+        let (Some(program), Some(journal)) = (&self.program, &self.journal) else {
+            return Ok(());
+        };
+        let Some(boundary) = journal.observation else {
+            return Ok(());
+        };
+        let messages = journal
+            .conversation
+            .conversation()
+            .messages
+            .get(..boundary.end)
+            .ok_or_else(|| DriverError::Refused("invalid workflow message boundary".into()))?;
+        program
+            .runtime
+            .catch_up(
+                &self.state.committed().session().0,
+                messages,
+                boundary.publish,
+                &journal.notes,
+            )
+            .await
+            .map_err(|e| {
+                DriverError::Refused(format!(
+                    "workflow admission failed after submission commit: {e}"
+                ))
+            })
+    }
+
     fn journal(&self) -> &Journal {
         self.journal.as_ref().expect("initialized journal")
     }
@@ -585,7 +886,8 @@ impl Driver {
         retire: Vec<String>,
         archival: Option<&conversation::Archival>,
     ) -> Result<Vec<Effect>, DriverError> {
-        let effects = if let Some(journal) = &self.journal {
+        let effects = if let Some(journal) = &mut self.journal {
+            journal.files = self.files.snapshot();
             core::on_event_with_checkpoint(&mut self.state, event, serde_json::to_value(journal)?)?
         } else {
             on_event(&mut self.state, event)?
@@ -593,7 +895,15 @@ impl Driver {
         if let [Effect::Persist(commit)] = effects.as_slice() {
             let appends = archival.map(|a| a.appends.clone()).unwrap_or_default();
             match self.storage.commit(*commit.clone(), retire, appends).await {
-                Ok(id) => Ok(on_event(&mut self.state, Event::Committed(id))?),
+                Ok(id) => {
+                    let effects = on_event(&mut self.state, Event::Committed(id))?;
+                    self.events.lock().expect("session feed").commit(
+                        self.journal
+                            .as_ref()
+                            .map_or(&[][..], |j| j.conversation.messages.as_slice()),
+                    );
+                    Ok(effects)
+                }
                 Err(error) => {
                     on_event(&mut self.state, Event::CommitFailed(commit.id.clone()))?;
                     Err(error)
@@ -651,19 +961,15 @@ impl Driver {
         limits: Limits,
         runtime: String,
     ) -> Result<Option<Report>, DriverError> {
-        if limits.turns == 0
-            || limits.timeout_ms == 0
-            || limits.tool_timeout_ms == 0
-            || limits.model_attempts == 0
-            || limits.model_attempts > 10
-        {
+        if !limits.valid() {
             return Err(DriverError::Refused(
                 "invalid durable submission limits".into(),
             ));
         }
         if self.journal.is_none() {
             self.journal = Some(Journal {
-                version: 2,
+                files: Default::default(),
+                version: types::JOURNAL_VERSION,
                 compatibility: self.compatibility.clone(),
                 runtime: runtime.clone(),
                 conversation: conversation::StoredConversation::new(system.into()),
@@ -672,18 +978,13 @@ impl Driver {
                 observed_ms: self.wall_ms(),
                 active: None,
                 finished: BTreeMap::new(),
+                observation: None,
+                notes: Default::default(),
                 receipts: Default::default(),
             });
         }
-        if self.journal().conversation.system != system || self.journal().runtime != runtime {
-            return Err(DriverError::Incompatible);
-        }
-        if self
-            .journal()
-            .active
-            .as_ref()
-            .is_some_and(|a| a.request_id != request)
-        {
+        self.check_runtime(system, &runtime)?;
+        if unfinished(self.journal.as_ref(), &self.inbox).is_some_and(|id| id != request) {
             return Err(DriverError::Refused(
                 "resume the unfinished submission before admitting another".into(),
             ));
@@ -703,7 +1004,6 @@ impl Driver {
         } else {
             let text =
                 text.ok_or_else(|| DriverError::Refused("resume request not found".into()))?;
-            self.prune().await?;
             let bytes = self.journal().conversation.total_bytes()?;
             if bytes >= self.retention.conversation_bytes {
                 return Err(DriverError::Refused(conversation_full_reason(
@@ -711,20 +1011,40 @@ impl Driver {
                     self.retention.conversation_bytes,
                 )));
             }
+            // A dropped future from the first mutation onward requires reopening.
+            self.interrupted = true;
+            self.prune().await?;
             let started_ms = self.time();
-            self.admit(
-                request.into(),
-                Input::Submission {
-                    text: text.into(),
-                    limits,
-                    started_ms,
-                },
-            )
-            .await?
+            use core::store::StoreError;
+            let admission = self
+                .admit(
+                    request.into(),
+                    Input::Submission {
+                        text: text.into(),
+                        limits,
+                        started_ms,
+                    },
+                )
+                .await;
+            // Only clean refusals at the inbox boundary are safe to retry in memory.
+            // A failed checkpoint or a dropped future still requires reopening.
+            if matches!(
+                admission,
+                Err(DriverError::Store(
+                    StoreError::InvalidInput
+                        | StoreError::Conflict
+                        | StoreError::Limit
+                        | StoreError::Retired
+                ))
+            ) {
+                self.interrupted = false;
+            }
+            admission?
         };
         if let Some(report) = self.journal().finished.get(request) {
             return Ok(Some(report.clone()));
         }
+        self.interrupted = true;
         if self.journal().active.is_none() {
             let Input::Submission {
                 text,
@@ -737,19 +1057,11 @@ impl Driver {
             let deadline_ms = started_ms
                 .checked_add(limits.timeout_ms)
                 .ok_or(core::Error::Limit)?;
+            self.journal_mut().notes.clear();
             self.journal_mut().conversation.push(Message::User {
                 text,
                 attachments: Vec::new(),
             });
-            let lessons_digest = self.lessons_digest.clone();
-            if let Some(ref digest) = lessons_digest {
-                if !digest.trim().is_empty() {
-                    self.journal_mut().conversation.push(Message::User {
-                        text: digest.clone(),
-                        attachments: Vec::new(),
-                    });
-                }
-            }
             self.journal_mut().active = Some(Active {
                 request_id: request.into(),
                 limits,
@@ -772,11 +1084,9 @@ impl Driver {
                 parked: None,
                 plan: None,
                 milestone_refills: 0,
-                lessons_digest,
             });
             self.save().await?;
         }
-        *self.current.lock().expect("current submission") = Some(request.into());
         Ok(None)
     }
     async fn control(
@@ -784,27 +1094,40 @@ impl Driver {
         control: Control,
         output: &dyn ReplOutput,
     ) -> Result<(), DriverError> {
-        let parent = match &control.input {
-            Input::Steering { parent, .. } | Input::Cancel { parent } => parent,
-            _ => unreachable!(),
-        };
-        if parent != &self.active().request_id {
+        use bee_orchestrator::execution::{Command, Submission as CommandInput};
+        let Some(kind) = control.input.control_for(&self.active().request_id) else {
             output.error("input was not admitted: its submission already ended");
             return Ok(());
-        }
-        let cancel = matches!(control.input, Input::Cancel { .. });
-        let admitted = self.admit(control.id, control.input).await?;
-        output.steering(&format!("admitted input {}", admitted.request_id));
-        if cancel {
-            self.cancel_intent().await?;
-        }
-        Ok(())
+        };
+        let cancel = kind == Command::Cancel;
+        let mut command = CommandInput::new(
+            kind,
+            self.events
+                .lock()
+                .expect("session feed")
+                .feed
+                .source()
+                .to_owned(),
+        );
+        command.request = Some(control.id.clone());
+        command
+            .run(
+                async {
+                    let admitted = self.admit(control.id, control.input).await?;
+                    output.steering(&format!("admitted input {}", admitted.request_id));
+                    if cancel {
+                        self.cancel_intent().await?;
+                    }
+                    Ok(())
+                },
+                Result::is_ok,
+            )
+            .await
     }
     async fn cancel_intent(&mut self) -> Result<(), DriverError> {
         self.active_mut().cancelling = true;
         self.active_mut().budget.interrupt();
-        self.active_mut().wake = None;
-        self.active_mut().parked = None;
+        self.retry().clear();
         self.save().await?;
         self.cancel_script().await?;
         if let Some(id) = self.active().step.operation() {
@@ -1050,7 +1373,7 @@ impl Driver {
             };
             self.active_mut().budget.reserve(attempt, kind, limit)?;
             self.active_mut().model_calls = self.active().budget.charged(WorkKind::Model);
-            self.active_mut().wake = None;
+            self.retry().clear();
         }
         self.apply(Event::Authorize { id, now_ms: now }).await?;
         match &self.committed_operation(id)?.phase {
@@ -1058,11 +1381,26 @@ impl Driver {
             _ => Err(DriverError::Expired),
         }
     }
+    // A stopped executor cannot tell us whether an external effect committed.
+    fn ensure_resolved(&self) -> Result<(), DriverError> {
+        if let Some((id, _)) = self.state.committed().operations().iter().find(|(_, op)| {
+            matches!(
+                op.phase,
+                Phase::Unresolved { .. } | Phase::Recovering { .. } | Phase::Cancelling { .. }
+            )
+        }) {
+            return Err(DriverError::Unresolved(id.0));
+        }
+        Ok(())
+    }
+
     async fn finish(
         &mut self,
         status: EpisodeStatus,
+        cancelled: bool,
         output: &dyn ReplOutput,
     ) -> Result<Report, DriverError> {
+        self.ensure_resolved()?;
         let ended_ms = self.time();
         // Admitted steering is acknowledged, so an ending that leaves it unread (a terminal tool,
         // cancellation, a deadline) says so rather than dropping it silently.
@@ -1139,6 +1477,7 @@ impl Driver {
         let report = Report {
             request_id: active.request_id.clone(),
             status,
+            cancelled,
             turns: active.turns,
             usage: active.usage,
             started_ms: active.started_ms,
@@ -1148,6 +1487,12 @@ impl Driver {
             plan: active.plan,
             milestone_refills: active.milestone_refills,
         };
+        if self.program.as_ref().is_some_and(|p| p.has_observers) {
+            self.journal_mut().observation = Some(types::Observation {
+                end: self.journal().conversation.conversation().messages.len(),
+                publish: report.publish_messages(),
+            });
+        }
         self.journal_mut()
             .finished
             .insert(active.request_id, report.clone());

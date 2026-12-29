@@ -1,16 +1,16 @@
-# Durable Python codemode implementation
+# Durable TypeScript codemode implementation
 
-Implemented 2026-10-31. Durable `bee run` and `bee repl` now advertise `codemode` through their shared driver. Python can call registered `read_file`, `list_directory`, `search`, `write_file`, `bash`, analysis, findings, source, hunt and scanner tools, admit up to four calls together with `call_tools`, and run nested `codemode` scripts. Ordinary, non-durable registries do not advertise it. Terminal tools, MCP registrations and visual rendering remain excluded. See "Batches and nesting" below.
+Durable `bee run` and `bee repl` share a TypeScript codemode driver. Scripts can call registered tools, including approved MCP tools, admit up to four calls together with `call_tools`, and run nested scripts.
 
 ## Driver execution
 
-`src/session/driver/codemode.rs` owns a persisted cursor and a normal outer tool operation. The outer attempt consumes one tool-budget reservation; every inner attempt consumes another. A suspension admits an ordinary child operation and goes through the existing proactive consent, authorization, executor recovery, audit settlement, receipt publication and result-delivery path. Only the committed, validated result is supplied to Python. An uncertain child blocks continuation.
+`src/session/driver/codemode.rs` owns a persisted cursor and a normal outer tool operation. The outer attempt consumes one tool-budget reservation; every inner attempt consumes another. A suspension admits an ordinary child operation and goes through the existing proactive consent, authorization, executor recovery, audit settlement, receipt publication and result-delivery path. Only the committed, validated result is supplied to TypeScript. An uncertain child blocks continuation.
 
 The cursor, checkpoint binding and child identity are committed together. Source/input digest, runtime identity, current registration schemas, implementation versions, recovery contracts and configuration must match on restore. The private storage owner reads and writes checkpoint blobs. A completed script result is committed before its outer completion and model delivery; reopening either intermediate state finishes delivery without rerunning the source.
 
-Each child is recorded with `parent_call_id` in the transcript, including its audit and receipt. The model conversation gets only the outer tool result; no unmatched inner tool-result messages are invented. Earlier child records survive a Python exception or cancellation. The outer JSON result is explicitly untrusted data and cannot set a receipt or terminal flag.
+Each child is recorded with `parent_call_id` in the transcript, including its audit and receipt. The model conversation gets only the outer tool result; no unmatched inner tool-result messages are invented. Earlier child records survive a TypeScript exception or cancellation. The outer JSON result is explicitly untrusted data and cannot set a receipt or terminal flag.
 
-The hidden `bee python-worker --parent <pid>` subcommand is shared with visual scripting. On Linux its parent-death signal is armed before exec and the expected parent is checked again before consuming input. Worker audit events are persisted on the outer operation and its transcript record. Dropping the worker future kills and reaps the child through the existing subprocess owner. The worker cannot dispatch tools independently: it returns a request to the serialized driver.
+The hidden `bee psychoscript-worker --parent <pid>` subcommand is shared with visual scripting. On Linux its parent-death signal is armed before exec and the expected parent is checked again before consuming input. Worker audit events are persisted on the outer operation and its transcript record. Dropping the worker future kills and reaps the child through the existing subprocess owner. The worker cannot dispatch tools independently: it returns a request to the serialized driver.
 
 ## Scheduling limits
 
@@ -32,6 +32,8 @@ Stopping a composition also requests the existing cancellation transition for it
 
 ## Storage and compatibility
 
+Only PsychoScript checkpoints with the matching runtime and session fingerprint can resume. Removing the embedded TypeScript runtime changed that fingerprint. Start a new session if Bee reports an incompatible session. Existing databases are left in place.
+
 Checkpoint bytes live in the same private SQLite database as session state, under its exclusive owner and FULL-synchronous WAL configuration. Content hashes deduplicate bytes and detect corruption. They do not authenticate an untrusted runtime producer: only the trusted host may write checkpoint bytes, and the interpreter must restore only compatible state from this protected store.
 
 Bounds: 4 MiB per checkpoint, 64 MiB total checkpoint bytes, 1,024 distinct blobs, 64 scripts and a core maximum of 256 admitted calls per script (the shipping driver sets a stricter 32-call limit) (also constrained by the existing session operation cap). Only active scripts' latest continuations are retained; obsolete and orphaned blobs are reclaimed in the same transaction as the commit that makes them unnecessary.
@@ -42,11 +44,11 @@ The durable snapshot and database versions are now 7 (version 6 added the conver
 
 Store tests exercise atomic checkpoint/child binding, lost completion acknowledgements, uncertain effects, stale callbacks, cancellation, deadline and compatibility checks, receipt publication, persistent call limits, missing/corrupt blobs, individual/aggregate storage bounds and version-5 migration. Existing durable core and driver tests cover the lifecycle reused here.
 
-The Monty spike has a real-store integration test: save a Python continuation, admit and authorize a controlled mutation, commit its result, discard the acknowledgement and interpreter state, reopen the store, and resume a fresh worker with that exact committed result. The resumed program preserves its locals and reaches the second host call. The mutation's operation is not redispatched. That spike keeps its fixture-supplied second result; the production-driver tests below now cover actual registry execution.
+The recovery tests in `tests/durable_codemode/recovery.rs` reopen the store after interrupted operations and verify that committed mutations are never dispatched twice.
 
 ## Driver verification and remaining scope
 
-`tests/durable_codemode.rs` executes the shipping `read_file` tool through batch and fresh REPL exchanges, checks the advertised catalog and idempotent replay, and injects lost acknowledgements before interpreter launch, after suspension, after child completion and after outer completion. It checks that an uncertain child never redispatches, implementation-version changes reject saved continuations, budgets retain charges, parent timeouts and cancellation stop scheduling, call/output limits return errors, and earlier child receipts survive later Python errors.
+`tests/durable_codemode.rs` executes the shipping `read_file` tool through batch and fresh REPL exchanges, checks the advertised catalog and idempotent replay, and injects lost acknowledgements before interpreter launch, after suspension, after child completion and after outer completion. It checks that an uncertain child never redispatches, implementation-version changes reject saved continuations, budgets retain charges, parent timeouts and cancellation stop scheduling, call/output limits return errors, and earlier child receipts survive later TypeScript errors.
 
 The existing durable-driver process-kill tests and core/store tests remain in the regression suite. The production worker tests cover fresh-process continuation restoration, exact integer inputs, memory exhaustion and host-access denial. The nine-case codemode VM gate also passed under BPF LSM on kernel `6.8.0-147-generic`; see [enforcement verification](enforcement-verification.md). Enforced policies must already allow the Bee executable; no new grants are implicit.
 
@@ -60,7 +62,7 @@ outer completion. Reopening after ambiguous effects blocks the next call and
 retains charges. Changing the destination after a committed write proves recovery
 does not silently repeat it. A shipping registry test writes and reads the result.
 The VM gate adds allowed/denied writes with associated denial audits and receipts,
-Python errors after writes, actual driver SIGKILL recovery and blocked-write
+TypeScript errors after writes, actual driver SIGKILL recovery and blocked-write
 cancellation while a sibling scope survives. No alternate execution path or
 recovery contract was introduced.
 

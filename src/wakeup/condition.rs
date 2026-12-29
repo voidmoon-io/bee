@@ -5,7 +5,6 @@
 //! and reaches no further than the session does, and there is no second way out of the sandbox to keep
 //! safe. A job needs no call: bee is told when it ends.
 
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::call::CallOutcome;
@@ -21,38 +20,21 @@ const MAX_SEEN_BYTES: usize = 16 * 1024;
 /// A commit with no CI at all after this long is not going to get any.
 const CI_SILENT_SECS: i64 = 15 * 60;
 
-/// Something to wait for. Stored with the wakeup.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "on", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Condition {
-    /// CI finishes, pass or fail, on a pull request, commit or Actions run.
-    Ci { target: String },
-    /// `url` stops answering with a 2xx status.
-    UrlDown { url: String },
-    /// `url` answers with a 2xx status.
-    UrlUp { url: String },
-    /// A background job of this session ends.
-    Job { id: String },
-    /// A codemode script returns `wake: true`.
-    Script { source: String },
+pub use bee_orchestrator::schedule::watch::{Condition, Seen};
+
+/// Host-specific normalization and tool execution for a scheduled condition.
+pub trait ConditionTool {
+    fn ci(raw: &str) -> Result<Condition, String>;
+    fn script(source: &str) -> Result<Condition, String>;
+    fn tool(&self) -> &'static str;
+    fn call(&self, state: &Value, now: i64) -> Option<ToolCall>;
+    fn judge(&self, outcome: &CallOutcome, waited: i64) -> Seen;
+    fn answer(&self, up: bool, seen: String) -> Seen;
 }
 
-/// What one check found.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Seen {
-    /// Not yet. `state` is what a script keeps for its next run.
-    Waiting { seen: String, state: Option<Value> },
-    /// It looks so, but one bad answer is often a blip: look again before waking anyone.
-    Suspect { seen: String },
-    /// The wait is over.
-    Met { seen: String },
-    /// The check did not work. `lasting`: trying again will not help.
-    Failed { why: String, lasting: bool },
-}
-
-impl Condition {
+impl ConditionTool for Condition {
     /// Wait for CI on whatever `raw` names.
-    pub fn ci(raw: &str) -> Result<Condition, String> {
+    fn ci(raw: &str) -> Result<Condition, String> {
         let target = match github::parse_ref(raw)? {
             // A pull request and an issue have the same short form; CI settles which it is.
             GhRef::Issue {
@@ -76,7 +58,7 @@ impl Condition {
         Ok(Condition::Ci { target })
     }
 
-    pub fn script(source: &str) -> Result<Condition, String> {
+    fn script(source: &str) -> Result<Condition, String> {
         if source.trim().is_empty() || source.len() > MAX_SCRIPT_BYTES {
             return Err(format!("`script` takes 1 to {MAX_SCRIPT_BYTES} bytes"));
         }
@@ -86,7 +68,7 @@ impl Condition {
     }
 
     /// The tool the session must have for this condition.
-    pub fn tool(&self) -> &'static str {
+    fn tool(&self) -> &'static str {
         match self {
             Condition::Ci { .. } => "gh_read",
             Condition::UrlDown { .. } | Condition::UrlUp { .. } => "web_fetch",
@@ -96,7 +78,7 @@ impl Condition {
     }
 
     /// The call that checks it. `None` for a job.
-    pub fn call(&self, state: &Value, now: i64) -> Option<ToolCall> {
+    fn call(&self, state: &Value, now: i64) -> Option<ToolCall> {
         let arguments = match self {
             Condition::Ci { target } => json!({"ref": target, "include": ["checks"], "limit": 1}),
             // The status is the whole question, so nothing after the headers is downloaded.
@@ -117,7 +99,7 @@ impl Condition {
     }
 
     /// Read the answer to [`call`](Self::call). `waited` is how long ago the wakeup was made.
-    pub fn judge(&self, outcome: &CallOutcome, waited: i64) -> Seen {
+    fn judge(&self, outcome: &CallOutcome, waited: i64) -> Seen {
         let failed = |why: String, lasting: bool| Seen::Failed { why, lasting };
         if let Some(reason) = outcome
             .refused_by_hook
@@ -190,27 +172,6 @@ impl Condition {
             (Condition::UrlDown { .. }, false) => Seen::Suspect { seen },
             (Condition::UrlUp { .. }, true) => Seen::Met { seen },
             _ => Seen::Waiting { seen, state: None },
-        }
-    }
-
-    /// The longest bee goes between checks when the agent does not say: a site that goes down is news
-    /// at once, while most of what else is waited for takes a while.
-    pub fn longest_gap(&self) -> i64 {
-        match self {
-            Condition::UrlDown { .. } => 60,
-            Condition::Ci { .. } => 120,
-            _ => 300,
-        }
-    }
-
-    /// Ends the sentence "waiting until …".
-    pub fn describe(&self) -> String {
-        match self {
-            Condition::Ci { target } => format!("CI finishes on {target}"),
-            Condition::UrlDown { url } => format!("{url} stops answering with a 2xx status"),
-            Condition::UrlUp { url } => format!("{url} answers with a 2xx status"),
-            Condition::Job { id } => format!("background job {id} ends"),
-            Condition::Script { .. } => "its script says to wake".into(),
         }
     }
 }
@@ -303,7 +264,6 @@ mod tests {
             escalations: Vec::new(),
             refused_by_hook: None,
             delegation: None,
-            pending_delegation: None,
         }
     }
 

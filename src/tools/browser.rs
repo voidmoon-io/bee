@@ -1175,6 +1175,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires headless Chrome/Chromium on PATH"]
     fn headless_chrome_renders_page_captures_alert_console_and_eval() {
         use std::io::Read;
         use std::net::TcpListener;

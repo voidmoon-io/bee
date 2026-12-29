@@ -292,7 +292,6 @@ fn transcript() -> EpisodeTranscript {
         summary_usage: None,
         sandbox_backend: None,
         exit_gate_unmet: Vec::new(),
-        lessons: None,
         #[cfg(feature = "durable-sessions")]
         durable_budget: None,
     }

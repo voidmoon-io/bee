@@ -1,6 +1,5 @@
 //! End-to-end integration tests for Phase 6:
 //! - 6A: Foreground-to-background blocking-grace handoff (`bash` `grace_secs`)
-//! - 6B: Dependency-aware lesson rechecking (tested under `#[cfg(feature = "repro")]` + unit tests)
 //! - 6C: Cost-weighted hypothesis/probe diagnosis (`diagnose` tool with PureRead safety gate)
 
 use std::sync::atomic::{AtomicUsize, Ordering};

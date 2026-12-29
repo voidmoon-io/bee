@@ -14,68 +14,18 @@
 //! kernel) and fully host-testable. The escalation cycle that consumes it — consent,
 //! `Sandbox::reload`, retry — lives in [`escalate`].
 
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
-use bee_core::{Access, PathAnchors, Policy, Resolver};
+#[cfg(test)]
+use bee_core::Access;
+use bee_core::{PathAnchors, Policy, Resolver};
 
 pub mod escalate;
 
-/// Stable identifier for a lease, targetable by de-escalation. Deterministic (a per-policy counter),
-/// so tests and audits are reproducible.
-pub type GrantId = String;
-
-/// A capability change, in bee-core policy vocabulary. Produced by a skill's `requires` block, by a
-/// reactive kernel denial, or explicitly. `tools` is harness registry membership (Layer 1); the rest
-/// fold into the compiled policy (Layer 2).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct GrantDelta {
-    pub tools: Vec<String>,
-    pub filesystem: BTreeMap<String, Access>,
-    pub exec: Vec<String>,
-    pub net: Vec<String>,
-    /// `host:port` entries to add to the interception **target** scope (019 US3). Folded into
-    /// `[policy.http].targets`; the ceiling's `[policy.http]` bounds them like any other grant.
-    pub http_targets: Vec<String>,
-    /// Request methods to add to `[policy.http].methods` (harness-factory 09), e.g. `POST`. Bounded
-    /// by the ceiling's methods like a target by its targets.
-    pub http_methods: Vec<String>,
-}
-
-impl GrantDelta {
-    /// True when the delta grants nothing (equivalent to no grant).
-    pub fn is_empty(&self) -> bool {
-        self.tools.is_empty()
-            && self.filesystem.is_empty()
-            && self.exec.is_empty()
-            && self.net.is_empty()
-            && self.http_targets.is_empty()
-            && self.http_methods.is_empty()
-    }
-
-    /// Fold `other` into this delta: the union of both, a path asked for twice taking the more
-    /// permissive access. How grants proposed by several hooks for one event combine (024 FR-034).
-    pub fn merge(&mut self, other: GrantDelta) {
-        fn union(mine: &mut Vec<String>, theirs: Vec<String>) {
-            for x in theirs {
-                if !mine.contains(&x) {
-                    mine.push(x);
-                }
-            }
-        }
-        union(&mut self.tools, other.tools);
-        union(&mut self.exec, other.exec);
-        union(&mut self.net, other.net);
-        union(&mut self.http_targets, other.http_targets);
-        union(&mut self.http_methods, other.http_methods);
-        for (path, access) in other.filesystem {
-            let merged = match self.filesystem.get(&path) {
-                Some(&mine) => more_permissive(mine, access),
-                None => access,
-            };
-            self.filesystem.insert(path, merged);
-        }
-    }
-}
+use bee_orchestrator::hooks::more_permissive;
+pub use bee_orchestrator::hooks::{GrantDelta, GrantId};
 
 /// Why a lease was granted — provenance for the audit trail (Constitution IV).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -220,22 +170,6 @@ pub fn scope_resolver(
     sandbox: &crate::sandbox::Sandbox,
 ) -> Result<bee_userspace::SystemResolver, String> {
     resolver_at(sandbox.policy_root())
-}
-
-/// The more-permissive of two access levels (Write > Read > Deny).
-fn more_permissive(a: Access, b: Access) -> Access {
-    fn rank(x: Access) -> u8 {
-        match x {
-            Access::Deny => 0,
-            Access::Read => 1,
-            Access::Write => 2,
-        }
-    }
-    if rank(a) >= rank(b) {
-        a
-    } else {
-        b
-    }
 }
 
 /// The loop's mutable current policy: `base` ⊆ `active` ⊆ `ceiling`, with `active = base ∪ live

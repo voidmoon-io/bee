@@ -2,19 +2,20 @@
 //!
 //! **Compile-time guarantee:** This module imports NO [`crate::provider::Model`] and constructs
 //! NO LLM provider client. Every probe tick runs strictly deterministic bounded TypeScript in
-//! `bee psychoscript-worker` (or deprecated legacy Python in `bee python-worker`) against read-only
+//! `bee psychoscript-worker` against read-only
 //! and registered MCP tools, returning a structured [`ProbeVerdict`] or an honest [`ProbeError`]
 //! instead of silent success on error.
 
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::hooks::{self, LoopHook, StepEvent};
+use crate::orchestration::{self, Error, Event, Origin, Workflow};
 use crate::provider::{Provenance, ToolCall};
 use crate::sandbox::Sandbox;
-use crate::script::{self, Request, Response, ScriptLanguage};
+use crate::script::ScriptLanguage;
 use crate::tools::{ToolRegistry, ToolResult, MCP_DISCOVERY_TOOLS};
 
 use super::spec::{MAX_VERDICT_JSON_BYTES, PROBE_ALLOWED_TOOLS};
@@ -33,24 +34,7 @@ pub struct ProbeRunConfig {
     pub timeout_secs: u64,
 }
 
-/// Structured verdict returned by a deterministic probe script.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProbeVerdict {
-    /// Whether the deterministic condition was met and the target agent should be woken.
-    pub wake: bool,
-    /// Optional short human-readable summary of why the probe decided `wake` or no-wake.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    /// Optional deduplication key for cooldown suppression across ticks.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dedup_key: Option<String>,
-    /// Optional structured payload passed (wrapped in `<untrusted-data>`) to the woken agent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payload: Option<Value>,
-    /// Optional updated JSON object persisted as `inputs["state"]` for the next tick.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_state: Option<Value>,
-}
+pub use bee_orchestrator::trigger::ProbeVerdict;
 
 /// Record of one tool call executed by the probe.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,109 +107,117 @@ pub async fn run_probe_with_hooks(
     sandbox: &mut Sandbox,
     hooks: &[Box<dyn LoopHook>],
 ) -> Result<ProbeResult, ProbeError> {
+    run_event_probe(cfg, registry, sandbox, hooks, None).await
+}
+
+pub(super) async fn run_event_probe(
+    cfg: &ProbeRunConfig,
+    registry: &ToolRegistry,
+    sandbox: &mut Sandbox,
+    hooks: &[Box<dyn LoopHook>],
+    topic: Option<&str>,
+) -> Result<ProbeResult, ProbeError> {
     let started = Instant::now();
     let deadline = started + Duration::from_secs(cfg.timeout_secs);
-    let inputs = json!({
-        "state": cfg.state,
-        "event": cfg.event,
-        "trigger": cfg.trigger_name,
-        "now_unix": cfg.now_unix,
-    });
+    let inputs = serde_json::Map::from_iter([
+        ("state".into(), cfg.state.clone()),
+        ("event".into(), cfg.event.clone().unwrap_or_default()),
+        ("trigger".into(), cfg.trigger_name.clone().into()),
+        ("now_unix".into(), cfg.now_unix.into()),
+    ]);
     let allowed_tools: Vec<String> = registry
         .registered_names()
         .into_iter()
         .filter(|name| is_probe_tool_allowed(name, registry))
         .collect();
-    let mut request = Request::Start {
-        source: cfg.source.clone(),
-        inputs,
-        visual: false,
-        tools: allowed_tools.clone(),
+    let failure = |e: Error| match e {
+        Error::Calls(n) => ProbeError::CallBudget(n),
+        Error::Evaluations(n) => ProbeError::InvocationBudget(n),
+        Error::Denied(tool) => ProbeError::DisallowedTool(tool),
+        e => ProbeError::Script(e.to_string()),
     };
+    let pushed = topic.is_some() || cfg.event.is_some();
+    let event = Event {
+        source: cfg.trigger_name.clone(),
+        id: cfg.now_unix.to_string(),
+        topic: topic
+            .unwrap_or(if pushed {
+                "trigger::event"
+            } else {
+                "trigger::poll"
+            })
+            .into(),
+        origin: if pushed { Origin::Push } else { Origin::Poll },
+        payload: cfg.event.clone().unwrap_or_default(),
+    };
+    let run = Workflow {
+        source: cfg.source.clone(),
+        tools: allowed_tools,
+        max_calls: cfg.max_calls,
+        children: Default::default(),
+        max_evaluations: cfg.max_runs,
+    }
+    .start(event, inputs)
+    .map_err(&failure)?;
     let mut calls = Vec::new();
     let mut audit = Vec::new();
-    let mut invocations: u32 = 0;
+    let (value, _, invocations) = orchestration::drive(
+        run,
+        cfg.language,
+        sandbox,
+        deadline,
+        || ProbeError::Timeout(cfg.timeout_secs),
+        failure,
+        ProbeHost {
+            cfg,
+            registry,
+            hooks,
+            deadline,
+            calls: &mut calls,
+            audit: &mut audit,
+        },
+    )
+    .await?;
+    Ok(ProbeResult {
+        verdict: parse_verdict(value)?,
+        calls,
+        invocations,
+        duration_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+        audit,
+    })
+}
 
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(ProbeError::Timeout(cfg.timeout_secs));
-        }
-        if invocations >= cfg.max_runs {
-            return Err(ProbeError::InvocationBudget(cfg.max_runs));
-        }
-        invocations += 1;
-        let remaining = deadline.saturating_duration_since(now);
-        let resp =
-            match tokio::time::timeout(remaining, script::execute(cfg.language, request, sandbox))
-                .await
-            {
-                Ok(Ok(r)) => r,
-                Ok(Err(msg)) => return Err(ProbeError::Script(msg)),
-                Err(_) => return Err(ProbeError::Timeout(cfg.timeout_secs)),
-            };
-        sandbox.settle().await;
-        audit.extend(sandbox.drain_audit(None));
-
-        match resp {
-            Response::Complete { value } => {
-                let verdict = parse_verdict(value)?;
-                return Ok(ProbeResult {
-                    verdict,
-                    calls,
-                    invocations,
-                    duration_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
-                    audit,
-                });
-            }
-            Response::Error { message } => {
-                return Err(ProbeError::Script(message));
-            }
-            Response::Call {
-                name,
-                arguments,
-                snapshot,
-            } => {
-                let result = execute_probe_call(
-                    &name, arguments, cfg, deadline, registry, sandbox, hooks, &mut calls,
-                    &mut audit,
-                )
-                .await?;
-                request = Request::Resume {
-                    snapshot,
-                    result,
-                    tools: allowed_tools.clone(),
-                };
-            }
-            Response::Batch {
-                calls: batch_calls,
-                snapshot,
-            } => {
-                // Execute batch calls deterministically in input order (also preserving MCP
-                // sequentiality and stdio server tgid audit attribution).
-                let mut results = Vec::with_capacity(batch_calls.len());
-                for proposed in batch_calls {
-                    let result = execute_probe_call(
-                        &proposed.name,
-                        proposed.arguments,
-                        cfg,
-                        deadline,
-                        registry,
-                        sandbox,
-                        hooks,
-                        &mut calls,
-                        &mut audit,
-                    )
-                    .await?;
-                    results.push(result);
-                }
-                request = Request::Resume {
-                    snapshot,
-                    result: Value::Array(results),
-                    tools: allowed_tools.clone(),
-                };
-            }
-        }
+struct ProbeHost<'a> {
+    cfg: &'a ProbeRunConfig,
+    registry: &'a ToolRegistry,
+    hooks: &'a [Box<dyn LoopHook>],
+    deadline: Instant,
+    calls: &'a mut Vec<ProbeToolCall>,
+    audit: &'a mut Vec<bee_core::AuditEvent>,
+}
+impl orchestration::Host for ProbeHost<'_> {
+    type Failure = ProbeError;
+    fn settled(&mut self, sandbox: &mut Sandbox) {
+        self.audit.extend(sandbox.drain_audit(None));
+    }
+    async fn tool(
+        &mut self,
+        sandbox: &mut Sandbox,
+        _ordinal: u32,
+        call: crate::script::ProposedCall,
+    ) -> Result<Value, Self::Failure> {
+        execute_probe_call(
+            &call.name,
+            call.arguments,
+            self.cfg,
+            self.deadline,
+            self.registry,
+            sandbox,
+            self.hooks,
+            self.calls,
+            self.audit,
+        )
+        .await
     }
 }
 
@@ -333,7 +325,7 @@ async fn execute_probe_call(
 pub fn parse_verdict(value: Value) -> Result<ProbeVerdict, ProbeError> {
     if value.is_null() {
         return Err(ProbeError::InvalidVerdict(
-            "probe returned null; return an object verdict (e.g. `return { wake: false }` in TypeScript or a trailing dict expression in Python)"
+            "probe returned null; return an object verdict (e.g. `return { wake: false }` in TypeScript)"
                 .into(),
         ));
     }

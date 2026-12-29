@@ -467,3 +467,27 @@ fn validate_reports_an_http_compile_error() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("127.0.0.1"), "{stderr}");
 }
+
+#[test]
+fn http_scope_advisory_is_an_operator_flag_on_both_sessions() {
+    for cmd in ["run", "repl"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_bee"))
+            .args([cmd, "--help"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("--http-scope-advisory"),
+            "`bee {cmd}`:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn exec_requires_a_policy() {
+    let out = Command::new(env!("CARGO_BIN_EXE_bee"))
+        .args(["exec", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+}

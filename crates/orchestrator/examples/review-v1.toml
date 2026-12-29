@@ -1,0 +1,20 @@
+version = 1
+
+[[on]]
+name = "review"
+origin = "push"
+source = "inbox"
+topic = "requested"
+signals = ["approved"]
+
+[on.workflow]
+tools = []
+max_calls = 1
+max_evaluations = 2
+source = '''
+const item = inputs.envelope.payload.item;
+const vote = await tools.wait_for_event({
+  topic:"approved", call_id:inputs.envelope.id, checkpoint:{item:item}
+});
+return {version:1, item:item, ok:vote.payload.ok};
+'''

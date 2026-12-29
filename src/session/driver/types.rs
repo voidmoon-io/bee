@@ -5,37 +5,17 @@ use crate::transcript::{EpisodeStatus, TranscriptTurn};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Limits {
-    pub turns: u32,
-    pub tool_calls: u32,
-    pub timeout_ms: u64,
-    pub tool_timeout_ms: u64,
-    pub model_attempts: u32,
-}
-
-impl Limits {
-    /// Effective model-turn allowance after `refills` milestone completions (MOON-335).
-    pub fn effective_turns(&self, refills: u32) -> u32 {
-        let bonus = self
-            .turns
-            .saturating_mul(refills.min(crate::plan::MAX_MILESTONE_REFILLS));
-        self.turns.saturating_add(bonus)
-    }
-
-    /// Effective tool-call allowance after `refills` milestone completions (MOON-335).
-    pub fn effective_tool_calls(&self, refills: u32) -> u32 {
-        let bonus = self
-            .tool_calls
-            .saturating_mul(refills.min(crate::plan::MAX_MILESTONE_REFILLS));
-        self.tool_calls.saturating_add(bonus)
-    }
-}
+pub(super) use bee_orchestrator::session::cycle::Input;
+pub use bee_orchestrator::session::cycle::{Limits, ParkedState};
+pub(super) type Step = bee_orchestrator::session::cycle::Step<Executor>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
     pub request_id: String,
     pub status: EpisodeStatus,
+    /// Cancellation won the race with completion. A queued control alone is insufficient.
+    #[serde(default)]
+    pub cancelled: bool,
     pub turns: Vec<TranscriptTurn>,
     pub usage: Option<Usage>,
     pub started_ms: u64,
@@ -48,54 +28,6 @@ pub struct Report {
     /// Number of milestone budget refills earned during this submission (MOON-335).
     #[serde(default)]
     pub milestone_refills: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", deny_unknown_fields)]
-pub(super) enum Input {
-    Submission {
-        text: String,
-        limits: Limits,
-        started_ms: u64,
-    },
-    Steering {
-        parent: String,
-        text: String,
-    },
-    Cancel {
-        parent: String,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) enum Step {
-    Model {
-        operation: Option<OperationId>,
-        chunks: Vec<String>,
-    },
-    Tools {
-        model_operation: OperationId,
-        next: usize,
-        operation: Option<OperationId>,
-        executor: Option<Executor>,
-        executor_activation: Option<String>,
-    },
-}
-impl Step {
-    pub fn operation(&self) -> Option<OperationId> {
-        match self {
-            Self::Model { operation, .. } | Self::Tools { operation, .. } => *operation,
-        }
-    }
-}
-/// Persisted quota-parking state for a durable submission waiting on a long `429 Retry-After`
-/// window (MOON-348).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ParkedState {
-    pub resume_after_ms: u64,
-    pub provider: String,
-    pub status: u16,
-    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,7 +44,7 @@ pub(super) struct Active {
     pub cancelling: bool,
     pub timed_out: bool,
     pub budget: super::Budget,
-    pub wake: Option<super::wake::Wake>,
+    pub wake: Option<bee_orchestrator::schedule::retry::Wake>,
     /// Root-to-innermost codemode scripts for the current tool call (023).
     #[serde(default)]
     pub scripts: Vec<super::codemode::Cursor>,
@@ -127,12 +59,102 @@ pub(super) struct Active {
     /// Number of milestone budget refills earned so far (MOON-335).
     #[serde(default)]
     pub milestone_refills: u32,
-    /// Framed living lessons `[harness-digest]` persisted across durable `--resume` (MOON-352).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lessons_digest: Option<String>,
+}
+
+/// Only top-level receipts advance the assistant turn. Child receipts belong to
+/// the suspended script and can share identifiers with calls in other frames.
+pub(super) struct CommittedTurn {
+    pub turn: crate::provider::Turn,
+    receipts: Vec<String>,
+}
+
+impl bee_orchestrator::engine::Frame for CommittedTurn {
+    fn assistant(&self) -> &crate::provider::Turn {
+        &self.turn
+    }
+    fn receipt_count(&self) -> usize {
+        self.receipts.len()
+    }
+    fn receipt_id(&self, index: usize) -> Option<&str> {
+        self.receipts.get(index).map(String::as_str)
+    }
 }
 
 impl Active {
+    /// Preserve the on-disk cursor for existing journals. Derive it from the same
+    /// top-level receipts the engine consumes, including after a script returns.
+    pub(super) fn settle_tool(&mut self) -> Result<(), super::DriverError> {
+        let Step::Tools {
+            model_operation, ..
+        } = self.step
+        else {
+            return Err(super::core::Error::InvalidSnapshot.into());
+        };
+        let calls = &self
+            .turns
+            .last()
+            .ok_or(super::core::Error::InvalidSnapshot)?
+            .calls;
+        self.step = Step::Tools {
+            model_operation,
+            next: calls.iter().filter(|c| c.parent_call_id.is_none()).count(),
+            operation: None,
+            executor: None,
+            executor_activation: None,
+        };
+        Ok(())
+    }
+
+    pub(super) fn checkpoint(
+        &self,
+        snapshot: &super::core::Snapshot,
+    ) -> Result<bee_orchestrator::engine::Checkpoint<CommittedTurn>, super::DriverError> {
+        use super::core::{Error, Phase, WorkKind};
+        use bee_orchestrator::engine::Checkpoint;
+        match self.step {
+            Step::Model { operation, .. } => {
+                let phase = operation
+                    .and_then(|id| snapshot.operation(id))
+                    .map(|op| &op.phase);
+                Ok(Checkpoint::Model {
+                    attempts: self.model_calls,
+                    limit: self.limits.effective_turns(self.milestone_refills),
+                    needs_attempt: matches!(
+                        phase,
+                        None | Some(Phase::Ready | Phase::Recovering { .. })
+                    ),
+                })
+            }
+            Step::Tools {
+                model_operation,
+                next,
+                ..
+            } => {
+                let operation = snapshot
+                    .operation(model_operation)
+                    .ok_or(Error::InvalidSnapshot)?;
+                let Phase::Completed { result, .. } = &operation.phase else {
+                    return Err(Error::InvalidSnapshot.into());
+                };
+                let turn: crate::provider::Turn = serde_json::from_value(result.output.clone())?;
+                let recorded = self.turns.last().ok_or(Error::InvalidSnapshot)?;
+                let receipts: Vec<_> = recorded
+                    .calls
+                    .iter()
+                    .filter(|c| c.parent_call_id.is_none())
+                    .map(|c| c.call.id.clone())
+                    .collect();
+                if operation.spec.kind != WorkKind::Model || next != receipts.len() {
+                    return Err(Error::InvalidSnapshot.into());
+                }
+                Ok(Checkpoint::Assistant(Box::new(CommittedTurn {
+                    turn,
+                    receipts,
+                })))
+            }
+        }
+    }
+
     /// Whether this submission has already reminded the model to call `finish` after a
     /// prose-only turn (persisted in `turns` with `#[serde(default)]` `notes`).
     pub(super) fn finish_reminded(&self) -> bool {
@@ -170,6 +192,8 @@ pub(super) const JOURNAL_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Journal {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<String, String>,
     pub version: u32,
     pub compatibility: String,
     pub runtime: String,
@@ -180,10 +204,22 @@ pub(super) struct Journal {
     pub observed_ms: u64,
     pub active: Option<Active>,
     pub finished: BTreeMap<String, Report>,
+    /// Committed with the report. Delivery can resume after a crash between stores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<Observation>,
+    /// One-based positions of provider-facing user messages generated by Bee.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub notes: BTreeMap<usize, crate::transcript::NoteKind>,
     /// Receipt IDs this session committed, oldest first. The only citable evidence; a receipt
     /// file alone proves nothing. Bounded: the oldest ID is evicted (and becomes uncitable) first.
     #[serde(default)]
     pub receipts: VecDeque<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(super) struct Observation {
+    pub end: usize,
+    pub publish: bool,
 }
 
 /// Receipts a durable session can cite. Independent of the operation log, which may be pruned.
@@ -216,7 +252,7 @@ impl Journal {
         snapshot: &crate::session::durable::Snapshot,
         inbox: &[crate::session::durable::store::Submission],
     ) -> Result<(), super::DriverError> {
-        use crate::session::durable::{Error, Phase, WorkKind};
+        use crate::session::durable::{Error, WorkKind};
         if self.version != JOURNAL_VERSION
             || self.next_operation == 0
             || self.next_wake_generation == 0
@@ -224,6 +260,14 @@ impl Journal {
                 .operations()
                 .keys()
                 .any(|id| id.0 >= self.next_operation)
+            || self.notes.keys().any(|position| {
+                !matches!(
+                    position
+                        .checked_sub(1)
+                        .and_then(|i| self.conversation.messages.get(i)),
+                    Some(crate::provider::Message::User { .. })
+                )
+            })
             || self.finished.len() > 1024
             || self.receipts.len() > MAX_COMMITTED_RECEIPTS
             || self.receipts.iter().any(|id| !is_receipt_id(id))
@@ -316,35 +360,14 @@ impl Journal {
             {
                 return Err(Error::InvalidSnapshot.into());
             }
-            if let Some(wake) = &active.wake {
-                let operation = snapshot
-                    .operation(wake.attempt.operation)
-                    .ok_or(Error::InvalidSnapshot)?;
-                if wake.generation == 0
-                    || wake.generation >= self.next_wake_generation
-                    || active.step.operation() != Some(wake.attempt.operation)
-                    || wake.attempt.number != operation.attempts
-                    || operation.spec.kind != WorkKind::Model
-                    || !active
-                        .budget
-                        .reservations
-                        .iter()
-                        .any(|r| r.attempt == wake.attempt && r.charge == super::Charge::Unresolved)
-                    || !match &operation.phase {
-                        Phase::Recovering { attempt }
-                        | Phase::Cancelling { attempt, .. }
-                        | Phase::Unresolved { attempt, .. }
-                        | Phase::Stopped {
-                            attempt: Some(attempt),
-                            ..
-                        } => attempt == &wake.attempt,
-                        Phase::Ready => wake.ready,
-                        _ => false,
-                    }
-                {
-                    return Err(Error::InvalidSnapshot.into());
-                }
-            }
+            bee_orchestrator::schedule::retry::validate(
+                active.wake.as_ref(),
+                active.parked.as_ref(),
+                self.next_wake_generation,
+                active.step.operation(),
+                snapshot,
+                &active.budget,
+            )?;
             let admitted = inbox
                 .iter()
                 .find(|s| s.request_id == active.request_id)
@@ -381,22 +404,12 @@ impl Journal {
                     }
                 }
             }
-            if let Step::Tools {
-                model_operation,
-                next,
-                ..
-            } = active.step
-            {
-                let operation = snapshot
-                    .operation(model_operation)
-                    .ok_or(Error::InvalidSnapshot)?;
-                let Phase::Completed { result, .. } = &operation.phase else {
-                    return Err(Error::InvalidSnapshot.into());
-                };
-                let turn: crate::provider::Turn = serde_json::from_value(result.output.clone())?;
-                if operation.spec.kind != WorkKind::Model
-                    || next > turn.tool_calls.len()
-                    || active.turns.is_empty()
+            if matches!(active.step, Step::Tools { .. }) {
+                use bee_orchestrator::engine::{Engine, Event};
+                let event = Event::<_, ()>::Committed(active.checkpoint(snapshot)?);
+                if Engine::journaled()
+                    .advance(event, std::time::Instant::now())
+                    .is_break()
                 {
                     return Err(Error::InvalidSnapshot.into());
                 }
@@ -421,6 +434,9 @@ mod tests {
             observed_ms: 0,
             active: None,
             finished: BTreeMap::new(),
+            observation: None,
+            notes: Default::default(),
+            files: Default::default(),
             receipts: VecDeque::new(),
         }
     }

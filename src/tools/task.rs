@@ -144,6 +144,17 @@ fn test_cap(arguments: &serde_json::Value) -> Result<Option<TestCapRequest>, Str
 
 #[async_trait::async_trait]
 impl Tool for TaskTool {
+    #[cfg(feature = "durable-sessions")]
+    fn supports_journal(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "durable-sessions")]
+    fn durable_contract(&self) -> super::ToolContract {
+        super::ToolContract {
+            version: 2,
+            recovery: crate::session::durable::RecoveryPolicy::Reconcile,
+        }
+    }
     fn name(&self) -> &'static str {
         "task"
     }

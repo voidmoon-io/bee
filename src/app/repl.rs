@@ -14,7 +14,9 @@ use std::process::ExitCode;
 
 use clap::Args;
 
-use bee::repl::{ReplConfig, ALTERNATIVES};
+use bee::repl::ReplConfig;
+#[cfg(not(feature = "tui"))]
+use bee::repl::ALTERNATIVES;
 
 use crate::app::config::{self, Flags};
 use crate::app::session::{self, EX_IOERR, EX_SOFTWARE, EX_USAGE};
@@ -26,6 +28,9 @@ pub struct ReplArgs {
     /// Persist a durable session in this absolute, private directory (requires durable-sessions).
     #[arg(long, requires = "session_id")]
     pub session_dir: Option<PathBuf>,
+    /// Explicit trusted PsychoScript subscription program for this durable session.
+    #[arg(long, requires = "session_dir")]
+    pub workflows: Option<PathBuf>,
     /// Stable durable session identity; must match the directory on reopen.
     #[arg(long, requires = "session_dir")]
     pub session_id: Option<String>,
@@ -90,12 +95,6 @@ pub struct ReplArgs {
     /// `--features mcp`.
     #[arg(long)]
     pub mcp_config: Option<PathBuf>,
-    /// Accepted for compatibility and ignored: the full-screen TUI is the only front-end.
-    #[arg(long, hide = true)]
-    pub tui: bool,
-    /// Removed with the inline REPL; refused with a pointer to `bee run` and `bee acp`.
-    #[arg(long, hide = true)]
-    pub no_tui: bool,
     /// How much screen the agent may claim: `none`, `panels` (default), `panels-wide`, or
     /// `takeover`. A ceiling, not a mode — a request above it is downgraded, never refused.
     #[arg(long)]
@@ -154,6 +153,7 @@ impl ReplArgs {
             };
             Ok(super::durable::DurableArgs {
                 session_dir: self.session_dir.clone(),
+                workflows: self.workflows.clone(),
                 session_id: self.session_id.clone(),
                 request_id: self.request_id.clone(),
                 resume,
@@ -204,10 +204,6 @@ pub fn main(args: ReplArgs) -> ExitCode {
 }
 
 async fn repl(args: ReplArgs) -> ExitCode {
-    if args.no_tui {
-        eprintln!("{CMD}: --no-tui: the inline REPL was removed; {ALTERNATIVES}");
-        return ExitCode::from(EX_USAGE);
-    }
     if args.workspace.is_some() {
         #[cfg(all(feature = "ghostty", target_os = "linux"))]
         {
@@ -402,15 +398,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
     }
 
     #[cfg(feature = "durable-sessions")]
-    let durable = match durable_args
-        .open(
-            &cfg,
-            &cfg.tools,
-            &cfg.security,
-            &cfg.policy.iter().chain(&cfg.ceiling).collect::<Vec<_>>(),
-        )
-        .await
-    {
+    let durable = match durable_args.open_interactive(&cfg, enforcement).await {
         Ok(value) => value,
         Err(error) => {
             eprintln!("{CMD}: {error}");
@@ -469,7 +457,8 @@ async fn repl(args: ReplArgs) -> ExitCode {
             .system
             .clone()
             .unwrap_or_else(|| ReplConfig::default().system_prompt),
-        project_guidance: cfg.project_guidance.unwrap_or(true),
+        project_guidance: durable_args.session_dir.is_none()
+            && cfg.project_guidance.unwrap_or(true),
         strip_env,
         http_scope_advisory: args.http_scope_advisory,
         siem_scope_advisory: args.siem_scope_advisory,
@@ -495,7 +484,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
     };
     #[cfg(feature = "durable-sessions")]
     if let Some(session) = &durable {
-        built.registry.enable_evidence(session.evidence());
+        session.bind_tools(&mut built.registry);
     }
     #[cfg(feature = "intercept")]
     if let Some(h) = &built.http {
@@ -574,22 +563,6 @@ async fn repl(args: ReplArgs) -> ExitCode {
         None
     };
 
-    #[cfg(feature = "repro")]
-    let lessons_digest: Option<String> = bee::lessons::before_episode(
-        &cfg.lessons,
-        built.registry.deps(),
-        &built.sandbox,
-        &|line| eprintln!("{CMD}: {line}"),
-    )
-    .await
-    .and_then(|p| p.note);
-    #[cfg(not(feature = "repro"))]
-    let lessons_digest: Option<String> = None;
-    #[cfg(feature = "durable-sessions")]
-    if let (Some(session), Some(digest)) = (&durable, &lessons_digest) {
-        session.set_lessons_digest(Some(digest.clone())).await;
-    }
-
     let model: std::sync::Arc<dyn bee::Model> = std::sync::Arc::from(session.model);
     let mut model_profiles = vec![bee::repl::ReplModelProfile {
         alias: "default".to_string(),
@@ -624,7 +597,12 @@ async fn repl(args: ReplArgs) -> ExitCode {
         .max(bee::repl::DEFAULT_DELEGATION_TIMEOUT_SECS);
     {
         let mut deps = (**built.registry.deps()).clone();
-        deps.task_hints.timeout_secs = Some(delegation_timeout_secs);
+        // Durable clients share one schema. The saved operation owns its deadline.
+        #[cfg(feature = "durable-sessions")]
+        let interactive = durable.is_none();
+        #[cfg(not(feature = "durable-sessions"))]
+        let interactive = true;
+        deps.task_hints.timeout_secs = interactive.then_some(delegation_timeout_secs);
         built.registry.set_deps(std::sync::Arc::new(deps));
     }
 
@@ -637,7 +615,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
         durable_timeout_secs: cfg.timeout_secs,
         #[cfg(feature = "durable-sessions")]
         durable_tool_call_limit: durable_args.tool_call_limit.unwrap_or(1024),
-        system_prompt: built.system_prompt.clone(),
+        system_prompt: durable_args.system_prompt(&cfg, &built.system_prompt),
         agent_turn_budget: cfg.budget,
         tool_timeout_secs: cfg.tool_timeout_secs,
         delegation_timeout_secs,
@@ -694,7 +672,6 @@ async fn repl(args: ReplArgs) -> ExitCode {
         review_edits: args.review_edits,
         breaker: cfg.breaker.clone(),
         judge,
-        lessons_digest,
         model_profiles,
         wakeups,
         ..ReplConfig::default()
@@ -730,11 +707,16 @@ async fn repl(args: ReplArgs) -> ExitCode {
     let active_backend = built.sandbox.backend().as_str().to_string();
     // The config holds clones of the refresh source; drop it so shutdown releases the MCP servers,
     // then tear down in the session's one order: MCP servers, the Interceptor, the scopes (FR-012).
+    #[cfg(feature = "durable-sessions")]
+    let _journal_guard = config.durable.clone();
     drop(config);
     if let Err(e) = built.shutdown().await {
         eprintln!("{CMD}: WARNING: {e} — a process may have outlived enforcement");
     }
 
+    if session_out.is_none() {
+        return ExitCode::from(EX_IOERR);
+    }
     if let Some(path) = &args.save {
         if let Some(mut transcript) = session_out
             .as_ref()

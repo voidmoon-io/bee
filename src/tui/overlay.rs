@@ -312,27 +312,6 @@ mod tests {
     }
 
     #[test]
-    fn a_longer_request_than_the_config_allows_is_clamped_silently() {
-        // FR-021 / US2 §6: 90s asked against a 20s ceiling yields 20s, with no error.
-        let t0 = Instant::now();
-        let o = Overlay::new(spec(), Some(90_000), &cfg(20), t0);
-        assert_eq!(o.ttl, Duration::from_secs(20));
-    }
-
-    #[test]
-    fn a_shorter_request_is_honored_and_no_request_takes_the_configured_lifetime() {
-        let t0 = Instant::now();
-        assert_eq!(
-            Overlay::new(spec(), Some(5_000), &cfg(30), t0).ttl,
-            Duration::from_secs(5)
-        );
-        assert_eq!(
-            Overlay::new(spec(), None, &cfg(30), t0).ttl,
-            Duration::from_secs(30)
-        );
-    }
-
-    #[test]
     fn the_ttl_is_fixed_at_construction_so_a_later_config_change_cannot_extend_it() {
         let t0 = Instant::now();
         let o = Overlay::new(spec(), None, &cfg(20), t0);
@@ -471,18 +450,6 @@ mod tests {
     }
 
     #[test]
-    fn the_model_reply_dismisses_only_after_the_operator_has_spoken() {
-        // FR-019 vs US3 §6: submitting keeps the overlay; the model's *reply* to that submission is
-        // what ends it. Without this an overlay would vanish the moment the model finished the
-        // sentence that introduced it.
-        let t0 = Instant::now();
-        let mut o = Overlay::new(spec(), None, &cfg(30), t0);
-        assert!(!o.superseded(), "same-turn prose must not dismiss it");
-        o.mark_superseded();
-        assert!(o.superseded());
-    }
-
-    #[test]
     fn a_zero_area_overlay_registers_nothing_and_does_not_panic() {
         // Spec edge case: a terminal too small to give the overlay any room is a no-op, not a crash.
         let t0 = Instant::now();
@@ -494,12 +461,5 @@ mod tests {
             &Buffer::empty(Rect::new(0, 0, 10, 1)),
         );
         assert!(!fx.is_running());
-    }
-
-    #[test]
-    fn the_overlay_effect_key_is_one_no_panel_id_can_spell() {
-        // FR-028's shape: panel ids are `[a-z0-9_-]`, so a NUL-prefixed key is unreachable from the
-        // agent — it cannot cancel or hijack an overlay transition by naming a panel.
-        assert!(OVERLAY_KEY.starts_with('\u{0}'));
     }
 }

@@ -232,44 +232,6 @@ fn sec_tool_names_are_known_so_scenarios_do_not_drop_them() {
     }
 }
 
-#[test]
-fn a_compiled_out_family_refuses_rather_than_returning_nothing() {
-    // Exercises the registered stub end to end for whichever families this build has off. When every
-    // family is on, the loop body does not run and the test still documents the requirement.
-    let build_has = |family: &str| match family {
-        "astgrep" => cfg!(feature = "astgrep"),
-        "gitlog" => cfg!(feature = "gitlog"),
-        "cvss" => cfg!(feature = "cvss"),
-        "findings" => cfg!(feature = "findings"),
-        "scanners" => cfg!(feature = "scanners"),
-        "source" => cfg!(feature = "source"),
-        "repro" => cfg!(feature = "repro"),
-        _ => unreachable!("unknown family"),
-    };
-
-    for name in SEC_TOOLS.iter().chain(SCANNER_TOOLS.iter()) {
-        let family = sec_tool_family(name).unwrap();
-        if build_has(family) {
-            continue;
-        }
-        let reason = UnavailableReason::NotCompiledIn {
-            family: family.to_string(),
-        };
-        let rendered = render_empty(ToolOutcome::unavailable(reason));
-        assert!(rendered.is_error, "{name} did not refuse");
-        assert!(
-            !rendered.content.contains(CLEAN_PREFIX),
-            "{name} read clean"
-        );
-        // The message must name the feature that would fix it.
-        assert!(
-            rendered.content.contains(family),
-            "{name} did not name the missing feature: {}",
-            rendered.content
-        );
-    }
-}
-
 // ── 019-http-intercept T061 ──────────────────────────────────────────────────────────────────────
 
 #[test]

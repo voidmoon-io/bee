@@ -259,15 +259,9 @@ impl Drop for HttpSession {
 /// the temp directory when there is no runtime dir. Outside `.bee/` on purpose — the bundle must be
 /// readable by tool children, and `.bee/` is denied to them (research R7).
 fn ca_bundle_dir() -> Result<PathBuf, String> {
+    use bee_userspace::os::paths::{runtime, Runtime};
     use std::os::unix::fs::DirBuilderExt;
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .map(|p| p.join("bee"))
-        .unwrap_or_else(|| {
-            // SAFETY: getuid has no preconditions and cannot fail.
-            std::env::temp_dir().join(format!("bee-{}", unsafe { libc::getuid() }))
-        });
+    let base = runtime(Runtime::Bee).ok_or("cannot determine private runtime directory")?;
     let mut rand = [0u8; 8];
     bee_userspace::hardening::fill_random_bytes(&mut rand)
         .map_err(|e| format!("CSPRNG failed creating CA bundle directory: {e}"))?;

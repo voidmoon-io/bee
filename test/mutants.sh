@@ -99,9 +99,10 @@ group_args() {
     http-scope-bee)
         args=(--workspace -f crates/core/src/compiler.rs --test-package bee
             -F 'compile_http' -F 'proxy_scope_fs'
-            --no-default-features --cargo-test-arg=--test=http_policy
+            --no-default-features --cargo-test-arg=--test=core
+            --cargo-test-arg=-- --cargo-test-arg=http_policy::
             # cargo-mutants runs the baseline against the mutated package (bee-core), which has no
-            # `http_policy` target; the unmutated tree passes it in CI, so skip the baseline.
+            # `core` target; the unmutated tree passes it in CI, so skip the baseline.
             --baseline=skip --timeout=120)
         ;;
     siem-scope)
@@ -118,14 +119,14 @@ group_args() {
             -F 'grants/mod\.rs' -F ' in escalate$' -F 'install_narrowing' -F 'release_leases'
             -F 'lifecycle_step' -E 'VmReleaseHook'
             --no-default-features --features test-support
-            --cargo-test-arg=--lib --cargo-test-arg=--test=dynamic_grants
-            --cargo-test-arg=--test=hooks_leases)
+            --cargo-test-arg=--lib --cargo-test-arg=--test=core
+            --cargo-test-arg=--test=test_support)
         ;;
     delegate)
         args=(-f src/delegate.rs
             -F ' in run_inner$' -F 'child_sandbox' -F 'worktree_policy'
             -F 'child_escalation' -F 'DelegationLimits::' -F 'lower_cap'
-            --no-default-features --cargo-test-arg=--lib --cargo-test-arg=--test=delegation)
+            --no-default-features --cargo-test-arg=--lib --cargo-test-arg=--test=core)
         ;;
     *)
         echo "unknown group: $1 (groups: ${all_groups[*]})" >&2

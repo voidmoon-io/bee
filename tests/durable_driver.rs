@@ -2,7 +2,7 @@ use bee::provider::mock_model::MockModel;
 use bee::provider::{Conversation, Message, Model, ToolCall, ToolSchema, Turn};
 use bee::repl::{ExchangeOutcome, ReplConfig, ReplOutput};
 use bee::session::driver::{DriverError, Limits, RunBinding, Session};
-use bee::session::durable::{SessionId, Snapshot};
+use bee::session::durable::{Commit, Phase, SessionId, Snapshot, WorkKind};
 use bee::tools::{Tool, ToolRegistry, ToolResult};
 use bee::{LoopOptions, Sandbox};
 use serde_json::json;
@@ -98,6 +98,9 @@ impl Tool for Mutation {
         }
     }
     async fn call(&self, _: serde_json::Value, _: &Sandbox) -> ToolResult {
+        if std::env::var("BEE_DRIVER_CRASH_MODE").as_deref() == Ok("after-launch") {
+            pause();
+        }
         let mut f = std::fs::OpenOptions::new()
             .append(true)
             .create(true)
@@ -659,13 +662,50 @@ fn child(root: &Path, mode: &str) -> Child {
     rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
     child
 }
+struct MutationBoundary(String);
+
+impl MutationBoundary {
+    fn check(&self, commit: &Commit, committed: bool) {
+        for op in commit.snapshot.operations().values() {
+            if op.spec.name == "mutation"
+                && matches!(
+                    (self.0.as_str(), committed, &op.phase),
+                    ("before-intent", false, Phase::Running { .. })
+                        | ("after-intent", true, Phase::Running { .. })
+                        | ("before-publication", true, Phase::Publishing { .. })
+                        | ("after-publication", false, Phase::Completed { .. })
+                        | ("after-transcript", true, Phase::Completed { .. })
+                )
+            {
+                pause();
+            }
+        }
+    }
+}
+impl bee::session::driver::Observer for MutationBoundary {
+    fn before_commit(&self, commit: &Commit) {
+        self.check(commit, false);
+    }
+    fn committed(&self, commit: &Commit) {
+        self.check(commit, true);
+    }
+}
+
 #[tokio::test]
 #[ignore = "SIGKILL fixture called explicitly by parent test"]
 async fn crash_child() {
     let root = PathBuf::from(std::env::var_os("BEE_DRIVER_CRASH_ROOT").unwrap());
-    let session = session(&root, None).await;
-    let mut registry = registry(&root, &session);
     let mode = std::env::var("BEE_DRIVER_CRASH_MODE").unwrap();
+    let session = Session::open_observed(
+        root.join("session"),
+        SessionId("driver-fixture".into()),
+        "test-config".into(),
+        None,
+        Some(Arc::new(MutationBoundary(mode.clone()))),
+    )
+    .await
+    .unwrap();
+    let mut registry = registry(&root, &session);
     let mut limits = limits();
     if mode == "backoff-expired" || mode == "after-effect-deadline" {
         limits.timeout_ms = 1500;
@@ -699,13 +739,155 @@ async fn crash_child() {
         .unwrap();
     panic!("fixture missed pause");
 }
+fn kill_at(root: &Path, mode: &str) -> Snapshot {
+    use std::os::unix::process::ExitStatusExt;
+    let mut child = child(root, mode);
+    child.0.kill().unwrap();
+    assert_eq!(child.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+    snapshot(root)
+}
+
+async fn resume_mutation(
+    root: &Path,
+) -> Result<(bee::session::driver::Report, Conversation), DriverError> {
+    let running = session(root, None).await;
+    running
+        .run(
+            "request",
+            None,
+            "system",
+            limits(),
+            &model(),
+            &mut registry(root, &running),
+            &mut Sandbox::host(vec![]),
+            &Output::default(),
+            None,
+        )
+        .await
+}
+
+#[tokio::test]
+async fn sigkill_mutation_intent_gates_dispatch_and_reserves_the_attempt_atomically() {
+    use bee::session::driver::{Budget, Charge};
+    for mode in ["before-intent", "after-intent", "after-launch"] {
+        let root = tempfile::tempdir().unwrap();
+        let effects = root.path().join("effects");
+        let saved = kill_at(root.path(), mode);
+        let op = saved
+            .operations()
+            .values()
+            .find(|op| op.spec.name == "mutation")
+            .unwrap();
+        let budget: Budget =
+            serde_json::from_value(saved.driver().unwrap()["active"]["budget"].clone()).unwrap();
+        assert!(!effects.exists(), "{mode}");
+        assert!(saved.entries().iter().all(|e| e.result.receipt.is_none()));
+        if mode == "before-intent" {
+            assert_eq!(op.phase, Phase::Ready);
+            assert_eq!(budget.charged(WorkKind::Tool), 0);
+            let (report, _) = resume_mutation(root.path()).await.unwrap();
+            assert_eq!(report.budget.charged(WorkKind::Tool), 1);
+            assert_eq!(report.budget.unresolved(), 0);
+            assert_eq!(std::fs::read(effects).unwrap(), b"effect\n");
+        } else {
+            let Phase::Running { attempt } = &op.phase else {
+                panic!("{mode}: {:?}", op.phase)
+            };
+            assert_eq!(budget.charged(WorkKind::Tool), 1);
+            let reservation = budget
+                .reservations
+                .iter()
+                .find(|r| r.kind == WorkKind::Tool)
+                .unwrap();
+            assert_eq!(&reservation.attempt, attempt);
+            assert_eq!(reservation.charge, Charge::Reserved);
+            // Even when the fixture knows no effect occurred, the recovered driver cannot.
+            assert!(
+                matches!(resume_mutation(root.path()).await, Err(DriverError::Unresolved(id)) if id == attempt.operation.0)
+            );
+            assert!(!effects.exists(), "{mode}");
+            let after = snapshot(root.path());
+            assert!(after.entries().iter().all(|e| e.result.receipt.is_none()));
+            assert!(matches!(
+                after.operation(attempt.operation).unwrap().phase,
+                Phase::Unresolved { .. }
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn sigkill_mutation_publication_reuses_one_receipt_charge_and_transcript_entry() {
+    for mode in [
+        "before-publication",
+        "after-publication",
+        "after-transcript",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let saved = kill_at(root.path(), mode);
+        let op = saved
+            .operations()
+            .values()
+            .find(|op| op.spec.name == "mutation")
+            .unwrap();
+        let (attempt, result) = match &op.phase {
+            Phase::Publishing { attempt, result } if mode != "after-transcript" => {
+                assert!(saved.entries().iter().all(|e| e.attempt != *attempt));
+                (attempt, result)
+            }
+            Phase::Completed { attempt, .. } if mode == "after-transcript" => {
+                let entry = saved
+                    .entries()
+                    .iter()
+                    .find(|e| e.attempt == *attempt)
+                    .unwrap();
+                (attempt, &entry.result)
+            }
+            other => panic!("{mode}: {other:?}"),
+        };
+        let receipt = result.receipt.as_ref().unwrap();
+        let path = root
+            .path()
+            .join("session/evidence")
+            .join(format!("{}.json", &receipt.id[7..]));
+        assert_eq!(path.exists(), mode != "before-publication");
+        let (report, conversation) = resume_mutation(root.path()).await.unwrap();
+        assert_eq!(report.budget.charged(WorkKind::Tool), 1);
+        assert_eq!(report.budget.unresolved(), 0);
+        assert_eq!(report.turns[0].calls.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&report.turns[0].calls[0].result).unwrap(),
+            result.output
+        );
+        assert_eq!(
+            conversation
+                .messages
+                .iter()
+                .filter(|m| matches!(m, Message::ToolResult { call_id, .. } if call_id == "call"))
+                .count(),
+            1
+        );
+        let after = snapshot(root.path());
+        let entries: Vec<_> = after
+            .entries()
+            .iter()
+            .filter(|e| e.result.receipt.is_some())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(&entries[0].attempt, attempt);
+        assert_eq!(&entries[0].result, result);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), receipt.bytes);
+        assert_eq!(
+            std::fs::read(root.path().join("effects")).unwrap(),
+            b"effect\n"
+        );
+    }
+}
+
 #[tokio::test]
 async fn sigkill_result_recovers_into_repl_without_repeating_the_effect() {
     let root = tempfile::tempdir().unwrap();
-    let mut child = child(root.path(), "after-result");
-    child.0.kill().unwrap();
-    child.0.wait().unwrap();
-    let before = snapshot(root.path());
+    let before = kill_at(root.path(), "after-result");
     let original = before
         .entries()
         .iter()
@@ -764,42 +946,22 @@ async fn sigkill_result_recovers_into_repl_without_repeating_the_effect() {
 async fn sigkill_unknown_effect_stays_unresolved_and_partial_stream_never_dispatches() {
     for mode in ["after-effect", "stream"] {
         let root = tempfile::tempdir().unwrap();
-        let mut child = child(root.path(), mode);
-        child.0.kill().unwrap();
-        child.0.wait().unwrap();
+        let saved = kill_at(root.path(), mode);
         if mode == "stream" {
             // The child pauses after presenting text, so that text was committed before the kill.
-            let step = snapshot(root.path()).driver().unwrap()["active"]["step"].clone();
+            let step = &saved.driver().unwrap()["active"]["step"];
             assert!(step.to_string().contains("partial"), "{step}");
         }
-        let running = session(root.path(), None).await;
-        let mut registry = registry(root.path(), &running);
-        let resumed = running
-            .run(
-                "request",
-                None,
-                "system",
-                limits(),
-                &model(),
-                &mut registry,
-                &mut Sandbox::host(vec![]),
-                &Output::default(),
-                None,
-            )
-            .await;
+        let resumed = resume_mutation(root.path()).await;
         if mode == "after-effect" {
             assert!(matches!(resumed, Err(DriverError::Unresolved(_))));
-            assert_eq!(
-                std::fs::read(root.path().join("effects")).unwrap(),
-                b"effect\n"
-            );
         } else {
             assert!(resumed.is_ok(), "{resumed:?}");
-            assert_eq!(
-                std::fs::read(root.path().join("effects")).unwrap(),
-                b"effect\n"
-            );
         }
+        assert_eq!(
+            std::fs::read(root.path().join("effects")).unwrap(),
+            b"effect\n"
+        );
     }
 }
 
@@ -807,26 +969,7 @@ async fn sigkill_unknown_effect_stays_unresolved_and_partial_stream_never_dispat
 async fn a_deadline_passing_over_an_unknown_effect_keeps_it_unresolved() {
     use bee::session::durable::{Phase, UnresolvedReason};
     let root = tempfile::tempdir().unwrap();
-    let mut child = child(root.path(), "after-effect-deadline");
-    child.0.kill().unwrap();
-    child.0.wait().unwrap();
-    let resume = |root: PathBuf| async move {
-        let running = session(&root, None).await;
-        let mut registry = registry(&root, &running);
-        running
-            .run(
-                "request",
-                None,
-                "system",
-                limits(),
-                &model(),
-                &mut registry,
-                &mut Sandbox::host(vec![]),
-                &Output::default(),
-                None,
-            )
-            .await
-    };
+    kill_at(root.path(), "after-effect-deadline");
     // Host mode cannot prove the old executor stopped, so cleanup may still be pending; either
     // way the phase must keep saying the outcome is unknown.
     let unresolved = |root: &Path| {
@@ -845,7 +988,7 @@ async fn a_deadline_passing_over_an_unknown_effect_keeps_it_unresolved() {
     };
     for _ in 0..2 {
         assert!(matches!(
-            resume(root.path().into()).await,
+            resume_mutation(root.path()).await,
             Err(DriverError::Unresolved(_))
         ));
         let (reason, deadline) = unresolved(root.path());
@@ -2020,4 +2163,591 @@ async fn a_lost_reply_is_recorded_unresolved_and_never_committed_or_repeated() {
         std::fs::read(root.path().join("effects")).unwrap(),
         b"effect\n"
     );
+}
+
+#[tokio::test]
+async fn exchange_preserves_user_input_or_refuses_before_admission() {
+    use bee::provider::{Attachment, MediaKind};
+    for durable in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let session = session(root.path(), None).await;
+        let mut registry = registry(root.path(), &session);
+        let config = ReplConfig {
+            durable: durable.then_some(session),
+            ..Default::default()
+        };
+        let file = Attachment {
+            kind: MediaKind::Pdf,
+            data_base64: "JVBERg==".into(),
+            byte_len: 4,
+            name: Some("input.pdf".into()),
+        };
+        let mut conversation = Conversation::default();
+        for (text, files) in [
+            ("", vec![file.clone()]),
+            ("inspect", vec![file]),
+            ("hello", vec![]),
+        ] {
+            let expected = files.clone();
+            let refused = durable && !files.is_empty();
+            let model = MockModel::from_fn(move |convo| {
+                assert!(!refused);
+                assert!(convo.messages.iter().any(|msg| matches!(msg,
+                    Message::User {text: prompt, attachments} if prompt == text && attachments == &expected)));
+                Turn::text("done")
+            });
+            let output = Output::default();
+            let result = bee::repl::run_exchange_with_attachments(
+                text,
+                files,
+                &model,
+                &mut conversation,
+                &mut registry,
+                &mut Sandbox::host(vec![]),
+                &config,
+                &output,
+                &Default::default(),
+                None,
+            )
+            .await;
+            if refused {
+                assert!(
+                    matches!(result.outcome, ExchangeOutcome::Terminated(ref why) if why.contains("attachments"))
+                );
+                assert!(output.text.lock().unwrap().contains("attachments"));
+                assert_eq!(result.model_calls, 0);
+                assert!(result.durable_budget.is_none());
+                assert!(conversation.messages.is_empty());
+            } else {
+                assert_eq!(result.outcome, ExchangeOutcome::Responded);
+                assert_eq!(result.model_calls, 1);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn committed_session_events_drive_psychoscript_and_replay_without_duplicate_tools() {
+    use bee::orchestration::{
+        journal::Journal, Origin, Runtime, Subscription, Workflow, ASSISTANT_MESSAGE,
+        HUMAN_MESSAGE, TOOL_RESPONSE,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let live = session(root.path(), None).await;
+    let activity = live.activity().await;
+    assert_eq!(activity.borrow().position, 0);
+    let mut events = live.workflow_events(0).await.unwrap();
+    let mut tools = registry(root.path(), &live);
+    let mut sandbox = Sandbox::host(vec![]);
+    live.run(
+        "req",
+        Some("hello"),
+        "system",
+        limits(),
+        &model(),
+        &mut tools,
+        &mut sandbox,
+        &Output::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut messages = Vec::new();
+    for topic in [
+        HUMAN_MESSAGE,
+        ASSISTANT_MESSAGE,
+        TOOL_RESPONSE,
+        ASSISTANT_MESSAGE,
+    ] {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.topic, topic);
+        assert_eq!(event.origin, Origin::Internal);
+        assert_eq!(event.id, (messages.len() + 1).to_string());
+        messages.push(event);
+    }
+    let view = *activity.borrow();
+    assert_eq!(
+        (
+            view.position,
+            view.human,
+            view.assistant,
+            view.tool_responses
+        ),
+        (4, 1, 2, 1)
+    );
+    assert_eq!(messages[0].payload["text"], "hello");
+    assert_eq!(
+        messages[1].payload["tool_calls"][0]["id"],
+        messages[2].payload["call_id"]
+    );
+    assert!(messages[1].payload.get("reasoning").is_none());
+    let open = || {
+        let journal =
+            Journal::new(rusqlite::Connection::open(root.path().join("workflows.db")).unwrap())
+                .unwrap();
+        let route = Subscription {
+            recovery: None,
+            signals: Vec::new(),
+            name: "on-result".into(),
+            origin: Origin::Internal,
+            source: "driver-fixture".into(),
+            topic: TOOL_RESPONSE.into(),
+            workflow: Workflow {
+                source: r#"
+                    const event = inputs.envelope;
+                    await tools.mutation({});
+                    return { observed: event.payload.call_id };
+                "#
+                .into(),
+                tools: vec!["mutation".into()],
+                max_calls: 1,
+                children: Default::default(),
+                max_evaluations: 2,
+            },
+        };
+        Runtime::new(journal, vec![route])
+    };
+    let runtime = open();
+    let mut inbox = live.bind_workflows(&runtime).await.unwrap();
+    assert!(inbox.admit_next().await.unwrap().is_empty());
+    assert!(inbox.admit_next().await.unwrap().is_empty());
+    let ids = inbox.admit_next().await.unwrap();
+    drop(inbox);
+    assert_eq!(ids.len(), 1);
+    let run_id = ids[0];
+    let output = runtime
+        .run(run_id, &tools, &mut sandbox, &[], 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        output,
+        bee::orchestration::Progress::Complete(json!({"observed":"call"}))
+    );
+    drop(runtime);
+    drop(live);
+    drop(tools);
+    let restored = session(root.path(), None).await;
+    assert_eq!(*restored.activity().await.borrow(), view);
+    let mut replay = restored.workflow_events(2).await.unwrap();
+    let event = replay.recv().await.unwrap();
+    assert_eq!(event, messages[2]);
+    let runtime = open();
+    let mut inbox = restored.bind_workflows(&runtime).await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), inbox.admit_next())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(runtime.publish(event).await.unwrap(), ids);
+    assert_eq!(
+        runtime
+            .run(
+                run_id,
+                &registry(root.path(), &restored),
+                &mut sandbox,
+                &[],
+                10
+            )
+            .await
+            .unwrap(),
+        output
+    );
+    assert_eq!(
+        std::fs::read(root.path().join("effects")).unwrap(),
+        b"effect\neffect\n"
+    );
+}
+
+#[tokio::test]
+async fn webhook_and_poll_subscriptions_keep_independent_waits_across_reopen() {
+    use bee::orchestration::{
+        journal::Journal, Event, Origin, Progress, Runtime, Subscription, Workflow,
+    };
+    use bee::trigger::IncomingWebhookEvent;
+    let root = tempfile::tempdir().unwrap();
+    let open = || {
+        let routes = [Origin::Push, Origin::Poll]
+            .into_iter()
+            .map(|origin| Subscription {
+                name: "status".into(),
+                origin,
+                source: "builds".into(),
+                topic: "build::started".into(),
+                recovery: None,
+                signals: vec!["build::finished".into()],
+                workflow: Workflow {
+                    source: r#"
+                    const completion = await tools.wait_for_event({
+                        topic: "build::finished",
+                        call_id: inputs.envelope.payload.call_id
+                    });
+                    return completion.payload.result;
+                "#
+                    .into(),
+                    tools: vec![],
+                    max_calls: 1,
+                    children: Default::default(),
+                    max_evaluations: 2,
+                },
+            })
+            .collect();
+        let db = rusqlite::Connection::open(root.path().join("events.sqlite")).unwrap();
+        Runtime::new(Journal::new(db).unwrap(), routes)
+    };
+    let webhook = |name: &str| IncomingWebhookEvent {
+        source: "builds".into(),
+        event_name: name.into(),
+        payload: json!({"call_id":"42","result":"pushed"}),
+        received_at: None,
+    };
+    let polled = |name: &str| Event {
+        origin: Origin::Poll,
+        source: "builds".into(),
+        topic: name.into(),
+        id: name.into(),
+        payload: json!({"call_id":"42","result":"polled"}),
+    };
+    let registry = ToolRegistry::new();
+    let mut sandbox = Sandbox::host(vec![]);
+    let runtime = open();
+    let push = runtime
+        .webhook("build::started".into(), webhook("build::started"))
+        .await
+        .unwrap()[0];
+    let poll = runtime
+        .poll(
+            "builds".into(),
+            None,
+            "cursor-1".into(),
+            vec![polled("build::started")],
+        )
+        .await
+        .unwrap()[0];
+    assert_ne!(push, poll);
+    for id in [push, poll] {
+        assert_eq!(
+            runtime
+                .run(id, &registry, &mut sandbox, &[], 5)
+                .await
+                .unwrap(),
+            Progress::Waiting {
+                topic: "build::finished".into(),
+                call_id: Some("42".into())
+            }
+        );
+    }
+    drop(runtime);
+    let runtime = open();
+    assert!(runtime.pending(0).await.unwrap().is_empty());
+    let waiting = runtime.wait_pending();
+    tokio::pin!(waiting);
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    let cursor = runtime.cursor("builds".into()).await.unwrap();
+    assert_eq!(cursor.as_deref(), Some("cursor-1"));
+    assert_eq!(
+        runtime
+            .poll(
+                "builds".into(),
+                cursor,
+                "cursor-2".into(),
+                vec![polled("build::finished")]
+            )
+            .await
+            .unwrap(),
+        vec![poll]
+    );
+    let ready = tokio::time::timeout(std::time::Duration::from_secs(3), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ready, vec![(poll, false)]);
+    assert_eq!(runtime.pending(0).await.unwrap(), vec![(poll, false)]);
+    assert_eq!(
+        runtime
+            .webhook("build::finished".into(), webhook("build::finished"))
+            .await
+            .unwrap(),
+        vec![push]
+    );
+    for (id, expected) in [(push, "pushed"), (poll, "polled")] {
+        assert_eq!(
+            runtime
+                .run(id, &registry, &mut sandbox, &[], 5)
+                .await
+                .unwrap(),
+            Progress::Complete(json!(expected))
+        );
+    }
+}
+
+#[tokio::test]
+async fn scheduled_script_resumes_into_an_event_that_arrived_during_sleep() {
+    use bee::orchestration::{
+        clock::ManualClock, journal::Journal, Event, Origin, Progress, Runtime, Subscription,
+        Workflow, SLEEP_UNTIL,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let clock = ManualClock::at_unix_secs(100);
+    let open = || {
+        let db = rusqlite::Connection::open(root.path().join("sleep.db")).unwrap();
+        Runtime::new(
+            Journal::with_clock(db, clock.shared()).unwrap(),
+            vec![Subscription {
+                name: "delayed".into(),
+                source: "build".into(),
+                origin: Origin::Push,
+                topic: "started".into(),
+                recovery: None,
+                signals: vec!["finished".into()],
+                workflow: Workflow {
+                    source: r#"
+                    await tools.sleep_until({unix: 150});
+                    const event = await tools.wait_for_event({topic:"finished"});
+                    return event.payload.status;
+                "#
+                    .into(),
+                    tools: vec![SLEEP_UNTIL.into()],
+                    max_calls: 2,
+                    children: Default::default(),
+                    max_evaluations: 3,
+                },
+            }],
+        )
+    };
+    let event = |topic: &str| Event {
+        source: "build".into(),
+        origin: Origin::Push,
+        topic: topic.into(),
+        id: topic.into(),
+        payload: json!({"status":"ok"}),
+    };
+    let runtime = open();
+    let registry = ToolRegistry::new();
+    let mut sandbox = Sandbox::host(vec![]);
+    let id = runtime.publish(event("started")).await.unwrap()[0];
+    assert_eq!(
+        runtime
+            .run(id, &registry, &mut sandbox, &[], 5)
+            .await
+            .unwrap(),
+        Progress::Sleeping { unix: 150 }
+    );
+    assert!(runtime.publish(event("finished")).await.unwrap().is_empty());
+    drop(runtime);
+    let runtime = open();
+    assert!(runtime.pending(0).await.unwrap().is_empty());
+    clock.advance_secs(50);
+    let ready = tokio::time::timeout(std::time::Duration::from_secs(3), runtime.wait_pending())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ready, vec![(id, false)]);
+    assert_eq!(
+        runtime
+            .run(id, &registry, &mut sandbox, &[], 5)
+            .await
+            .unwrap(),
+        Progress::Complete(json!("ok"))
+    );
+    assert!(runtime.pending(0).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn reconnect_reads_committed_history_while_the_model_is_busy() {
+    let root = tempfile::tempdir().unwrap();
+    let live = session(root.path(), None).await;
+    let mut feed = live.workflow_events(0).await.unwrap();
+    let model = SlowModel(Default::default());
+    let mut registry = registry(root.path(), &live);
+    let mut sandbox = Sandbox::host(vec![]);
+    let output = Output::default();
+    let turn = live.run(
+        "busy",
+        Some("hello"),
+        "system",
+        limits(),
+        &model,
+        &mut registry,
+        &mut sandbox,
+        &output,
+        None,
+    );
+    tokio::select! {
+        r = turn => panic!("turn ended before reconnect: {r:?}"),
+        _ = async {
+            let user = feed.recv().await.unwrap();
+            let mut reopened = live.workflow_events(0).await.unwrap();
+            assert_eq!(reopened.recv().await.unwrap().id, user.id);
+        } => {}
+    }
+}
+
+#[tokio::test]
+async fn rejected_admission_leaves_the_live_session_usable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let live = session(root, None).await;
+    let mut tools = registry(root, &live);
+    let mut sandbox = Sandbox::host(vec![]);
+    let output = Output::default();
+    let error = live
+        .run(
+            "request",
+            Some(&"x".repeat(128 * 1024)),
+            "system",
+            limits(),
+            &model(),
+            &mut tools,
+            &mut sandbox,
+            &output,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            DriverError::Store(bee::session::durable::store::StoreError::InvalidInput)
+        ),
+        "{error}"
+    );
+    live.run(
+        "request",
+        Some("valid"),
+        "system",
+        limits(),
+        &model(),
+        &mut tools,
+        &mut sandbox,
+        &output,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(root.join("effects")).unwrap(), b"effect\n");
+}
+
+#[tokio::test]
+async fn parked_turn_precedes_an_unconsumed_replay_selection() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let now = Arc::new(AtomicU64::new(bee::session::driver::now_ms()));
+    let clock = now.clone();
+    let live = Session::open_with_clock(
+        root.join("session"),
+        SessionId("driver-fixture".into()),
+        "test-config".into(),
+        Some("finished".into()),
+        None,
+        Some(Arc::new(move || clock.load(Ordering::SeqCst))),
+    )
+    .await
+    .unwrap();
+    let mut tools = registry(root, &live);
+    let mut sandbox = Sandbox::host(vec![]);
+    let output = Output::default();
+    live.run(
+        "finished",
+        Some("first"),
+        "system",
+        limits(),
+        &model(),
+        &mut tools,
+        &mut sandbox,
+        &output,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(live.resume_target().as_deref(), Some("finished"));
+    live.set_quota_park(
+        bee::config::QuotaParkConfig {
+            max_pause_secs: 60,
+            quick_retry_max_secs: 0,
+        },
+        false,
+    )
+    .await;
+    let error = live
+        .run(
+            "parked",
+            Some("second"),
+            "system",
+            limits(),
+            &BackoffModel,
+            &mut tools,
+            &mut sandbox,
+            &output,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, DriverError::Parked { .. }), "{error}");
+    let target = live.resume_target().unwrap();
+    assert_eq!(target, "parked");
+    now.fetch_add(3000, Ordering::SeqCst);
+    let (report, _) = live
+        .run(
+            &target,
+            None,
+            "system",
+            limits(),
+            &model(),
+            &mut tools,
+            &mut sandbox,
+            &output,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.request_id, "parked");
+    assert_eq!(report.model_calls, 2);
+    assert_eq!(live.resume_target().as_deref(), Some("finished"));
+}
+
+#[tokio::test]
+async fn durable_reopen_restores_observed_file_revisions() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("input"), "hello").unwrap();
+    let mut sandbox = Sandbox::host(vec![]);
+    sandbox.set_cwd(Some(root.path().to_owned()));
+    let observed = {
+        let s = session(root.path(), None).await;
+        let mut tools = ToolRegistry::new();
+        tools.register("read_file").unwrap();
+        s.bind_tools(&mut tools);
+        let model = MockModel::scripted(vec![
+            Turn::calls(vec![ToolCall {
+                id: "read".into(),
+                name: "read_file".into(),
+                arguments: json!({"path":"input"}),
+                signature: None,
+            }]),
+            Turn::text("done"),
+        ]);
+        s.run(
+            "read",
+            Some("read"),
+            "system",
+            limits(),
+            &model,
+            &mut tools,
+            &mut sandbox,
+            &Output::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        tools.deps().file_observations.get("input").unwrap()
+    };
+    let s = session(root.path(), None).await;
+    let mut tools = ToolRegistry::new();
+    s.bind_tools(&mut tools);
+    assert_eq!(tools.deps().file_observations.get("input"), Some(observed));
 }

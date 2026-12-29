@@ -1,6 +1,6 @@
 //! `bee::viz` — the **honeycomb** visual design language (003-visual-render, FR-026): the
 //! project's shared palette, glyph vocabulary, status grid, and the `RenderSpec` → headless ratatui
-//! `Buffer` pipeline. `ratatui`/`monty` live only under this crate (NFR-002/SC-019).
+//! `Buffer` pipeline. `ratatui`/`psychoscript` live only under this crate (NFR-002/SC-019).
 
 pub mod background;
 pub mod bee;

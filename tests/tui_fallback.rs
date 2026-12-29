@@ -61,25 +61,3 @@ fn a_piped_repl_exits_non_zero_and_points_at_run_and_acp() {
         "no session starts"
     );
 }
-
-#[test]
-fn no_tui_is_an_error_that_names_the_replacements() {
-    let dir = tempfile::tempdir().unwrap();
-    let out = bee_repl(&["--no-tui"], dir.path());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "{stderr}");
-    assert!(stderr.contains("inline REPL was removed"), "{stderr}");
-    assert!(stderr.contains("bee run"), "{stderr}");
-    assert!(stderr.contains("bee acp"), "{stderr}");
-}
-
-#[test]
-fn tui_is_still_accepted_as_a_no_op() {
-    // `--tui` used to ask for the full-screen UI; it is now the only one, so the flag changes
-    // nothing — the session is refused on a pipe for the pipe, not for the flag.
-    let dir = tempfile::tempdir().unwrap();
-    let out = bee_repl(&["--tui"], dir.path());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success());
-    assert!(!stderr.contains("unexpected argument"), "{stderr}");
-}

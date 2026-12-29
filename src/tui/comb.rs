@@ -62,8 +62,9 @@ impl ToolCategory {
     pub fn classify(tool_name: &str) -> Self {
         match tool_name {
             "read_file" | "search" | "glob" | "list_directory" | "gitlog" | "source_read"
-            | "source_list" | "astgrep" | "astgrep_search" | "harness_state" | "receipt_verify"
-            | "scanner" => Self::Read,
+            | "source_list" | "astgrep" | "astgrep_search" | "receipt_verify" | "scanner" => {
+                Self::Read
+            }
             "bash" | "vbash" | "codemode" => Self::Exec,
             "edit_file" | "write_file" | "ensure_line" | "tool_create" | "git_push" => Self::Write,
             "fetch" | "consult" | "ask_model" | "ask_user" => Self::External,

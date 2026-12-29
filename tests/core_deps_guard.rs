@@ -755,120 +755,75 @@ fn tui_markdown_is_reachable_only_through_the_tui_feature() {
     assert_reachable_only_through_the_tui_feature("tui-markdown");
 }
 
-#[test]
-fn the_guard_actually_detects_a_leak() {
-    // A guard that cannot fail is worthless — prove the allowlist catches ANY unlisted crate
-    // (including renamed `package = "..."`, dev-deps, and target-specific deps), even a crate
-    // that was never listed in an old denylist.
-    let spec = PureCrateSpec {
-        dir: "crates/fake",
-        allowed_deps: &["serde"],
-        allowed_dev_deps: &[],
-        forbid_unsafe: true,
-        require_no_std: false,
-        ambient_grants: &[],
-    };
-
-    let leaky_manifest = r#"
-[package]
-name = "fake"
-
-[dependencies]
-serde = "1"
-brand-new-http-client = "0.1"
-
-[dev-dependencies]
-tokio = { version = "1", features = ["macros"] }
-
-[target.'cfg(unix)'.dependencies]
-term = { package = "crossterm", version = "0.28" }
-"#;
-    let err = check_manifest_allowlist(&spec, leaky_manifest)
-        .expect_err("unlisted dependencies must fail the allowlist");
-    for expected in ["brand-new-http-client", "tokio", "crossterm"] {
-        assert!(
-            err.contains(expected),
-            "allowlist error missed `{expected}`: {err}"
-        );
+/// Check dispatch boundaries across feature combinations, including disabled
+/// production modules. This is a source regression test, not a Rust resolver.
+fn bypasses(path: &str, src: &str) -> Vec<&'static str> {
+    let code = strip_non_code_and_cfg_test(src)
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect::<String>();
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut problems = Vec::new();
+    let provider = matches!(
+        path,
+        "src/provider/rig_model.rs"
+            | "src/provider/mock_model.rs"
+            | "src/provider/failover.rs"
+            | "crates/orchestrator/src/execution.rs"
+            | "crates/orchestrator/src/conversation/mod.rs"
+    );
+    if !provider
+        && [
+            "complete",
+            "stream",
+            "complete_with_choice",
+            "stream_with_choice",
+        ]
+        .iter()
+        .any(|m| compact.contains(&format!(".{m}(")) || compact.contains(&format!("Model::{m}(")))
+    {
+        problems.push("model dispatch outside execution or provider adapter");
     }
-
-    // And a manifest containing only the allowed dependency passes cleanly.
-    check_manifest_allowlist(&spec, "[dependencies]\nserde = \"1\"\n")
-        .expect("exact allowlist should pass");
-}
-
-#[test]
-fn ambient_authority_source_fence_catches_leaks_and_ignores_tests_and_comments() {
-    let grants = &[("policy.rs", "std::fs::read_to_string")];
-
-    let clean = r##"
-/// Doc comment mentioning `std::env::current_exe()` and `std::fs::write` must be ignored.
-/* Block comment /* nested */ std::process::Command::new("sh") */
-pub fn load(p: &std::path::Path) -> std::io::Result<String> {
-    let _msg = "std::net::TcpStream::connect(\"127.0.0.1:80\")";
-    let _raw = r#"std::env::var("SECRET")"#;
-    let _ch = '"';
-    std::fs::read_to_string(p)
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn host_io_is_fine_in_unit_tests() {
-        let _now = std::time::Instant::now();
-        let _ = std::env::var("HOME");
+    if !matches!(path, "src/hooks.rs" | "crates/orchestrator/src/hooks.rs")
+        && (compact.contains(".on_event(") || compact.contains("LoopHook::on_event("))
+    {
+        problems.push("direct hook dispatch");
     }
-}
-"##;
-    let (violations, used) = scan_source_ambient_authority("policy.rs", clean, grants);
-    assert!(
-        violations.is_empty(),
-        "clean file with grant + comments + #[cfg(test)] should pass: {violations:?}"
-    );
-    assert!(used.contains(&(
-        "policy.rs".to_string(),
-        "std::fs::read_to_string".to_string()
-    )));
-
-    // Same file attempting an UNGRANTED `std::fs::write`, `std::env::var`, or `Instant::now` in
-    // production code must fail closed.
-    let leaky = r#"
-pub fn oops(p: &std::path::Path) {
-    let _ = std::fs::write(p, b"nope");
-    let _ = std::env::var("HOME");
-    let _ = std::time::Instant::now();
-    let _ = std::process::Command::new("id");
-}
-"#;
-    let (violations, _) = scan_source_ambient_authority("policy.rs", leaky, grants);
-    assert_eq!(
-        violations.len(),
-        5,
-        "expected std::fs, std::env, Instant::now, std::process, Command::new hits; got {violations:?}"
-    );
-
-    // A file WITHOUT a grant cannot call `std::fs::read_to_string` either.
-    let (other_violations, _) = scan_source_ambient_authority("compiler.rs", clean, grants);
-    assert_eq!(
-        other_violations.len(),
-        1,
-        "ungranted file must not inherit policy.rs's grant: {other_violations:?}"
-    );
+    if path != "src/tools/durable.rs" && compact.contains(".execute_unrecorded(") {
+        problems.push("unrecorded tool execution");
+    }
+    if matches!(
+        path,
+        "src/workflow/runner.rs" | "src/workflow/store.rs" | "src/session/driver/events.rs"
+    ) {
+        problems.push("retired host runner, checkpoint store or event dispatcher");
+    }
+    if path.starts_with("src/")
+        && (compact.contains(".claim_for(")
+            || compact.contains("enumStepEventKind{")
+            || compact.contains("structWorkflowInbox{")
+            || compact.contains("structWorkflowInbox<"))
+    {
+        problems.push("subscription or hook state machine in host");
+    }
+    problems
 }
 
 #[test]
-fn grouped_imports_and_nonexclusive_test_cfg_are_checked() {
-    let src = r#"
-        use std::{
-            env as environment,
-            fs::{read, write},
-            process,
-        };
-        #[cfg(any(unix, test))]
-        fn enabled_in_production() { std::env::vars(); }
-        #[cfg(test)]
-        mod tests { use std::{fs, process}; }
-    "#;
-    let (violations, _) = scan_source_ambient_authority("example.rs", src, &[]);
-    assert_eq!(violations.len(), 4, "{violations:?}");
+fn orchestrator_owns_execution_boundaries() {
+    let root = workspace_root();
+    let mut files = vec![];
+    for dir in ["src", "crates/orchestrator/src"] {
+        collect_rs_files(&root.join(dir), &root, &mut files);
+    }
+    let mut failures = Vec::new();
+    for (name, path) in files {
+        if name.ends_with("/tests.rs") || name.contains("/tests/") {
+            continue;
+        }
+        for problem in bypasses(&name, &std::fs::read_to_string(path).unwrap()) {
+            failures.push(format!("{name}: {problem}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

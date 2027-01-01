@@ -38,6 +38,11 @@ pub fn view(app: &mut App, frame: &mut Frame<'_>) {
     let area = frame.area();
     app.regions = Default::default();
 
+    if app.private.is_some() {
+        super::private::draw(app, frame);
+        return;
+    }
+
     if app.layout_mode == LayoutMode::TooSmall {
         app.mascot_visible = false;
         app.dock_hits.clear();

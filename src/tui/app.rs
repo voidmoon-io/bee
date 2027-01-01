@@ -174,6 +174,8 @@ pub struct DockHit {
 
 /// The full-screen application model.
 pub struct App {
+    /// Set once on entry to a private session. Only a typed backend can identify the sandbox.
+    pub(super) private: Option<super::private::Private>,
     #[cfg(all(feature = "ghostty", target_os = "linux"))]
     pub(super) reporter: Option<super::workspace::Reporter>,
     pub chat: Vec<ChatMessage>,
@@ -387,6 +389,7 @@ impl App {
     /// A fresh session sized to the terminal.
     pub fn new(cols: u16, rows: u16) -> Self {
         App {
+            private: None,
             chat: Vec::new(),
             panels: PanelRegistry::new(),
             input: InputState::default(),
@@ -1518,6 +1521,39 @@ impl App {
 
 /// The reducer: apply one [`Message`] to the model. Pure and total.
 pub fn update(app: &mut App, msg: Message) {
+    if let Some(private) = &mut app.private {
+        // Do not route input to invisible controls, clipboard, history recall or shell panes.
+        match msg {
+            Message::ExchangeStarted => private.status = "Working…",
+            Message::ExchangeFinished(ref outcome) => private.finish(outcome),
+            Message::Key(key) => {
+                if key.modifiers.contains(KeyModifiers::CONTROL) {
+                    match key.code {
+                        KeyCode::Char('c') => return app.interrupt(),
+                        KeyCode::Char('p' | 'n') => return,
+                        _ => {}
+                    }
+                }
+                if key.code == KeyCode::Enter && app.input.text().trim_start().starts_with('/') {
+                    let text = app.input.text();
+                    app.should_quit = matches!(text.trim(), "/quit" | "/exit");
+                    app.input.clear();
+                    if !app.should_quit {
+                        private.status = "Commands disabled";
+                    }
+                    return;
+                }
+                return handle_input_key(app, key);
+            }
+            Message::Paste(s) => return app.input.insert_str(&s),
+            Message::MouseDown(..)
+            | Message::MouseDrag(..)
+            | Message::MouseUp(..)
+            | Message::Wheel { .. }
+            | Message::Suspend => return,
+            _ => {}
+        }
+    }
     match msg {
         Message::Quit => app.should_quit = true,
         Message::ExchangeStarted => app.start_exchange(),

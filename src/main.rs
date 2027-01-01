@@ -297,7 +297,23 @@ fn main() -> ExitCode {
     }
     // Before anything can replace it: every later worker spawn is checked against this file.
     bee::binary::pin();
-    match Cli::parse().cmd {
+    // A leading --private is shorthand for the interactive command only.
+    let mut argv = std::env::args_os().collect::<Vec<_>>();
+    if argv.get(1).is_some_and(|arg| arg == "--private") {
+        argv.insert(1, "repl".into());
+    }
+    let private =
+        argv.get(1).is_some_and(|arg| arg == "repl") && argv.iter().any(|arg| arg == "--private");
+    let cli = match Cli::try_parse_from(argv) {
+        Ok(cli) => cli,
+        Err(err) if private && err.use_stderr() => {
+            // Clap diagnostics may quote an invalid argument verbatim.
+            eprintln!("bee repl: invalid private session arguments. See bee repl --help.");
+            return ExitCode::from(2);
+        }
+        Err(err) => err.exit(),
+    };
+    match cli.cmd {
         Cmd::PsychoscriptWorker { parent } => bee::script::psychoscript::worker_main(parent),
         #[cfg(feature = "vbash")]
         Cmd::BashkitWorker { parent, rpc } => bee::vbash::worker_main(parent, rpc),

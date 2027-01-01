@@ -61,3 +61,18 @@ fn a_piped_repl_exits_non_zero_and_points_at_run_and_acp() {
         "no session starts"
     );
 }
+
+#[test]
+fn private_repl_never_echoes_invalid_arguments_or_configuration_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        ["--private", "--budget", "CANARY-invalid"],
+        ["--private", "--config", "CANARY-missing"],
+    ] {
+        let out = bee_repl(&args, dir.path());
+        assert!(!out.status.success());
+        for stream in [&out.stdout, &out.stderr] {
+            assert!(!String::from_utf8_lossy(stream).contains("CANARY"));
+        }
+    }
+}

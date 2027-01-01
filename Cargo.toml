@@ -302,7 +302,7 @@ vm-test = ["intercept", "comb/vm-test"]
 test-support = []
 
 [dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "stdio"] }
 rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled", "limits"] }
 tempfile = "3"
 bee-core = { workspace = true }

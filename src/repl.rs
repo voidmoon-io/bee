@@ -135,6 +135,8 @@ pub struct ReplConfig {
     pub precompute_model: Option<Arc<dyn Model>>,
     /// Ask the operator before executing built-in text edits.
     pub review_edits: bool,
+    /// Restrict the interactive display to activity metadata for the entire session.
+    pub private: bool,
     /// Opt-in shadow workspace snapshot store for `/diff`, `/undo`, and `/redo` (MOON-350).
     pub snapshots: Option<Arc<Mutex<crate::snapshot::SnapshotStore>>>,
     /// Progress-based circuit breaker & dollar backstop settings (MOON-334).
@@ -312,6 +314,7 @@ impl Default for ReplConfig {
             precompute_model: None,
             snapshots: None,
             review_edits: false,
+            private: false,
             breaker: crate::breaker::BreakerConfig::default(),
             judge: None,
             model_profiles: Vec::new(),

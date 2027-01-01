@@ -192,6 +192,23 @@ before it takes new input, and shows its conversation size against the 64 MiB li
 durable sessions are not compacted, so one that reaches the limit takes no new submissions and says
 to start a new session.
 
+### Private presentation
+
+Use `bee repl --private` (or `bee --private`) with your normal provider and sandbox flags on
+Unix. Start sharing once the **PRIVATE** view appears and stop before exiting to your shell.
+The view shows the sandbox backend, turn progress, counts and per-session tool aliases.
+It hides typed and pasted text, replies, tool details, panels and diagnostics. The mode stays
+on until exit. Press Enter to send, Esc to clear, and Ctrl-C to cancel or quit.
+
+Permission requests are denied, including startup grants. Operator questions, clipboard copying,
+history recall and slash commands other than `/quit` and `/exit` are unavailable. Workspace mode
+and edit review require a normal session. Run without `--private` off stream to troubleshoot.
+
+**Storage is unchanged.** Prompts still reach the provider. History, session files and
+`--save` transcripts can contain the original text. `--redact-transcript` separately scrubs
+known secret shapes from the saved transcript. The shell command line and terminal scrollback
+are outside Bee's control.
+
 ### Model-owned panels, visuals & themes
 
 Visual scripts use **TypeScript via PsychoScript** by default, with bounded execution in a

@@ -25,6 +25,10 @@ const CMD: &str = "bee repl";
 
 #[derive(Args, Debug)]
 pub struct ReplArgs {
+    /// Show only activity and counts. Hides input and replies, denies permission prompts.
+    /// History and saved transcripts still contain session data.
+    #[arg(long, conflicts_with_all = ["workspace", "review_edits"])]
+    pub private: bool,
     /// Persist a durable session in this absolute, private directory (requires durable-sessions).
     #[arg(long, requires = "session_id")]
     pub session_dir: Option<PathBuf>,
@@ -190,6 +194,23 @@ impl ReplArgs {
 }
 
 pub fn main(args: ReplArgs) -> ExitCode {
+    let private = args.private;
+    if private {
+        // Providers and dependencies write their own diagnostics (including paths and model
+        // names). This process owns the REPL until exit. Never reopen stderr during shutdown.
+        #[cfg(unix)]
+        let isolated = std::fs::File::options()
+            .write(true)
+            .open("/dev/null")
+            .is_ok_and(|sink| rustix::stdio::dup2_stderr(sink).is_ok());
+        #[cfg(not(unix))]
+        let isolated = false;
+        if !isolated {
+            eprintln!("bee repl: private mode requires isolated terminal diagnostics");
+            return ExitCode::from(EX_IOERR);
+        }
+        println!("Starting private session · storage unchanged · wait for the PRIVATE view");
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -200,7 +221,11 @@ pub fn main(args: ReplArgs) -> ExitCode {
             return ExitCode::from(EX_SOFTWARE);
         }
     };
-    runtime.block_on(repl(args))
+    let result = runtime.block_on(repl(args));
+    if private && result != ExitCode::SUCCESS {
+        println!("PRIVATE · session failed · diagnostics hidden");
+    }
+    result
 }
 
 async fn repl(args: ReplArgs) -> ExitCode {
@@ -433,11 +458,19 @@ async fn repl(args: ReplArgs) -> ExitCode {
     #[cfg_attr(not(feature = "tui"), allow(unused_mut))]
     let (consent, mut consent_rx) = bee::operator::ChannelConsent::new();
     let (questions, question_rx) = bee::operator::QuestionChannel::new();
-    let operator = bee::operator::Operator::interactive(
-        consent,
-        std::sync::Arc::new(bee::operator::NullOutput),
-    )
-    .with_questions(questions);
+    let operator = if args.private {
+        // Refuse even startup grants. Keep each denial in the ordinary consent log.
+        bee::operator::Operator::with_consent(
+            bee::operator::OperatorKind::Interactive,
+            std::sync::Arc::new(bee::operator::DenyAll),
+        )
+    } else {
+        bee::operator::Operator::interactive(
+            consent,
+            std::sync::Arc::new(bee::operator::NullOutput),
+        )
+        .with_questions(questions)
+    };
 
     // The session, built the one way every entry point builds it (024 FR-006).
     let spec = bee::session::SessionSpec {
@@ -471,7 +504,11 @@ async fn repl(args: ReplArgs) -> ExitCode {
     let report = |line: &str| eprintln!("{CMD}: {line}");
     let building = bee::session::build(spec, &report);
     #[cfg(feature = "tui")]
-    let built = bee::tui::serve_startup(building, &mut consent_rx).await;
+    let built = if args.private {
+        building.await
+    } else {
+        bee::tui::serve_startup(building, &mut consent_rx).await
+    };
     // Unreachable: a build without the TUI is refused at the terminal check.
     #[cfg(not(feature = "tui"))]
     let built = building.await;
@@ -669,6 +706,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
         history,
         precompute_model: Some(model.clone()),
         snapshots,
+        private: args.private,
         review_edits: args.review_edits,
         breaker: cfg.breaker.clone(),
         judge,
@@ -677,7 +715,9 @@ async fn repl(args: ReplArgs) -> ExitCode {
         ..ReplConfig::default()
     };
 
-    print_banner(model.id(), &cfg, &policy_label, enforcement, &config);
+    if !args.private {
+        print_banner(model.id(), &cfg, &policy_label, enforcement, &config);
+    }
 
     #[cfg(feature = "tui")]
     let session_out = match bee::tui::run(
@@ -711,6 +751,9 @@ async fn repl(args: ReplArgs) -> ExitCode {
     let _journal_guard = config.durable.clone();
     drop(config);
     if let Err(e) = built.shutdown().await {
+        if args.private {
+            println!("PRIVATE · WARNING: a process may have outlived enforcement");
+        }
         eprintln!("{CMD}: WARNING: {e} — a process may have outlived enforcement");
     }
 
@@ -927,6 +970,21 @@ mod tests {
     struct Wrapper {
         #[command(flatten)]
         args: ReplArgs,
+    }
+
+    #[test]
+    fn private_mode_is_explicit_and_cannot_hide_an_edit_review_or_workspace() {
+        let parse = |args: &[&str]| Wrapper::try_parse_from(args);
+        assert!(!parse(&["repl"]).unwrap().args.private);
+        assert!(
+            parse(&["repl", "--private", "--resume"])
+                .unwrap()
+                .args
+                .private
+        );
+        for option in ["--workspace", "--review-edits"] {
+            assert!(parse(&["repl", "--private", option]).is_err());
+        }
     }
 
     #[test]

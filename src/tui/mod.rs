@@ -26,6 +26,7 @@ mod output;
 pub mod overlay;
 pub mod palette;
 pub mod panels;
+mod private;
 pub mod question;
 mod scrollbox;
 pub mod selection;
@@ -96,6 +97,12 @@ pub async fn run(
     mut consent: Option<ConsentReceiver>,
     mut questions: Option<QuestionReceiver>,
 ) -> io::Result<ReplSession> {
+    if config.private && config.review_edits {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "private mode cannot display edit reviews",
+        ));
+    }
     let steering: SteeringQueue = Arc::new(Mutex::new(VecDeque::new()));
     // Lines submitted while a turn ran; each becomes its own turn, in order, once that one ends.
     let mut queued: VecDeque<String> = VecDeque::new();
@@ -126,7 +133,14 @@ pub async fn run(
         .with_shared_state(calls, verbosity);
     #[cfg(all(feature = "ghostty", target_os = "linux"))]
     {
-        app.reporter = workspace::Reporter::connect(config.wakeups.clone());
+        if !config.private {
+            app.reporter = workspace::Reporter::connect(config.wakeups.clone());
+        }
+    }
+    if config.private {
+        app.private = Some(private::Private::new(sandbox.backend()));
+        consent = None;
+        questions = None;
     }
     app.snapshots = config.snapshots.clone();
     // Durable prompts belong only to the operator-selected journal.
